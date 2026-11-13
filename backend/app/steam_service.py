@@ -58,6 +58,10 @@ _FRIEND_PROFILE_HREF_RE = re.compile(
 )
 _FRIEND_AVATAR_RE = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
 
+# 服务账号好友操作：Steam 社区页面使用的内部 AJAX 接口（非官方 Web API）。
+_ADD_FRIEND_ACTION_URL = f"{STEAM_COMMUNITY_BASE}/actions/AddFriendAjax"
+_REMOVE_FRIEND_ACTION_URL = f"{STEAM_COMMUNITY_BASE}/actions/RemoveFriendAjax"
+
 # 判断赠送结果时使用的页面标记（Steam 会按账号语言返回不同文案）。
 _GIFT_SUCCESS_MARKERS = ("sendgiftsuccess", "gift has been sent", "礼物已送出", "礼物已经送出")
 _GIFT_FAILURE_MARKERS = (
@@ -80,11 +84,14 @@ class SteamServiceError(RuntimeError):
         detail: str,
         status_code: int = 502,
         upstream_status: int | None = None,
+        code: str | None = None,
     ) -> None:
         super().__init__(detail)
         self.detail = detail
         self.status_code = status_code
         self.upstream_status = upstream_status
+        # 供业务层判断可恢复/可视为成功的具体原因，例如 already_friends。
+        self.code = code
 
 
 def steam_api_configured() -> bool:
@@ -476,6 +483,153 @@ def fetch_service_friends() -> list[dict]:
         )
 
     return _parse_service_friend_page(html, steam_id)
+
+
+def _service_session_id() -> str:
+    """好友请求 AJAX 接口需要 Cookie 中的 sessionid。"""
+
+    sessionid = _parse_cookie_header(_service_cookie_header()).get("sessionid")
+    if not sessionid:
+        raise SteamServiceError(
+            "Steam service cookie is missing sessionid; cannot send friend requests",
+            status_code=503,
+            code="missing_sessionid",
+        )
+    return sessionid
+
+
+def _friend_action_error(message: str) -> SteamServiceError:
+    text = re.sub(r"\s+", " ", message).strip()[:300]
+    lowered = text.casefold()
+
+    if "rate" in lowered or "too many" in lowered or "slow down" in lowered:
+        return SteamServiceError(
+            "Steam rate limited the friend request; try again later",
+            status_code=429,
+            code="rate_limited",
+        )
+    if "already" in lowered and "friend" in lowered:
+        return SteamServiceError(
+            "Steam says this account is already a friend",
+            status_code=409,
+            code="already_friends",
+        )
+    if "full" in lowered or "limit" in lowered:
+        return SteamServiceError(
+            "Steam service account friend list is full",
+            status_code=409,
+            code="friend_list_full",
+        )
+    return SteamServiceError(
+        f"Steam rejected the friend request: {text or 'unknown error'}",
+        status_code=502,
+        code="rejected",
+    )
+
+
+def _post_community_action(url: str, form: dict[str, str], referer: str) -> None:
+    """调用 Steam 社区的好友 AJAX 动作；失败时抛出带 code 的异常。"""
+
+    cookie = _service_cookie_header()
+    request = Request(
+        url,
+        data=urlencode(form).encode("utf-8"),
+        headers={
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "Cookie": cookie,
+            "Origin": STEAM_COMMUNITY_BASE,
+            "Referer": referer,
+            "User-Agent": _BROWSER_USER_AGENT,
+            "X-Requested-With": "XMLHttpRequest",
+        },
+        method="POST",
+    )
+
+    try:
+        body, final_url = _request(request)
+    except SteamServiceError as exc:
+        if exc.upstream_status in (401, 403):
+            raise SteamServiceError(
+                "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+                status_code=502,
+                upstream_status=exc.upstream_status,
+            ) from exc
+        raise
+
+    if "/login/" in final_url.lower() or "login.steampowered.com" in final_url.lower():
+        raise SteamServiceError(
+            "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+            status_code=502,
+        )
+
+    text = body.decode("utf-8", errors="replace")
+    payload: object | None
+    try:
+        payload = json.loads(text)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = None
+
+    if isinstance(payload, dict):
+        if payload.get("success") in (True, 1, "1", "true"):
+            return
+        message = (
+            payload.get("message")
+            or payload.get("errmsg")
+            or payload.get("error")
+            or text
+        )
+    else:
+        if (
+            (isinstance(payload, str) and payload.strip().lower() in ("true", "1"))
+            or text.strip().lower() in ("true", "1")
+        ):
+            return
+        message = payload if isinstance(payload, str) else text
+
+    raise _friend_action_error(str(message or ""))
+
+
+def send_friend_request(target_steam_id: str) -> None:
+    """以服务账号身份向目标 Steam 账号发起好友请求。"""
+
+    _post_community_action(
+        _ADD_FRIEND_ACTION_URL,
+        {
+            "sessionid": _service_session_id(),
+            "steamid": target_steam_id,
+            "accept_invite": "0",
+        },
+        referer=f"{STEAM_COMMUNITY_BASE}/profiles/{target_steam_id}/",
+    )
+
+
+def cancel_sent_friend_request(target_steam_id: str) -> None:
+    """取消服务账号发给目标账号、尚未被处理的好友请求。
+
+    Steam 没有公开的取消邀请接口；社区页面用 RemoveFriendAjax 处理好友移除和
+    邀请撤回。若 Steam 表示双方已不是待处理关系，则视为撤回成功。
+    """
+
+    try:
+        _post_community_action(
+            _REMOVE_FRIEND_ACTION_URL,
+            {
+                "sessionid": _service_session_id(),
+                "steamid": target_steam_id,
+            },
+            referer=f"{STEAM_COMMUNITY_BASE}/profiles/{target_steam_id}/",
+        )
+    except SteamServiceError as exc:
+        lowered = exc.detail.casefold()
+        if exc.code == "rejected" and (
+            ("not" in lowered and "friend" in lowered)
+            or "no pending" in lowered
+            or "no friend request" in lowered
+        ):
+            return
+        raise
 
 
 def _extract_gift_id(description: dict) -> str | None:

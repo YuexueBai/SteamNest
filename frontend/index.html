@@ -101,18 +101,37 @@
         </div>
       </div>
 
-      <!-- 服务账号好友：用 AutoTrade 的 Cookie 读取，并匹配已绑定的站点账号 -->
+      <!-- 服务账号好友请求：绑定后由服务账号主动发起，5 分钟未处理自动取消 -->
+      <div id="friend-request-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark request-mark" aria-hidden="true">RQ</span>
+          <div class="user-meta">
+            <strong>服务账号好友请求</strong>
+            <small id="friend-request-status">正在读取好友请求状态…</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <p id="friend-request-detail" class="hint"></p>
+          <div class="friend-request-actions">
+            <button id="friend-request-btn" class="btn steam" type="button">发起好友请求</button>
+            <button id="friend-request-refresh-btn" class="btn ghost hidden" type="button">刷新状态</button>
+            <button id="friend-request-cancel-btn" class="btn ghost hidden" type="button">取消请求</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 服务账号好友：读取长期缓存，并匹配已绑定的站点账号 -->
       <div id="service-friends-section" class="steam-section hidden">
         <div class="steam-header">
           <span class="steam-mark service-mark" aria-hidden="true">SV</span>
           <div class="user-meta">
             <strong>服务账号好友</strong>
-            <small id="service-friends-status">使用服务账号 Cookie 读取好友，并匹配已绑定的站点账号。</small>
+            <small id="service-friends-status">读取服务账号好友长期缓存，并匹配已绑定的站点账号。</small>
           </div>
         </div>
         <div class="steam-body">
           <ul id="service-friends-list" class="friends-list" aria-live="polite"></ul>
-          <button id="service-friends-load-btn" class="btn ghost" type="button">读取服务账号好友</button>
+          <button id="service-friends-load-btn" class="btn ghost" type="button">刷新服务账号好友</button>
         </div>
       </div>
 

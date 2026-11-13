@@ -348,6 +348,21 @@ h1 {
   background: linear-gradient(135deg, #4ade80, #16a34a);
 }
 
+.request-mark {
+  background: linear-gradient(135deg, #fbbf24, #d97706);
+}
+
+.friend-request-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.friend-request-actions .btn {
+  width: auto;
+  flex: 1 1 160px;
+}
+
 .service-mark {
   background: linear-gradient(135deg, #a78bfa, #6366f1);
 }

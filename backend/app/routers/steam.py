@@ -1,17 +1,20 @@
 import re
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.friend_requests as friend_requests
+import app.service_friends as service_friends
 import app.steam_service as steam_service
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models import SteamAccount, SteamFriend, SteamGift, User
+from app.models import ServiceFriendRequest, SteamAccount, SteamFriend, SteamGift, User
 from app.schemas import (
     ServiceFriendOut,
+    ServiceFriendRequestOut,
     SteamAccountOut,
     SteamBindRequest,
     SteamBindingOut,
@@ -199,6 +202,7 @@ def get_binding(
 @router.post("/binding", response_model=SteamAccountOut, status_code=status.HTTP_201_CREATED)
 def bind_steam_account(
     payload: SteamBindRequest,
+    background_tasks: BackgroundTasks,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SteamAccount:
@@ -230,6 +234,8 @@ def bind_steam_account(
         ) from None
 
     db.refresh(binding)
+    # 服务账号主动向刚绑定的 Steam 账号发起好友请求；失败只记录状态，不影响绑定。
+    background_tasks.add_task(friend_requests.auto_send_friend_request, current_user.id)
     return binding
 
 
@@ -240,6 +246,8 @@ def unbind_steam_account(
 ) -> Response:
     binding = _get_binding(db, current_user.id)
     if binding is not None:
+        # 解绑前撤回仍占用服务账号好友位的待处理请求，避免好友位泄漏。
+        friend_requests.cancel_pending_for_user(db, current_user.id)
         # 好友缓存属于这个绑定账号，解绑时一并清理；赠送记录作为历史保留。
         db.execute(delete(SteamFriend).where(SteamFriend.user_id == current_user.id))
         db.delete(binding)
@@ -285,6 +293,7 @@ def list_steam_friends(
 
 @router.get("/service/friends", response_model=SteamServiceFriendsOut)
 def list_service_friends(
+    refresh: bool = False,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SteamServiceFriendsOut:
@@ -292,16 +301,43 @@ def list_service_friends(
 
     好友来自从 AutoTrade 复用/拷贝的 Steam 社区 Cookie（见 STEAM_SERVICE_COOKIE /
     STEAM_SERVICE_COOKIE_FILE），因此不要求当前登录账号已绑定 Steam。
+    默认读取长期好友缓存；refresh=true 时实时回源并刷新缓存。
     """
 
+    source = "cache"
     try:
-        friends = steam_service.fetch_service_friends()
         service_steam_id = steam_service.service_account_steam_id()
+        if refresh:
+            cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(db)
+            source = "steam"
+        else:
+            if not service_steam_id:
+                # 未配置 Cookie 时仍可读取上一次同步留下的长期缓存。
+                service_steam_id = service_friends.cached_service_steam_id(db)
+            if not service_steam_id:
+                raise SteamServiceError(
+                    "Steam service account SteamID64 is not configured; "
+                    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+                    status_code=503,
+                )
+            cached_friends, synced_at = service_friends.get_cached_friends(db, service_steam_id)
+            if synced_at is None:
+                # 从未同步过：首次请求回源并建立缓存。
+                cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(db)
+                source = "steam"
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
+    # 缓存里出现的服务账号好友说明请求已被接受，顺带更新好友请求状态。
+    if cached_friends:
+        friend_requests.reconcile_accepted(
+            db,
+            service_steam_id,
+            {friend.friend_steam_id for friend in cached_friends},
+        )
+
     # 只查服务账号好友中确实出现在本站绑定表里的 SteamID64，避免全表扫描。
-    friend_ids = [friend["steam_id"] for friend in friends]
+    friend_ids = [friend.friend_steam_id for friend in cached_friends]
     bindings: dict[str, tuple[int, str]] = {}
     if friend_ids:
         rows = db.execute(
@@ -312,14 +348,14 @@ def list_service_friends(
         bindings = {steam_id: (user_id, username) for steam_id, user_id, username in rows}
 
     items: list[ServiceFriendOut] = []
-    for friend in friends:
-        user_id, username = bindings.get(friend["steam_id"], (None, None))
+    for friend in cached_friends:
+        user_id, username = bindings.get(friend.friend_steam_id, (None, None))
         items.append(
             ServiceFriendOut(
-                steam_id=friend["steam_id"],
-                personaname=friend.get("personaname"),
-                profile_url=friend.get("profile_url"),
-                avatar_url=friend.get("avatar_url"),
+                steam_id=friend.friend_steam_id,
+                personaname=friend.personaname,
+                profile_url=friend.profile_url,
+                avatar_url=friend.avatar_url,
                 user_id=user_id,
                 username=username,
             )
@@ -338,8 +374,50 @@ def list_service_friends(
         friend_count=len(items),
         matched_count=sum(1 for item in items if item.user_id is not None),
         friends=items,
-        synced_at=utc_now(),
+        synced_at=synced_at,
+        source=source,
     )
+
+
+@router.get("/friend-requests", response_model=ServiceFriendRequestOut | None)
+def get_friend_request(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ServiceFriendRequest | None:
+    """当前账号的服务账号好友请求状态；顺带取消已超时的请求。"""
+
+    friend_requests.expire_pending_requests(db, user_id=current_user.id)
+    return friend_requests.reconcile_user_request(db, current_user.id)
+
+
+@router.post("/friend-requests", response_model=ServiceFriendRequestOut)
+def create_friend_request(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> ServiceFriendRequest:
+    """以服务账号身份向当前账号绑定的 Steam 账号发起好友请求。
+
+    5 分钟内未处理会自动取消，释放服务账号好友位。
+    """
+
+    try:
+        return friend_requests.ensure_friend_request(db, current_user.id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.delete("/friend-requests", status_code=status.HTTP_204_NO_CONTENT)
+def cancel_friend_request(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """手动取消尚未处理的服务账号好友请求。"""
+
+    try:
+        friend_requests.cancel_friend_request(db, current_user.id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
 @router.get("/gifts/inventory", response_model=SteamGiftInventoryOut)

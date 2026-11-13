@@ -1,7 +1,7 @@
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints
+from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
 
 Username = Annotated[
     str,
@@ -87,6 +87,30 @@ class SteamServiceFriendsOut(BaseModel):
     matched_count: int
     friends: list[ServiceFriendOut]
     synced_at: datetime | None = None
+    # steam：本次实时回源；cache：来自长期好友缓存。
+    source: Literal["steam", "cache"] = "cache"
+
+
+class ServiceFriendRequestOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    target_steam_id: str
+    service_steam_id: str
+    status: Literal["pending", "accepted", "cancelled", "failed"]
+    attempts: int
+    error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    expires_at: datetime | None = None
+    resolved_at: datetime | None = None
+
+    @field_validator("created_at", "updated_at", "expires_at", "resolved_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 GiftIdInput = Annotated[

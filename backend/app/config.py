@@ -34,5 +34,25 @@ STEAM_SERVICE_STEAM_ID = os.getenv("STEAM_SERVICE_STEAM_ID", "").strip()
 
 STEAM_HTTP_TIMEOUT_SECONDS = float(os.getenv("STEAM_HTTP_TIMEOUT_SECONDS", "10"))
 
+# --- 服务账号好友请求与长期缓存 ---
+# 服务账号发出的好友请求会占用好友位；超过该时间未处理就自动取消。
+STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS = float(
+    os.getenv("STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS", "300")
+)
+# 服务账号好友缓存的后台刷新周期；期间接口直接读数据库缓存。
+STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS", "300")
+)
+# 后台维护任务的检查间隔（过期请求取消、缓存刷新）。
+STEAM_MAINTENANCE_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_MAINTENANCE_INTERVAL_SECONDS", "30")
+)
+
 if STEAM_HTTP_TIMEOUT_SECONDS <= 0:
     raise ValueError("STEAM_HTTP_TIMEOUT_SECONDS must be greater than zero")
+if STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS <= 0:
+    raise ValueError("STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS must be greater than zero")
+if STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_MAINTENANCE_INTERVAL_SECONDS <= 0:
+    raise ValueError("STEAM_MAINTENANCE_INTERVAL_SECONDS must be greater than zero")
