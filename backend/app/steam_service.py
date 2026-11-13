@@ -86,6 +86,31 @@ _GIFT_FAILURE_MARKERS = (
     "无法发送",
     "礼物发送失败",
 )
+# Steam 对好友时长有限制时页面没有稳定的错误码，只能按文案做尽力而为的识别。
+# 命中后订单保持 paid，便于人工重试或后续接入自动退款。
+_GIFT_FRIEND_DURATION_PHRASES = (
+    "friends for at least",
+    "friend list for at least",
+    "on your friends list for",
+    "have been friends for",
+    "30 days before sending",
+    "friends for 30",
+    "成为好友满",
+    "好友满30",
+    "好友满 30",
+    "好友已满30",
+    "好友已满 30",
+)
+# 这些文案单独出现可能是页面上的其它说明，需要附近同时出现 friend/好友 才认定。
+_GIFT_FRIEND_DURATION_MARKERS = (
+    "at least 30 days",
+    "thirty (30) days",
+    "30天",
+    "30 天",
+    "三十天",
+    "一个月",
+    "1个月",
+)
 
 
 class SteamServiceError(RuntimeError):
@@ -215,7 +240,11 @@ def _require_api_key() -> None:
 
 def _parse_unix_timestamp(value: object) -> datetime | None:
     try:
-        return datetime.fromtimestamp(int(value), tz=timezone.utc)
+        timestamp = int(value)
+        # Steam 用 0 表示未知/未提供；不能当作 1970 年，否则会被误判为老好友。
+        if timestamp <= 0:
+            return None
+        return datetime.fromtimestamp(timestamp, tz=timezone.utc)
     except (TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -898,6 +927,22 @@ def cancel_sent_friend_request(target_steam_id: str) -> None:
         raise
 
 
+def _mentions_gift_friend_duration_restriction(text: str) -> bool:
+    """尽力识别 Steam 的「好友时长不足」文案，避免把普通失败误判成成功。"""
+
+    lowered = text.lower()
+    if any(phrase in lowered for phrase in _GIFT_FRIEND_DURATION_PHRASES):
+        return True
+    for marker in _GIFT_FRIEND_DURATION_MARKERS:
+        start = 0
+        while (index := lowered.find(marker, start)) != -1:
+            window = lowered[max(0, index - 200) : index + len(marker) + 200]
+            if "friend" in window or "好友" in window:
+                return True
+            start = index + len(marker)
+    return False
+
+
 def _extract_gift_id(description: dict) -> str | None:
     # 不同版本的库存接口把赠送链接放在 actions / owner_actions 中，
     # 直接在整个描述里搜索最稳妥。
@@ -1110,6 +1155,15 @@ def _send_gift_with_session(
 
     if any(marker in lowered_url or marker in lowered_body for marker in _GIFT_SUCCESS_MARKERS):
         return
+
+    # 好友时长限制是赠送失败中最需要区分的一类：它不代表礼物 ID/会话有问题，
+    # 而是收礼人的好友关系还不够老。单独返回 code，业务层可保留 paid 订单待退款/重试。
+    if _mentions_gift_friend_duration_restriction(lowered_body):
+        raise SteamServiceError(
+            "Steam requires a longer friendship before this gift can be sent",
+            status_code=409,
+            code="friend_duration_restricted",
+        )
 
     if any(marker in lowered_body for marker in _GIFT_FAILURE_MARKERS):
         raise SteamServiceError("Steam rejected the gift request", status_code=502)

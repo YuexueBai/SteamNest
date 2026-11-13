@@ -133,6 +133,38 @@ class ServiceFriendSync(Base):
     friend_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
+class ServiceFriendship(Base):
+    """服务账号与某个 Steam 账号成为好友的时间记录。
+
+    Steam 社区好友页只暴露好友 ID/昵称，不暴露成为好友的时间，因此这里同时记录
+    项目首次观察到好友关系的时间、好友请求被接受的时间（项目内记录），以及
+    Steam Web API ``GetFriendList`` 返回的精确 ``friend_since``，用于赠送资格判断。
+
+    好友关系从服务账号好友列表消失时，对应记录会随缓存一起删除；重新加好友后
+    会重新开始计时，避免旧的成为好友时间被错误复用。
+    """
+
+    __tablename__ = "service_friendships"
+    __table_args__ = (
+        UniqueConstraint(
+            "service_steam_id",
+            "friend_steam_id",
+            name="uq_service_friendships_account_friend",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    service_steam_id: Mapped[str] = mapped_column(String(17), nullable=False, index=True)
+    friend_steam_id: Mapped[str] = mapped_column(String(17), nullable=False, index=True)
+    # 项目第一次确认这段好友关系的时间（好友缓存首次看到或好友请求被接受）。
+    first_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # 项目内发起的好友请求被接受（或确认已是好友）的时间。
+    accepted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Steam Web API GetFriendList 的 friend_since（精确的成为好友时间）。
+    friend_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class ServiceFriendRequest(Base):
     """服务账号发给站点账号所绑定 Steam 账号的好友请求。
 

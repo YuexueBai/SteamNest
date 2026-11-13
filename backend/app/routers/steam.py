@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 import app.friend_requests as friend_requests
 import app.game_catalog as game_catalog
 import app.game_orders as game_orders
+import app.gift_eligibility as gift_eligibility
 import app.service_friends as service_friends
 import app.steam_service as steam_service
 from app.config import STEAM_PAYMENT_CALLBACK_SECRET, STEAM_PAYMENT_MODE
@@ -34,6 +35,7 @@ from app.models import (
 from app.schemas import (
     GameOrderCreate,
     GameOrderOut,
+    GiftEligibilityOut,
     PaymentCallbackIn,
     ServiceFriendOut,
     ServiceFriendRequestOut,
@@ -477,6 +479,28 @@ def cancel_friend_request(
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/gift-eligibility", response_model=GiftEligibilityOut)
+def get_gift_eligibility(
+    refresh: bool = False,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GiftEligibilityOut:
+    """服务账号向当前绑定账号赠送游戏的资格。
+
+    需求 8：Steam 对好友时长有限制，下单/赠送前至少要确认成为好友满
+    ``STEAM_GIFT_MIN_FRIEND_DAYS`` 天（默认 30 天）。refresh=true 时实时刷新
+    服务账号好友缓存并从 Steam Web API 获取精确的 friend_since。
+    """
+
+    try:
+        eligibility = gift_eligibility.check_service_gift_eligibility(
+            db, current_user.id, refresh=refresh
+        )
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return GiftEligibilityOut(**eligibility.__dict__)
 
 
 @router.get("/gifts/inventory", response_model=SteamGiftInventoryOut)

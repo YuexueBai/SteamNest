@@ -1,0 +1,306 @@
+"""服务账号赠送资格判断（需求 8）。
+
+Steam 对新加好友的礼物发送存在时间限制（用户侧经验为成为好友满 1 个月），
+但 Steam 没有公开接口可以直接查询「某个收礼人是否满足赠送资格」。因此这里采用
+保守的本地判断：
+
+1. 优先使用 Steam Web API ``ISteamUser/GetFriendList/v1`` 返回的 ``friend_since``；
+2. 其次使用绑定账号好友缓存里服务账号的 ``friend_since``（同样来自 GetFriendList）；
+3. 再使用项目记录的好友请求被接受时间；
+4. 最后使用项目第一次在服务账号好友缓存中看到该好友的时间；
+5. 以上都无法确认时，按 ``STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE`` 决定放行或阻止。
+
+第 3、4 项都是「项目观察到好友关系」的时间上界，真实成为好友时间不会晚于它，
+因此用它们算出的好友时长只会偏短，不会把不满足条件的账号误判为满足条件。
+
+Steam 商店的 ``checkout/sendgift/<gift_id>`` 只有在真正提交赠送时才会校验好友
+时长；若返回相关限制文案，``steam_service`` 会标记为
+``friend_duration_restricted``，订单保留 paid 状态，等待人工重试或后续退款。
+"""
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+import app.service_friends as service_friends
+import app.steam_service as steam_service
+from app.config import (
+    STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE,
+    STEAM_GIFT_MIN_FRIEND_DAYS,
+)
+from app.models import (
+    ServiceFriend,
+    ServiceFriendRequest,
+    ServiceFriendship,
+    SteamAccount,
+    SteamFriend,
+)
+from app.security import ensure_utc, utc_now
+from app.steam_service import SteamServiceError
+
+# 资格判断结果
+ELIGIBLE = "eligible"
+NOT_FRIEND = "not_friend"
+TOO_RECENT = "friendship_too_recent"
+UNKNOWN = "friend_since_unknown"
+CHECK_DISABLED = "check_disabled"
+
+# 成为好友时间的来源
+SOURCE_STEAM_API = "steam_api"
+SOURCE_USER_FRIEND_LIST = "user_friend_list"
+SOURCE_FRIEND_REQUEST = "friend_request"
+SOURCE_SERVICE_FRIEND_CACHE = "service_friend_cache"
+SOURCE_UNKNOWN = "unknown"
+
+_SERVICE_STEAM_ID_ERROR = (
+    "Steam service account SteamID64 is not configured; "
+    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
+)
+_SERVICE_NOT_FRIEND_ERROR = "The service account has not added this Steam account as a friend"
+_FRIEND_SINCE_UNKNOWN_ERROR = (
+    "Unable to confirm when the service account became friends with this Steam account"
+)
+
+
+@dataclass(frozen=True)
+class GiftEligibility:
+    eligible: bool
+    reason: str
+    service_steam_id: str | None
+    friend_since: datetime | None
+    friendship_days: int | None
+    required_friend_days: int
+    source: str
+    eligible_at: datetime | None
+    checked_at: datetime
+
+
+def friendship_too_recent_detail(required_days: int | None = None) -> str:
+    """下单/赠送接口返回给前端的固定格式错误文案。"""
+
+    days = STEAM_GIFT_MIN_FRIEND_DAYS if required_days is None else required_days
+    return (
+        "The service account friendship is too recent to send gifts "
+        f"(requires {days} days)"
+    )
+
+
+def _resolve_friend_since(
+    db: Session,
+    user_id: int,
+    service_steam_id: str,
+    target_steam_id: str,
+    tracking: ServiceFriendship | None,
+) -> tuple[datetime | None, str]:
+    """返回 (成为好友的起始时间, 来源)，无法确认时返回 (None, unknown)。"""
+
+    # Steam Web API 的 friend_since 是最精确的数据源。
+    if tracking is not None and tracking.friend_since is not None:
+        return ensure_utc(tracking.friend_since), SOURCE_STEAM_API
+
+    # 绑定账号自己的好友列表里也能拿到服务账号的 friend_since（需求 3 的缓存）。
+    user_friend = db.scalar(
+        select(SteamFriend).where(
+            SteamFriend.user_id == user_id,
+            SteamFriend.friend_steam_id == service_steam_id,
+        )
+    )
+    if user_friend is not None and user_friend.friend_since is not None:
+        return ensure_utc(user_friend.friend_since), SOURCE_USER_FRIEND_LIST
+
+    # 项目内记录的都是「检测到好友关系」的时间上界，取其中最晚的一个作为保守估计：
+    # 真实成为好友时间 <= 记录时间，因此估算出的好友时长只会更短。
+    candidates: list[tuple[datetime, str]] = []
+    if tracking is not None:
+        # 好友时间记录是需求 8 的权威项目内记录；这里不再混入好友请求行，
+        # 避免历史请求状态被重新确认时把接受时间刷新到更晚。
+        if tracking.accepted_at is not None:
+            candidates.append(
+                (ensure_utc(tracking.accepted_at), SOURCE_FRIEND_REQUEST)
+            )
+        if tracking.first_seen_at is not None:
+            candidates.append(
+                (ensure_utc(tracking.first_seen_at), SOURCE_SERVICE_FRIEND_CACHE)
+            )
+    else:
+        # 兼容需求 8 上线前已有的好友请求记录（没有 service_friendships 行）。
+        request_row = db.get(ServiceFriendRequest, user_id)
+        if (
+            request_row is not None
+            and request_row.status == "accepted"
+            and request_row.service_steam_id == service_steam_id
+            and request_row.target_steam_id == target_steam_id
+            and request_row.resolved_at is not None
+        ):
+            candidates.append(
+                (ensure_utc(request_row.resolved_at), SOURCE_FRIEND_REQUEST)
+            )
+
+    if not candidates:
+        return None, SOURCE_UNKNOWN
+    return max(candidates, key=lambda item: item[0])
+
+
+def _load_friend_and_tracking(
+    db: Session, service_steam_id: str, target_steam_id: str
+) -> tuple[ServiceFriend | None, ServiceFriendship | None]:
+    friend = db.scalar(
+        select(ServiceFriend).where(
+            ServiceFriend.service_steam_id == service_steam_id,
+            ServiceFriend.friend_steam_id == target_steam_id,
+        )
+    )
+    tracking = service_friends.get_friendship_tracking(
+        db, service_steam_id, target_steam_id
+    )
+    return friend, tracking
+
+
+def check_service_gift_eligibility(
+    db: Session,
+    user_id: int,
+    *,
+    refresh: bool = False,
+) -> GiftEligibility:
+    """判断当前用户绑定账号能否接收服务账号的礼物。
+
+    ``refresh=True`` 时会实时刷新服务账号好友缓存（含 Steam API 的 friend_since）；
+    默认优先使用长期缓存，避免每次浏览游戏都访问 Steam。
+    """
+
+    binding = db.get(SteamAccount, user_id)
+    if binding is None:
+        raise SteamServiceError("Bind a Steam account first", status_code=409)
+
+    service_steam_id = (
+        steam_service.service_account_steam_id()
+        or service_friends.cached_service_steam_id(db)
+    )
+    if not service_steam_id:
+        raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
+
+    friend, tracking = _load_friend_and_tracking(
+        db, service_steam_id, binding.steam_id
+    )
+
+    # 好友缓存/时间记录缺失时回源一次；回源失败但仍有旧好友缓存时继续使用缓存。
+    if refresh or friend is None or tracking is None:
+        try:
+            friends, synced_service_steam_id, _ = service_friends.sync_service_friends(db)
+        except SteamServiceError:
+            if friend is None:
+                raise
+        else:
+            service_steam_id = synced_service_steam_id
+            friend = next(
+                (
+                    item
+                    for item in friends
+                    if item.friend_steam_id == binding.steam_id
+                ),
+                None,
+            )
+            tracking = service_friends.get_friendship_tracking(
+                db, service_steam_id, binding.steam_id
+            )
+
+    now = utc_now()
+    if friend is None:
+        return GiftEligibility(
+            eligible=False,
+            reason=NOT_FRIEND,
+            service_steam_id=service_steam_id,
+            friend_since=None,
+            friendship_days=None,
+            required_friend_days=max(STEAM_GIFT_MIN_FRIEND_DAYS, 0),
+            source=SOURCE_UNKNOWN,
+            eligible_at=None,
+            checked_at=now,
+        )
+
+    if STEAM_GIFT_MIN_FRIEND_DAYS <= 0:
+        # 明确关闭检查时，仍要求双方是好友（上面的 friend 判断已满足）。
+        return GiftEligibility(
+            eligible=True,
+            reason=CHECK_DISABLED,
+            service_steam_id=service_steam_id,
+            friend_since=None,
+            friendship_days=None,
+            required_friend_days=0,
+            source=SOURCE_UNKNOWN,
+            eligible_at=None,
+            checked_at=now,
+        )
+
+    friend_since, source = _resolve_friend_since(
+        db,
+        user_id,
+        service_steam_id,
+        binding.steam_id,
+        tracking,
+    )
+    if friend_since is None:
+        return GiftEligibility(
+            eligible=STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE,
+            reason=UNKNOWN,
+            service_steam_id=service_steam_id,
+            friend_since=None,
+            friendship_days=None,
+            required_friend_days=STEAM_GIFT_MIN_FRIEND_DAYS,
+            source=SOURCE_UNKNOWN,
+            eligible_at=None,
+            checked_at=now,
+        )
+
+    elapsed_seconds = (now - friend_since).total_seconds()
+    friendship_days = max(0, int(elapsed_seconds // 86400))
+    eligible = elapsed_seconds >= STEAM_GIFT_MIN_FRIEND_DAYS * 86400
+    return GiftEligibility(
+        eligible=eligible,
+        reason=ELIGIBLE if eligible else TOO_RECENT,
+        service_steam_id=service_steam_id,
+        friend_since=friend_since,
+        friendship_days=friendship_days,
+        required_friend_days=STEAM_GIFT_MIN_FRIEND_DAYS,
+        source=source,
+        eligible_at=None
+        if eligible
+        else friend_since + timedelta(days=STEAM_GIFT_MIN_FRIEND_DAYS),
+        checked_at=now,
+    )
+
+
+def ensure_service_gift_eligibility(
+    db: Session, user_id: int, *, refresh: bool = False
+) -> GiftEligibility:
+    """下单/赠送前调用；不满足条件时抛出带明确原因的错误。"""
+
+    eligibility = check_service_gift_eligibility(db, user_id, refresh=refresh)
+    if eligibility.eligible:
+        return eligibility
+
+    if eligibility.reason == NOT_FRIEND:
+        raise SteamServiceError(
+            _SERVICE_NOT_FRIEND_ERROR,
+            status_code=409,
+            code="service_not_friend",
+        )
+    if eligibility.reason == TOO_RECENT:
+        raise SteamServiceError(
+            friendship_too_recent_detail(eligibility.required_friend_days),
+            status_code=409,
+            code="friendship_too_recent",
+        )
+    if eligibility.reason == UNKNOWN:
+        raise SteamServiceError(
+            _FRIEND_SINCE_UNKNOWN_ERROR,
+            status_code=409,
+            code="friend_since_unknown",
+        )
+    raise SteamServiceError(
+        "Gift eligibility check failed",
+        status_code=409,
+        code="gift_ineligible",
+    )

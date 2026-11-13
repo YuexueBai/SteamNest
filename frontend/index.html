@@ -196,6 +196,7 @@
           </div>
         </div>
         <div class="steam-body">
+          <p id="gift-eligibility" class="hint gift-eligibility">赠送资格：正在检查…</p>
           <form id="game-search-form" class="gift-form">
             <label class="field" for="game-query">
               <span>搜索游戏</span>
@@ -219,7 +220,7 @@
             <input id="order-message" type="text" maxlength="512" autocomplete="off"
                    placeholder="下单后随礼物一起发送">
           </label>
-          <p class="hint">下单前会校验服务账号已与当前 Steam 账号成为好友，并锁定一份礼物库存；支付成功后由服务账号直接赠送。</p>
+          <p class="hint">下单前会校验服务账号已与当前 Steam 账号成为好友并满足赠送资格（默认成为好友满 30 天），并锁定一份礼物库存；支付成功后由服务账号直接赠送。</p>
           <p id="orders-status" class="hint">我的订单：尚未加载。</p>
           <ul id="orders-list" class="gifts-list" aria-live="polite"></ul>
         </div>

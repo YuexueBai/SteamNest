@@ -57,6 +57,16 @@ STEAM_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_ORDER_HOLD_SECONDS", "900"))
 STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "mock").strip().lower()
 STEAM_PAYMENT_CALLBACK_SECRET = os.getenv("STEAM_PAYMENT_CALLBACK_SECRET", "").strip()
 
+# --- 赠送资格（需求 8）---
+# Steam 对新加好友的礼物发送有限制（经验值为成为好友满 1 个月），且没有公开接口
+# 可以查询某个收礼人是否满足限制。这里以下单/赠送前的好友时长判断作为保守策略；
+# 设为 0 可关闭检查。
+STEAM_GIFT_MIN_FRIEND_DAYS = int(os.getenv("STEAM_GIFT_MIN_FRIEND_DAYS", "30"))
+# 无法从 Steam API 或项目记录确认成为好友时间时，是否仍然允许下单/赠送。
+STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE = os.getenv(
+    "STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE", ""
+).strip().lower() in ("1", "true", "yes", "on")
+
 # --- 服务账号好友请求与长期缓存 ---
 # 服务账号发出的好友请求会占用好友位；超过该时间未处理就自动取消。
 STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS = float(
@@ -85,6 +95,8 @@ if STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_ORDER_HOLD_SECONDS must be greater than zero")
+if STEAM_GIFT_MIN_FRIEND_DAYS < 0:
+    raise ValueError("STEAM_GIFT_MIN_FRIEND_DAYS must be zero or greater")
 if STEAM_PAYMENT_MODE not in ("mock", "callback"):
     raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:

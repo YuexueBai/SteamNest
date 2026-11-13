@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.game_catalog as game_catalog
+import app.gift_eligibility as gift_eligibility
 import app.service_friends as service_friends
 import app.steam_service as steam_service
 from app.config import STEAM_ORDER_HOLD_SECONDS, STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS
@@ -276,7 +277,9 @@ def create_order(
     binding = _require_binding(db, user_id)
     service_steam_id = _require_service_steam_id()
     _require_service_store_session(service_steam_id)
-    ensure_service_friend(db, service_steam_id, binding.steam_id)
+    # 需求 8：下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
+    # 赠送限制；不满足时不创建订单、不锁定礼物，避免付款后无法赠送。
+    gift_eligibility.ensure_service_gift_eligibility(db, user_id)
 
     details = steam_service.fetch_game_details(app_id)
     # 顺带把详情与价格写回目录，后续浏览游戏大全时可直接展示缓存价格。
@@ -399,6 +402,8 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
         service_steam_id = _require_service_steam_id()
         _require_service_store_session(service_steam_id)
         friend = ensure_service_friend(db, service_steam_id, order.recipient_steam_id)
+        # 支付与下单之间可能过去较久，赠送前再确认一次好友时长。
+        gift_eligibility.ensure_service_gift_eligibility(db, order.user_id)
     except SteamServiceError as exc:
         # 已支付订单保留 paid 状态，并把失败原因写回订单方便重试与排查。
         _set_error(order, exc.detail, now)
@@ -432,6 +437,17 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
             order.signature,
         )
     except SteamServiceError as exc:
+        # Steam 明确表示好友时长不足时，把订单错误统一成资格判断的文案；订单保持
+        # paid，后续可等待好友时长满足后重试，或由外部退款流程处理。
+        if exc.code == "friend_duration_restricted":
+            detail = gift_eligibility.friendship_too_recent_detail()
+            _set_error(order, detail, now)
+            db.commit()
+            raise SteamServiceError(
+                detail,
+                status_code=409,
+                code="friendship_too_recent",
+            ) from exc
         _set_error(order, exc.detail, now)
         db.commit()
         raise
