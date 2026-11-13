@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="SteamNest 账号注册、登录与退出验收页面">
+  <title>SteamNest · 账号中心</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2224%22 fill=%22%2338bdf8%22/><text x=%2250%22 y=%2270%22 font-size=%2256%22 font-family=%22Arial%22 font-weight=%22bold%22 text-anchor=%22middle%22 fill=%22%230b1220%22>S</text></svg>">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="card">
+    <header class="brand">
+      <div class="logo" aria-hidden="true">SN</div>
+      <div>
+        <h1>SteamNest</h1>
+        <p class="subtitle">账号注册 · 登录 · 退出 验收</p>
+      </div>
+    </header>
+
+    <!-- 未登录：登录 / 注册 -->
+    <section id="guest-view">
+      <div class="tabs" role="tablist" aria-label="账号操作">
+        <button class="tab active" type="button" role="tab" id="login-tab" data-tab="login"
+                aria-selected="true" aria-controls="login-form">登录</button>
+        <button class="tab" type="button" role="tab" id="register-tab" data-tab="register"
+                aria-selected="false" aria-controls="register-form">注册</button>
+      </div>
+
+      <form id="login-form" class="panel" role="tabpanel" aria-labelledby="login-tab">
+        <label class="field" for="login-username">
+          <span>用户名</span>
+          <input id="login-username" name="username" type="text" autocomplete="username"
+                 minlength="3" maxlength="32" placeholder="请输入用户名" required>
+        </label>
+        <label class="field" for="login-password">
+          <span>密码</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password"
+                 minlength="8" maxlength="128" placeholder="请输入密码" required>
+        </label>
+        <button class="btn primary" type="submit">登 录</button>
+      </form>
+
+      <form id="register-form" class="panel hidden" role="tabpanel" aria-labelledby="register-tab">
+        <label class="field" for="register-username">
+          <span>用户名</span>
+          <input id="register-username" name="username" type="text" autocomplete="username"
+                 minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+"
+                 placeholder="3-32 位字母、数字、_ . -" required>
+        </label>
+        <label class="field" for="register-password">
+          <span>密码</span>
+          <input id="register-password" name="password" type="password" autocomplete="new-password"
+                 minlength="8" maxlength="128" placeholder="至少 8 位" required>
+        </label>
+        <label class="field" for="register-confirm">
+          <span>确认密码</span>
+          <input id="register-confirm" name="confirm" type="password" autocomplete="new-password"
+                 minlength="8" maxlength="128" placeholder="请再次输入密码" required>
+        </label>
+        <p class="hint">用户名 3-32 位，仅限字母、数字、下划线、点和短横线；密码至少 8 位。</p>
+        <button class="btn primary" type="submit">注 册</button>
+      </form>
+    </section>
+
+    <!-- 已登录：当前账号 / 退出 -->
+    <section id="user-view" class="hidden">
+      <p class="eyebrow">已登录</p>
+      <div class="user-badge">
+        <span id="user-avatar" class="avatar" aria-hidden="true">?</span>
+        <div class="user-meta">
+          <strong id="user-name">—</strong>
+          <small id="token-expiry">登录状态有效</small>
+        </div>
+      </div>
+      <button id="logout-btn" class="btn danger" type="button">退出登录</button>
+    </section>
+
+    <p id="message" class="message" role="status" aria-live="polite"></p>
+  </main>
+
+  <noscript>
+    <p class="noscript">该验收页面需要启用 JavaScript。</p>
+  </noscript>
+
+  <script src="app.js"></script>
+</body>
+</html>
