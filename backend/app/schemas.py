@@ -70,6 +70,25 @@ class SteamFriendsOut(BaseModel):
     source: Literal["steam", "cache"] = "steam"
 
 
+class ServiceFriendOut(BaseModel):
+    """服务账号好友；若该 Steam 已被站点账号绑定，则带上站点账号信息。"""
+
+    steam_id: str
+    personaname: str | None = None
+    profile_url: str | None = None
+    avatar_url: str | None = None
+    user_id: int | None = None
+    username: str | None = None
+
+
+class SteamServiceFriendsOut(BaseModel):
+    service_steam_id: str | None = None
+    friend_count: int
+    matched_count: int
+    friends: list[ServiceFriendOut]
+    synced_at: datetime | None = None
+
+
 GiftIdInput = Annotated[
     str,
     StringConstraints(strip_whitespace=True, min_length=1, max_length=32, pattern=r"^\d+$"),

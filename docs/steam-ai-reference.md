@@ -13,6 +13,7 @@
 | --- | --- | --- |
 | 好友列表 | `ISteamUser/GetFriendList/v1` | 需要 Steam Web API Key；好友列表私密时上游返回 401/403 |
 | 好友资料 | `ISteamUser/GetPlayerSummaries/v2` | 单次最多 100 个 SteamID，需分批 |
+| 服务账号好友 | `GET /profiles/<steamid>/friends/` + 社区 Cookie | 复用 AutoTrade 的登录 Cookie；无需 API Key |
 | 礼物库存 | `GET /inventory/<steamid>/753/1` | 未拆开的礼物副本在 app 753、context 1；详情中带 `checkout/sendgift/<gift_id>` |
 | 游戏赠送 | `POST /checkout/sendgift/<gift_id>` | Steam 无公开赠送 API，必须复用已登录商店会话（Cookie） |
 
@@ -53,6 +54,24 @@ GET https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=<API_KEY>
 
 - `personastate`：0 离线、1 在线、2 忙碌、3 离开、4 打盹、5 想交易、6 想玩游戏。
 - 单次最多 100 个 ID，超过需要分批请求后合并。
+
+### 2.3 通过服务账号 Cookie 读取好友（复用 AutoTrade 登录态）
+
+目标服务账号的好友也可以不依赖 API Key，直接用该账号已登录的社区 Cookie 抓取：
+
+```http
+GET https://steamcommunity.com/profiles/<SteamID64>/friends/?l=english
+Cookie: sessionid=...; steamLoginSecure=<SteamID64>||<token>
+```
+
+- 好友块为 `<div class="friend_block_v2" data-steamid="<SteamID64>">`，
+  昵称在 `friend_block_name` 中，头像与主页链接也在块内。
+- 页面重定向到 `/login/` 说明 Cookie 失效；出现 `profile_private_info` 说明资料/好友列表私密。
+- 服务账号 SteamID64 优先取配置，否则从 `steamLoginSecure` 的前半段解析。
+- Cookie 可直接复用 AutoTrade 保存的值（支持原始串、JSON、Netscape cookies.txt），
+  只保存在服务端，不下发前端。
+
+读取到的好友 ID 与 `steam_accounts.steam_id` 做匹配，即可得到「服务账号好友 → 站点账号」映射。
 
 ## 3. 礼物库存
 
@@ -128,20 +147,23 @@ sessionid=<sessionid>
 | `backend/app/steam_service.py` | Steam Web API 好友/资料、库存解析、sendgift 表单赠送 |
 | `backend/app/models.py` | `SteamFriend` 好友缓存、`SteamGift` 赠送记录 |
 | `backend/app/schemas.py` | 好友/礼物请求与响应模型 |
-| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/gifts`、`/steam/gifts/inventory` |
-| `backend/app/config.py` | API Key、商店会话、超时等环境变量 |
-| `frontend/` | 好友列表、礼物库存选择、赠送与记录展示 |
+| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/gifts`、`/steam/gifts/inventory` |
+| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、超时等环境变量 |
+| `frontend/` | 好友列表、服务账号好友匹配、礼物库存选择、赠送与记录展示 |
 
 对外接口：
 
 - `GET /steam/friends?refresh=true|false`
+- `GET /steam/service/friends`（服务账号 Cookie → 好友 → 匹配站点绑定账号）
 - `GET /steam/gifts/inventory`
 - `POST /steam/gifts`
 - `GET /steam/gifts`
 
 ## 7. 已知限制
 
-- Steam Web API Key 只用于好友/资料读取，不能用于赠送。
+- Steam Web API Key 只用于好友/资料读取，不能用于赠送；服务账号好友页改用 Cookie 读取，
+  不受 API Key 限制，但 Cookie 过期后需要重新从 AutoTrade 同步。
+- 服务账号好友页返回的是公开昵称/头像，站点账号匹配只依据 SteamID64。
 - 库存接口依赖账号库存公开；私密库存返回 403，此时只能手动填写礼物 ID。
 - 赠送为同步调用，受 `STEAM_HTTP_TIMEOUT_SECONDS` 限制；生产环境可改造为异步任务队列。
 - 未实现礼物退款、撤销、批量赠送；失败重试需要用户重新发起（库存礼物未被消耗时可重试）。

@@ -11,6 +11,7 @@ from app.database import get_db
 from app.dependencies import get_current_user
 from app.models import SteamAccount, SteamFriend, SteamGift, User
 from app.schemas import (
+    ServiceFriendOut,
     SteamAccountOut,
     SteamBindRequest,
     SteamBindingOut,
@@ -20,6 +21,7 @@ from app.schemas import (
     SteamGiftInventoryItemOut,
     SteamGiftInventoryOut,
     SteamGiftOut,
+    SteamServiceFriendsOut,
 )
 from app.security import utc_now
 from app.steam_service import SteamServiceError
@@ -278,6 +280,65 @@ def list_steam_friends(
         friends=[_friend_to_out(friend) for friend in friends],
         synced_at=synced_at,
         source="cache",
+    )
+
+
+@router.get("/service/friends", response_model=SteamServiceFriendsOut)
+def list_service_friends(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamServiceFriendsOut:
+    """读取目标服务账号的好友，并匹配已绑定这些 Steam 账号的站点用户。
+
+    好友来自从 AutoTrade 复用/拷贝的 Steam 社区 Cookie（见 STEAM_SERVICE_COOKIE /
+    STEAM_SERVICE_COOKIE_FILE），因此不要求当前登录账号已绑定 Steam。
+    """
+
+    try:
+        friends = steam_service.fetch_service_friends()
+        service_steam_id = steam_service.service_account_steam_id()
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    # 只查服务账号好友中确实出现在本站绑定表里的 SteamID64，避免全表扫描。
+    friend_ids = [friend["steam_id"] for friend in friends]
+    bindings: dict[str, tuple[int, str]] = {}
+    if friend_ids:
+        rows = db.execute(
+            select(SteamAccount.steam_id, User.id, User.username)
+            .join(User, User.id == SteamAccount.user_id)
+            .where(SteamAccount.steam_id.in_(friend_ids))
+        ).all()
+        bindings = {steam_id: (user_id, username) for steam_id, user_id, username in rows}
+
+    items: list[ServiceFriendOut] = []
+    for friend in friends:
+        user_id, username = bindings.get(friend["steam_id"], (None, None))
+        items.append(
+            ServiceFriendOut(
+                steam_id=friend["steam_id"],
+                personaname=friend.get("personaname"),
+                profile_url=friend.get("profile_url"),
+                avatar_url=friend.get("avatar_url"),
+                user_id=user_id,
+                username=username,
+            )
+        )
+
+    # 已匹配站点账号的好友排在前面，其余按昵称排序，便于核对。
+    items.sort(
+        key=lambda item: (
+            item.user_id is None,
+            (item.personaname or item.steam_id).casefold(),
+        )
+    )
+
+    return SteamServiceFriendsOut(
+        service_steam_id=service_steam_id,
+        friend_count=len(items),
+        matched_count=sum(1 for item in items if item.user_id is not None),
+        friends=items,
+        synced_at=utc_now(),
     )
 
 
