@@ -503,6 +503,111 @@ h1 {
   color: var(--danger);
 }
 
+.shop-mark {
+  background: linear-gradient(135deg, #f472b6, #8b5cf6);
+}
+
+.shop-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.shop-pager .btn {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 8px 14px;
+  font-size: 0.82rem;
+}
+
+.game-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 420px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.game-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.07);
+}
+
+.game-cover {
+  width: 72px;
+  height: 34px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 6px;
+  font-size: 0.82rem;
+  font-weight: 800;
+  color: #04101f;
+  background: linear-gradient(135deg, #66c0f4, #2a6f97);
+}
+
+.game-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.game-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.game-meta strong {
+  overflow: hidden;
+  font-size: 0.84rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.game-meta small {
+  overflow: hidden;
+  font-size: 0.7rem;
+  color: var(--muted);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.game-meta .game-stock-empty {
+  color: var(--danger);
+  white-space: normal;
+}
+
+.game-buy-btn {
+  width: auto;
+  flex: 0 0 auto;
+  padding: 8px 12px;
+  font-size: 0.78rem;
+  letter-spacing: 0;
+}
+
+.order-item .order-actions {
+  margin-top: 8px;
+}
+
+.order-item .order-actions .btn {
+  padding: 7px 12px;
+  font-size: 0.78rem;
+}
+
 .status-pill {
   flex: none;
   padding: 2px 8px;
@@ -526,6 +631,26 @@ h1 {
 .status-pill.failed {
   color: var(--danger);
   background: rgba(248, 113, 113, 0.12);
+}
+
+.status-pill.pending_payment {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.status-pill.paid {
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.status-pill.gifted {
+  color: var(--success);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+.status-pill.cancelled {
+  color: var(--muted);
+  background: rgba(148, 163, 184, 0.15);
 }
 
 .message {

@@ -1,18 +1,40 @@
 import re
+import secrets
 from datetime import datetime
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Response, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Response,
+    status,
+)
 from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.friend_requests as friend_requests
+import app.game_catalog as game_catalog
+import app.game_orders as game_orders
 import app.service_friends as service_friends
 import app.steam_service as steam_service
+from app.config import STEAM_PAYMENT_CALLBACK_SECRET, STEAM_PAYMENT_MODE
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models import ServiceFriendRequest, SteamAccount, SteamFriend, SteamGift, User
+from app.models import (
+    GameOrder,
+    ServiceFriendRequest,
+    SteamAccount,
+    SteamFriend,
+    SteamGift,
+    User,
+)
 from app.schemas import (
+    GameOrderCreate,
+    GameOrderOut,
+    PaymentCallbackIn,
     ServiceFriendOut,
     ServiceFriendRequestOut,
     SteamAccountOut,
@@ -20,6 +42,11 @@ from app.schemas import (
     SteamBindingOut,
     SteamFriendOut,
     SteamFriendsOut,
+    SteamGameCatalogSyncOut,
+    SteamGameDetailOut,
+    SteamGameListOut,
+    SteamGamePriceOut,
+    SteamGameSummaryOut,
     SteamGiftCreate,
     SteamGiftInventoryItemOut,
     SteamGiftInventoryOut,
@@ -34,6 +61,8 @@ router = APIRouter(prefix="/steam", tags=["steam"])
 # SteamID64 是 17 位数字，个人账号以 7656 开头；其余格式在入库前统一换算。
 _STEAM_ID64_BASE = 76561197960265728
 _STEAM_ID64_RE = re.compile(r"7656\d{13}")
+# GetAppList 不带图片；本地目录条目可用 Steam CDN 的 header 图作为封面。
+_STEAM_HEADER_IMAGE_URL = "https://cdn.cloudflare.steamstatic.com/steam/apps/{app_id}/header.jpg"
 _PROFILE_URL_RE = re.compile(r"steamcommunity\.com/profiles/(\d{17})", re.IGNORECASE)
 _STEAM_ID2_RE = re.compile(r"STEAM_[0-5]:([01]):(\d+)", re.IGNORECASE)
 _STEAM_ID3_RE = re.compile(r"\[?U:1:(\d+)\]?", re.IGNORECASE)
@@ -95,6 +124,34 @@ def _sort_friends(friends: list[SteamFriend]) -> list[SteamFriend]:
             friend.persona_state in (None, 0),
             (friend.personaname or "").casefold(),
         ),
+    )
+
+
+def _refresh_service_gift_cache(db: Session) -> None:
+    """列表/详情接口尽力刷新服务账号礼物库存；未配置时静默跳过。"""
+
+    try:
+        game_orders.sync_service_gifts(db)
+    except SteamServiceError:
+        pass
+
+
+def _game_summary(
+    *,
+    app_id: int,
+    name: str,
+    image_url: str | None,
+    price: dict | None,
+    category: str | None,
+    stock: dict[int, int],
+) -> SteamGameSummaryOut:
+    return SteamGameSummaryOut(
+        app_id=app_id,
+        name=name,
+        image_url=image_url,
+        price=SteamGamePriceOut(**price) if price else None,
+        available_gifts=stock.get(app_id, 0),
+        category=category,
     )
 
 
@@ -248,6 +305,8 @@ def unbind_steam_account(
     if binding is not None:
         # 解绑前撤回仍占用服务账号好友位的待处理请求，避免好友位泄漏。
         friend_requests.cancel_pending_for_user(db, current_user.id)
+        # 未支付订单锁定的礼物副本也要释放，已支付订单保留等待人工处理。
+        game_orders.cancel_pending_orders_for_user(db, current_user.id)
         # 好友缓存属于这个绑定账号，解绑时一并清理；赠送记录作为历史保留。
         db.execute(delete(SteamFriend).where(SteamFriend.user_id == current_user.id))
         db.delete(binding)
@@ -527,3 +586,262 @@ def create_steam_gift(
     db.commit()
     db.refresh(gift)
     return gift
+
+
+@router.get("/games/featured", response_model=SteamGameListOut)
+def list_featured_games(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGameListOut:
+    """Steam 商店热销/新品/特惠，作为游戏选择页的默认推荐。"""
+
+    _refresh_service_gift_cache(db)
+    try:
+        items = steam_service.fetch_featured_games()
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    stock = game_catalog.available_gift_counts(db, [item["app_id"] for item in items])
+    games = [
+        _game_summary(
+            app_id=item["app_id"],
+            name=item["name"],
+            image_url=item.get("image_url"),
+            price=item.get("price"),
+            category=item.get("category"),
+            stock=stock,
+        )
+        for item in items
+    ]
+    return SteamGameListOut(games=games, total=len(games), source="steam")
+
+
+@router.post("/games/sync", response_model=SteamGameCatalogSyncOut)
+def sync_game_catalog(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGameCatalogSyncOut:
+    """强制把 Steam 全量应用目录同步到本地（游戏大全的数据来源）。"""
+
+    try:
+        app_count, synced_at = game_catalog.sync_catalog(db)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+    return SteamGameCatalogSyncOut(app_count=app_count, synced_at=synced_at)
+
+
+@router.get("/games", response_model=SteamGameListOut)
+def list_games(
+    query: str = "",
+    page: int = 1,
+    page_size: int = 20,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGameListOut:
+    """选择游戏：带关键词时实时搜索商店；留空时分页浏览本地游戏大全。"""
+
+    if page < 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="page must be >= 1")
+    if page_size < 1 or page_size > 100:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="page_size must be between 1 and 100",
+        )
+
+    _refresh_service_gift_cache(db)
+    term = query.strip()
+
+    if term:
+        try:
+            items = steam_service.fetch_store_search(term)
+        except SteamServiceError:
+            # 商店搜索不可用时回退到本地全量目录，保证仍能选到游戏。
+            items = None
+        # 商店没有匹配结果时也回退到本地目录，避免冷门游戏被漏掉。
+        if items:
+            stock = game_catalog.available_gift_counts(db, [item["app_id"] for item in items])
+            games = [
+                _game_summary(
+                    app_id=item["app_id"],
+                    name=item["name"],
+                    image_url=item.get("image_url"),
+                    price=item.get("price"),
+                    category=None,
+                    stock=stock,
+                )
+                for item in items
+            ]
+            return SteamGameListOut(
+                games=games,
+                total=len(games),
+                page=1,
+                page_size=max(page_size, len(games)),
+                source="steam",
+            )
+
+    try:
+        game_catalog.ensure_catalog(db)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    rows, total = game_catalog.search_catalog(db, term, page, page_size)
+    stock = game_catalog.available_gift_counts(db, [row.app_id for row in rows])
+    games = [
+        _game_summary(
+            app_id=row.app_id,
+            name=row.name,
+            image_url=row.header_image
+            or _STEAM_HEADER_IMAGE_URL.format(app_id=row.app_id),
+            price=game_catalog.game_price(row),
+            category=None,
+            stock=stock,
+        )
+        for row in rows
+    ]
+    return SteamGameListOut(
+        games=games,
+        total=total,
+        page=page,
+        page_size=page_size,
+        source="catalog",
+    )
+
+
+@router.get("/games/{app_id}", response_model=SteamGameDetailOut)
+def get_game_detail(
+    app_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGameDetailOut:
+    """读取单个游戏的详情与实时价格，并缓存到本地目录。"""
+
+    if app_id <= 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid app_id")
+
+    try:
+        details = steam_service.fetch_game_details(app_id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    game_catalog.save_game_details(db, details)
+    _refresh_service_gift_cache(db)
+    stock = game_catalog.available_gift_counts(db, [app_id]).get(app_id, 0)
+    return SteamGameDetailOut(**details, available_gifts=stock)
+
+
+@router.get("/orders", response_model=list[GameOrderOut])
+def list_game_orders(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[GameOrder]:
+    """当前账号的购买/赠送订单（最新在前），顺带取消已超时的未支付订单。"""
+
+    game_orders.expire_pending_orders(db, user_id=current_user.id)
+    return game_orders.list_orders(db, current_user.id)
+
+
+@router.post("/orders", response_model=GameOrderOut, status_code=status.HTTP_201_CREATED)
+def create_game_order(
+    payload: GameOrderCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GameOrder:
+    """选择游戏并创建待支付订单，同时锁定一份服务账号礼物副本。"""
+
+    try:
+        return game_orders.create_order(
+            db,
+            current_user.id,
+            payload.app_id,
+            payload.message or None,
+            payload.signature or None,
+        )
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post("/orders/payment-callback", response_model=GameOrderOut)
+def game_order_payment_callback(
+    payload: PaymentCallbackIn,
+    x_payment_secret: str | None = Header(default=None, alias="X-Payment-Secret"),
+    db: Session = Depends(get_db),
+) -> GameOrder:
+    """外部支付系统回调：确认付款后立即由服务账号赠送游戏。
+
+    回调不依赖站点登录态，通过共享密钥（STEAM_PAYMENT_CALLBACK_SECRET）鉴权。
+    """
+
+    if not STEAM_PAYMENT_CALLBACK_SECRET:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Payment callback is not configured",
+        )
+    if not x_payment_secret or not secrets.compare_digest(
+        x_payment_secret, STEAM_PAYMENT_CALLBACK_SECRET
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid payment callback secret",
+        )
+
+    order = db.get(GameOrder, payload.order_id)
+    if order is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
+
+    try:
+        return game_orders.mark_paid(db, order, payload.payment_reference)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post("/orders/{order_id}/pay", response_model=GameOrderOut)
+def pay_game_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GameOrder:
+    """确认支付并立即触发服务账号赠送。
+
+    默认的 mock 模式用于本地验收；生产环境应设置 STEAM_PAYMENT_MODE=callback，
+    由外部支付系统调用 /steam/orders/payment-callback 确认付款。
+    """
+
+    if STEAM_PAYMENT_MODE != "mock":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Payment must be confirmed by the payment provider",
+        )
+
+    try:
+        order = game_orders.get_order(db, current_user.id, order_id)
+        return game_orders.mark_paid(db, order, "mock")
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post("/orders/{order_id}/gift", response_model=GameOrderOut)
+def retry_game_delivery(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GameOrder:
+    """已支付但赠送失败的订单可以重试赠送。"""
+
+    try:
+        return game_orders.retry_delivery(db, current_user.id, order_id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+
+@router.post("/orders/{order_id}/cancel", response_model=GameOrderOut)
+def cancel_game_order(
+    order_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> GameOrder:
+    """取消尚未支付的订单并释放锁定的礼物副本。"""
+
+    try:
+        return game_orders.cancel_order(db, current_user.id, order_id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

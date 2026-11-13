@@ -186,6 +186,45 @@
         </div>
       </div>
 
+      <!-- 游戏商店：选择 Steam 游戏，支付后由已加好友的服务账号赠送 -->
+      <div id="shop-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark shop-mark" aria-hidden="true">ST</span>
+          <div class="user-meta">
+            <strong>游戏商店</strong>
+            <small id="shop-status">搜索 Steam 游戏或浏览游戏大全，支付后由服务账号赠送。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <form id="game-search-form" class="gift-form">
+            <label class="field" for="game-query">
+              <span>搜索游戏</span>
+              <input id="game-query" type="text" autocomplete="off"
+                     placeholder="输入游戏名称；留空则浏览 Steam 游戏大全">
+            </label>
+            <div class="friend-request-actions">
+              <button id="game-search-btn" class="btn steam" type="submit">搜索游戏</button>
+              <button id="game-featured-btn" class="btn ghost" type="button">推荐游戏</button>
+              <button id="game-catalog-btn" class="btn ghost" type="button">游戏大全</button>
+            </div>
+          </form>
+          <div id="game-pager" class="shop-pager hidden">
+            <button id="game-prev-btn" class="btn ghost" type="button">上一页</button>
+            <span id="game-page-label"></span>
+            <button id="game-next-btn" class="btn ghost" type="button">下一页</button>
+          </div>
+          <ul id="game-list" class="game-list" aria-live="polite"></ul>
+          <label class="field" for="order-message">
+            <span>赠送留言（可选）</span>
+            <input id="order-message" type="text" maxlength="512" autocomplete="off"
+                   placeholder="下单后随礼物一起发送">
+          </label>
+          <p class="hint">下单前会校验服务账号已与当前 Steam 账号成为好友，并锁定一份礼物库存；支付成功后由服务账号直接赠送。</p>
+          <p id="orders-status" class="hint">我的订单：尚未加载。</p>
+          <ul id="orders-list" class="gifts-list" aria-live="polite"></ul>
+        </div>
+      </div>
+
       <button id="logout-btn" class="btn danger" type="button">退出登录</button>
     </section>
 

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 Username = Annotated[
     str,
@@ -152,3 +152,103 @@ class SteamGiftInventoryItemOut(BaseModel):
 
 class SteamGiftInventoryOut(BaseModel):
     gifts: list[SteamGiftInventoryItemOut]
+
+
+class SteamGamePriceOut(BaseModel):
+    """商店价格快照；金额单位为最小货币单位（人民币为分）。"""
+
+    currency: str | None = None
+    initial_cents: int | None = None
+    final_cents: int | None = None
+    discount_percent: int | None = None
+    initial_formatted: str | None = None
+    final_formatted: str | None = None
+
+
+class SteamGameSummaryOut(BaseModel):
+    app_id: int
+    name: str
+    image_url: str | None = None
+    price: SteamGamePriceOut | None = None
+    # 服务账号库存中当前可用的礼物副本数量。
+    available_gifts: int = 0
+    # featured 接口会带上所属分类（top_sellers / new_releases / specials）。
+    category: str | None = None
+
+
+class SteamGameListOut(BaseModel):
+    games: list[SteamGameSummaryOut]
+    total: int
+    page: int = 1
+    page_size: int = 20
+    # steam：商店实时搜索/推荐；catalog：本地游戏大全。
+    source: Literal["steam", "catalog"] = "catalog"
+
+
+class SteamGameDetailOut(BaseModel):
+    app_id: int
+    name: str
+    type: str | None = None
+    is_free: bool = False
+    short_description: str | None = None
+    header_image: str | None = None
+    developers: str | None = None
+    publishers: str | None = None
+    release_date: str | None = None
+    price: SteamGamePriceOut | None = None
+    available_gifts: int = 0
+
+
+class SteamGameCatalogSyncOut(BaseModel):
+    app_count: int
+    synced_at: datetime
+
+
+class GameOrderCreate(BaseModel):
+    app_id: int = Field(gt=0)
+    message: GiftMessageInput = ""
+    signature: GiftSignatureInput = ""
+
+
+class GameOrderOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    app_id: int
+    game_name: str
+    recipient_steam_id: str
+    price_cents: int
+    currency: str
+    price_formatted: str | None = None
+    status: Literal["pending_payment", "paid", "gifted", "cancelled"]
+    error: str | None = None
+    message: str | None = None
+    signature: str | None = None
+    gift_id: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    expires_at: datetime | None = None
+    paid_at: datetime | None = None
+    gifted_at: datetime | None = None
+
+    @field_validator(
+        "created_at",
+        "updated_at",
+        "expires_at",
+        "paid_at",
+        "gifted_at",
+        mode="before",
+    )
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class PaymentCallbackIn(BaseModel):
+    order_id: int = Field(gt=0)
+    payment_reference: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
+    ]

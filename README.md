@@ -116,6 +116,53 @@ STEAM_STORE_LOGIN_SECURE=浏览器 Cookie 中的 steamLoginSecure（形如 <Stea
 服务端还会解析 `steamLoginSecure` 中的 SteamID64，确保商店会话属于当前绑定的 Steam 账号，
 避免用服务器账号给任意绑定账号的好友送礼。
 
+## Steam 游戏大全与下单赠送
+
+需求 7 提供「选择游戏 → 站点侧支付 → 已加好友的服务账号赠送」的完整流程。
+
+游戏数据来源（均使用商店公开接口，不需要 API Key）：
+
+- `ISteamApps/GetAppList/v2`：全量 Steam 应用目录，首次访问或超过 TTL 时同步到本地
+  `steam_games` 表，之后的「游戏大全」分页检索直接查本地库。
+- `/api/storesearch`：按关键词实时搜索商店，返回名称、封面与当前地区价格。
+- `/api/featuredcategories`：首页热销 / 新品 / 特惠推荐。
+- `/api/appdetails`：单款游戏的详情与实时价格；下单时以该价格快照订单金额。
+
+相关接口：
+
+- `GET /steam/games/featured`：推荐游戏（带服务账号可用礼物数量）。
+- `GET /steam/games?query=&page=&page_size=`：带关键词时实时搜索商店，留空时分页浏览
+  本地游戏大全；`source` 为 `steam` 或 `catalog`。
+- `POST /steam/games/sync`：强制刷新本地全量游戏目录。
+- `GET /steam/games/{app_id}`：游戏详情与实时价格，并写回本地目录缓存。
+- `POST /steam/orders`：创建待支付订单，请求体为 `{"app_id": 123, "message": "...", "signature": "..."}`。
+  下单时会校验绑定、服务账号好友关系、游戏类型与价格，并从服务账号库存中原子锁定
+  一份同 appid 的礼物副本；库存不足返回 409。
+- `GET /steam/orders`：当前账号的订单（`pending_payment` / `paid` / `gifted` / `cancelled`）。
+- `POST /steam/orders/{id}/pay`：mock 支付模式下确认支付并立即触发赠送。
+- `POST /steam/orders/{id}/cancel`：取消未支付订单并释放礼物副本。
+- `POST /steam/orders/{id}/gift`：已支付但赠送失败的订单可重试赠送。
+- `POST /steam/orders/payment-callback`：生产环境由外部支付系统回调确认付款，
+  通过 `X-Payment-Secret` 请求头校验 `STEAM_PAYMENT_CALLBACK_SECRET`。
+
+Steam 没有「直接下单并赠送任意游戏」的公开 API，`checkout/sendgift/<gift_id>` 只能赠送
+服务账号库存中已经存在的礼物副本，因此下单的前提是服务账号库存里有对应游戏。
+赠送使用服务账号的商店会话（未单独配置时复用服务账号社区 Cookie 中的
+`sessionid` / `steamLoginSecure`），收礼人必须已是服务账号好友。
+
+```bash
+# 商店地区与语言（决定价格与展示文案）
+STEAM_STORE_COUNTRY=CN
+STEAM_STORE_LANGUAGE=schinese
+# 本地游戏目录刷新周期（默认 7 天）
+STEAM_GAME_CATALOG_TTL_SECONDS=604800
+# 未支付订单锁定礼物的时间（默认 15 分钟）
+STEAM_ORDER_HOLD_SECONDS=900
+# mock：本地验收可直接调用 /pay；callback：只接受外部支付回调
+STEAM_PAYMENT_MODE=mock
+STEAM_PAYMENT_CALLBACK_SECRET=支付回调共享密钥
+```
+
 ## 参考记录
 
 `docs/steam-ai-reference.md` 记录了本次 Steam 好友、库存礼物与游戏赠送逻辑所参考的
