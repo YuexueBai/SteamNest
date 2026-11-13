@@ -1,6 +1,9 @@
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
 
 from app.database import Base, engine
 from app import models  # noqa: F401 - ensure models are registered in SQLAlchemy metadata
@@ -19,9 +22,23 @@ app = FastAPI(
     version="0.1.0",
     lifespan=lifespan,
 )
+
+# 验收页面允许通过 file:// 或其他本地端口打开；Token 走 Authorization 头，不依赖 Cookie。
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
 app.include_router(auth_router)
 
 
 @app.get("/health", tags=["health"])
 def health() -> dict[str, str]:
     return {"status": "ok"}
+
+
+# 同源托管 frontend/ 下的注册、登录、退出验收页面（index.html / app.js / styles.css）。
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+app.mount("/", StaticFiles(directory=FRONTEND_DIR, html=True), name="frontend")
