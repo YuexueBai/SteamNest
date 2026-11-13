@@ -24,6 +24,10 @@ const ERROR_MESSAGES = {
   "Username already exists": "用户名已存在，请更换一个。",
   "Incorrect username or password": "用户名或密码错误。",
   "Invalid or expired authentication token": "登录状态已失效，请重新登录。",
+  "Invalid SteamID64": "SteamID64 无效：请输入 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式。",
+  "This account already has a bound Steam account": "当前账号已绑定 Steam 账号，请先解绑。",
+  "This Steam account is already bound to another account": "该 Steam 账号已被其他账号绑定。",
+  "Steam account binding conflict": "绑定发生冲突，请刷新页面后重试。",
 };
 
 const els = {
@@ -40,6 +44,13 @@ const els = {
   userName: document.getElementById("user-name"),
   userAvatar: document.getElementById("user-avatar"),
   tokenExpiry: document.getElementById("token-expiry"),
+  steamStatus: document.getElementById("steam-status"),
+  steamForm: document.getElementById("steam-form"),
+  steamBound: document.getElementById("steam-bound"),
+  steamInput: document.getElementById("steam-input"),
+  steamIdValue: document.getElementById("steam-id-value"),
+  steamBoundAt: document.getElementById("steam-bound-at"),
+  steamUnbindBtn: document.getElementById("steam-unbind-btn"),
   logoutBtn: document.getElementById("logout-btn"),
   message: document.getElementById("message"),
 };
@@ -48,6 +59,8 @@ const state = {
   token: localStorage.getItem(STORAGE_KEYS.token),
   username: localStorage.getItem(STORAGE_KEYS.username) || "",
   expiresAt: localStorage.getItem(STORAGE_KEYS.expiresAt) || "",
+  steamAccount: null,
+  steamLoaded: false,
 };
 
 class ApiError extends Error {
@@ -65,6 +78,9 @@ function describeValidationItem(item) {
   }
   if (field === "password") {
     return "密码长度需为 8-128 位。";
+  }
+  if (field === "steam_id") {
+    return "请输入 SteamID64 或个人资料链接。";
   }
   return item.msg || "参数不合法。";
 }
@@ -140,7 +156,7 @@ function setActiveTab(tabName) {
   clearMessage();
 }
 
-function setFormBusy(form, busy) {
+function setFormBusy(form, busy, busyText = "请稍候…") {
   const button = form.querySelector('button[type="submit"]');
   if (!button) {
     return;
@@ -149,7 +165,15 @@ function setFormBusy(form, busy) {
     button.dataset.idleText = button.textContent;
   }
   button.disabled = busy;
-  button.textContent = busy ? "请稍候…" : button.dataset.idleText;
+  button.textContent = busy ? busyText : button.dataset.idleText;
+}
+
+function setButtonBusy(button, busy, busyText = "请稍候…") {
+  if (!button.dataset.idleText) {
+    button.dataset.idleText = button.textContent;
+  }
+  button.disabled = busy;
+  button.textContent = busy ? busyText : button.dataset.idleText;
 }
 
 function render() {
@@ -173,6 +197,32 @@ function render() {
   } else {
     els.tokenExpiry.textContent = "登录状态有效";
   }
+
+  renderSteam();
+}
+
+function renderSteam() {
+  if (!state.steamLoaded) {
+    els.steamStatus.textContent = "正在检查绑定状态…";
+    els.steamForm.classList.add("hidden");
+    els.steamBound.classList.add("hidden");
+    return;
+  }
+
+  const account = state.steamAccount;
+  els.steamStatus.textContent = account ? "已绑定" : "未绑定";
+  els.steamForm.classList.toggle("hidden", Boolean(account));
+  els.steamBound.classList.toggle("hidden", !account);
+
+  if (!account) {
+    return;
+  }
+
+  els.steamIdValue.textContent = account.steam_id;
+  const boundAt = account.bound_at ? new Date(account.bound_at) : null;
+  els.steamBoundAt.textContent = boundAt && !Number.isNaN(boundAt.getTime())
+    ? `绑定时间：${boundAt.toLocaleString("zh-CN")}`
+    : "";
 }
 
 function saveSession(token, username, expiresAt) {
@@ -193,7 +243,37 @@ function clearSession() {
   state.token = null;
   state.username = "";
   state.expiresAt = "";
+  state.steamAccount = null;
+  state.steamLoaded = false;
+  els.steamInput.value = "";
   Object.values(STORAGE_KEYS).forEach((key) => localStorage.removeItem(key));
+}
+
+async function loadSteamBinding() {
+  if (!state.token) {
+    state.steamAccount = null;
+    state.steamLoaded = false;
+    renderSteam();
+    return;
+  }
+
+  try {
+    const data = await request("/steam/binding", { token: state.token });
+    state.steamAccount = data.bound ? data.steam_account : null;
+    state.steamLoaded = true;
+    renderSteam();
+  } catch (error) {
+    state.steamLoaded = false;
+    renderSteam();
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+    } else {
+      els.steamStatus.textContent = "绑定状态获取失败";
+      showMessage(error.message, "error");
+    }
+  }
 }
 
 async function loadCurrentUser({ silent = false } = {}) {
@@ -206,6 +286,7 @@ async function loadCurrentUser({ silent = false } = {}) {
     state.username = user.username;
     localStorage.setItem(STORAGE_KEYS.username, user.username);
     render();
+    await loadSteamBinding();
     return true;
   } catch (error) {
     if (error.status === 401) {
@@ -312,12 +393,71 @@ async function onLogout() {
   }
 }
 
+async function onBindSteam(event) {
+  event.preventDefault();
+  clearMessage();
+
+  const steamId = els.steamInput.value.trim();
+  if (!steamId) {
+    showMessage("请输入 SteamID64 或个人资料链接。", "error");
+    return;
+  }
+
+  setFormBusy(els.steamForm, true, "绑定中…");
+  try {
+    const account = await request("/steam/binding", {
+      method: "POST",
+      token: state.token,
+      body: { steam_id: steamId },
+    });
+    state.steamAccount = account;
+    state.steamLoaded = true;
+    els.steamInput.value = "";
+    renderSteam();
+    showMessage("Steam 账号绑定成功。", "success");
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+    } else {
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setFormBusy(els.steamForm, false);
+  }
+}
+
+async function onUnbindSteam() {
+  clearMessage();
+  setButtonBusy(els.steamUnbindBtn, true, "解绑中…");
+  try {
+    await request("/steam/binding", { method: "DELETE", token: state.token });
+    state.steamAccount = null;
+    state.steamLoaded = true;
+    renderSteam();
+    showMessage("已解绑 Steam 账号。", "success");
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+    } else {
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setButtonBusy(els.steamUnbindBtn, false);
+  }
+}
+
 function bindEvents() {
   els.tabs.forEach((tab) => {
     tab.addEventListener("click", () => setActiveTab(tab.dataset.tab));
   });
   els.loginForm.addEventListener("submit", onLogin);
   els.registerForm.addEventListener("submit", onRegister);
+  els.steamForm.addEventListener("submit", onBindSteam);
+  els.steamUnbindBtn.addEventListener("click", onUnbindSteam);
   els.logoutBtn.addEventListener("click", onLogout);
 }
 
