@@ -91,6 +91,43 @@ class SteamServiceFriendsOut(BaseModel):
     source: Literal["steam", "cache"] = "cache"
 
 
+class GiftEligibilityOut(BaseModel):
+    """服务账号向当前绑定账号赠送游戏的资格判断结果（需求 8）。"""
+
+    eligible: bool
+    reason: Literal[
+        "eligible",
+        "not_friend",
+        "friendship_too_recent",
+        "friend_since_unknown",
+        "check_disabled",
+    ]
+    service_steam_id: str | None = None
+    friend_since: datetime | None = None
+    friendship_days: int | None = None
+    required_friend_days: int
+    # steam_api / user_friend_list 是 Steam 返回的精确时间；
+    # friend_request / service_friend_cache 是项目内记录的时间上界。
+    source: Literal[
+        "steam_api",
+        "user_friend_list",
+        "friend_request",
+        "service_friend_cache",
+        "unknown",
+    ] = "unknown"
+    # 好友时长满足要求的最早时间（未满足且时间已知时返回）。
+    eligible_at: datetime | None = None
+    checked_at: datetime
+
+    @field_validator("friend_since", "eligible_at", "checked_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
 class ServiceFriendRequestOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

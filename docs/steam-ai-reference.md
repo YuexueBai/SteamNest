@@ -174,20 +174,22 @@ sessionid=<sessionid>
 | 文件 | 内容 |
 | --- | --- |
 | `backend/app/steam_service.py` | Steam Web API 好友/资料、库存解析、sendgift 表单赠送、AddFriendAjax / RemoveFriendAjax |
-| `backend/app/service_friends.py` | 服务账号好友长期缓存与同步状态 |
+| `backend/app/service_friends.py` | 服务账号好友长期缓存、成为好友时间记录与同步状态 |
+| `backend/app/gift_eligibility.py` | 需求 8：好友时长与赠送资格判断 |
 | `backend/app/friend_requests.py` | 好友请求发起/取消、5 分钟超时清理、后台维护循环 |
-| `backend/app/models.py` | `SteamFriend`、`ServiceFriend`、`ServiceFriendSync`、`ServiceFriendRequest`、`SteamGift` |
-| `backend/app/schemas.py` | 好友/礼物/好友请求的请求与响应模型 |
-| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/friend-requests`、`/steam/gifts` |
+| `backend/app/models.py` | `SteamFriend`、`ServiceFriend`、`ServiceFriendship`、`ServiceFriendSync`、`ServiceFriendRequest`、`SteamGift` |
+| `backend/app/schemas.py` | 好友/礼物/好友请求/赠送资格的请求与响应模型 |
+| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/friend-requests`、`/steam/gift-eligibility`、`/steam/gifts` |
 | `backend/app/main.py` | 应用生命周期内启动/停止好友缓存与请求维护任务 |
-| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、好友请求超时、缓存 TTL 等环境变量 |
-| `frontend/` | 好友列表、服务账号好友匹配、好友请求状态、礼物库存选择、赠送与记录展示 |
+| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、好友请求超时、赠送资格、缓存 TTL 等环境变量 |
+| `frontend/` | 好友列表、服务账号好友匹配、好友请求状态、赠送资格、礼物库存选择、赠送与记录展示 |
 
 对外接口：
 
 - `GET /steam/friends?refresh=true|false`
 - `GET /steam/service/friends?refresh=true|false`（默认读长期缓存；实时回源后更新缓存）
 - `GET/POST/DELETE /steam/friend-requests`（服务账号 → 绑定账号的好友请求）
+- `GET /steam/gift-eligibility?refresh=true|false`（赠送资格与好友时长）
 - `GET /steam/gifts/inventory`
 - `POST /steam/gifts`
 - `GET /steam/gifts`
@@ -203,3 +205,70 @@ sessionid=<sessionid>
 - 好友请求使用 Steam 社区内部 AJAX 接口，不是官方 API，页面/接口变化时解析可能失效；
   撤回时若无法读取服务账号好友页，会保留 pending 并交给下一轮后台任务重试，避免误删已接受的好友。
 - 后台维护任务按进程运行；多 worker 部署时每个进程都会执行，建议只启用一个维护实例或改用外部任务队列。
+
+## 8. 赠送资格判断（需求 8）
+
+### 8.1 背景与结论
+
+Steam 对「新加好友」赠送礼物存在时间限制（用户侧经验为成为好友满 1 个月），
+目的是防止新账号利用好友赠送转移礼物。Steam 没有公开的官方接口可以查询
+「当前账号能否给某个好友赠送礼物」。
+
+可用的判断信号按可靠性排序：
+
+| 信号 | 来源 | 说明 |
+| --- | --- | --- |
+| `friend_since` | `ISteamUser/GetFriendList/v1` | 精确的成为好友时间；要求目标账号好友列表公开 |
+| 用户侧 `friend_since` | 需求 3 的 `steam_friends` 缓存 | 绑定账号好友列表里服务账号的成为好友时间，与上一项等价 |
+| 好友请求接受时间 | `service_friend_requests.resolved_at` | 项目内记录；检测到接受的时间不早于真实成为好友时间 |
+| 首次观察到好友 | `service_friendships.first_seen_at` | 项目第一次在服务账号好友缓存中看到该好友 |
+| 赠送接口返回文案 | `checkout/sendgift/<gift_id>` | 只有真正提交赠送时才校验，属于事后判断 |
+
+Steam 社区好友页（`/profiles/<steamid>/friends/`）不展示成为好友时间，因此项目
+新增 `service_friendships` 表记录项目内观察到的好友关系时间，并在刷新服务账号
+好友缓存时尝试通过 Steam Web API 补齐 `friend_since`。
+
+### 8.2 赠送前判断
+
+`gift_eligibility.check_service_gift_eligibility()` 的规则：
+
+1. 双方必须仍是好友（服务账号好友缓存中有目标 SteamID64）；
+2. `STEAM_GIFT_MIN_FRIEND_DAYS <= 0` 时关闭时长检查；
+3. 优先使用 `friend_since`（Steam API / 用户好友缓存）；
+4. 否则取项目记录时间中最晚的一个作为「成为好友时间上界」，估算出的好友时长
+   只会偏短，不会把不满足条件的账号误判为满足；
+5. 无法确认时间时，默认阻止；配置 `STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE=true`
+   可放行；
+6. 下单（`POST /steam/orders`）与赠送（`deliver_order`）前都会调用，未满足时
+   返回 409 且不锁定/不赠送礼物。
+
+`GET /steam/gift-eligibility?refresh=true` 会实时刷新服务账号好友缓存并补齐
+`friend_since`，供前端展示还需等待多少天。
+
+### 8.3 赠送接口侧判断
+
+`POST /checkout/sendgift/<gift_id>` 是 Steam 真正执行赠送的入口，页面没有稳定的
+错误码。`steam_service` 会按中英文案识别好友时长限制（如 friends for at least /
+30 days / 成为好友满 30 天），命中时返回
+`SteamServiceError(code="friend_duration_restricted")`。业务层会：
+
+- 将订单保留在 `paid` 状态，写入统一的「好友时长不足」错误；
+- 不把失败当作成功，避免重复赠送；
+- 等待好友时长满足后由用户重试，或交给后续退款流程。
+
+### 8.4 付费与退款扩展
+
+需求 7 的支付接口（`/steam/orders/{id}/pay`、`/steam/orders/payment-callback`）
+保持不变，属于「先付款、后赠送」的入口。当前不在支付前强制要求 Steam 接口确认，
+因为无法可靠预检；后续如果服务支持免费退款，可以在 `deliver_order` 返回
+`friendship_too_recent` / `friend_duration_restricted` 时自动把 `paid` 订单转为
+退款，而不需要改动现有支付接口。
+
+### 8.5 已知限制
+
+- 服务账号好友列表不公开或未配置 `STEAM_API_KEY` 时，只能依赖项目内记录；
+  项目首次部署前就已存在的好友会被当作「刚刚观察到」，需要等待一个完整周期。
+- 如果好友关系在两次缓存同步之间被删除并重新添加，且 Steam API 不可用，
+  项目记录可能沿用旧时间；配置 API Key 并保持服务账号好友列表公开可避免。
+- Steam 页面文案变化会导致 `friend_duration_restricted` 识别失效；此时仍会作为
+  普通赠送失败处理，订单保持 `paid`，不会误报成功。

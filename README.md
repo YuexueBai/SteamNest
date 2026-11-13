@@ -163,6 +163,39 @@ STEAM_PAYMENT_MODE=mock
 STEAM_PAYMENT_CALLBACK_SECRET=支付回调共享密钥
 ```
 
+## 赠送资格判断（成为好友满 30 天）
+
+需求 8 处理 Steam 对新加好友的礼物发送限制。Steam 没有公开接口可以直接查询
+「某个收礼人是否满足赠送资格」，因此本项目在下单和赠送前做保守的好友时长判断：
+
+- `GET /steam/gift-eligibility`：返回当前绑定账号的赠送资格
+  （`eligible`、`reason`、`friend_since`、`friendship_days`、`required_friend_days`、
+  `source`、`eligible_at`）。
+- 成为好友时间的来源优先级：
+  1. `ISteamUser/GetFriendList/v1` 返回的服务账号好友 `friend_since`；
+  2. 绑定账号好友缓存中服务账号的 `friend_since`；
+  3. 项目内好友请求被接受/确认的时间；
+  4. 项目第一次在服务账号好友缓存中看到该好友的时间。
+- `POST /steam/orders` 在下单前、`deliver_order` 在赠送前都会再次校验；不满足时
+  返回 409 且不锁定/不赠送礼物。已支付但赠送失败的订单保留 `paid` 状态，方便
+  等待条件满足后重试，或在后续接入退款流程时处理。
+- 如果 Steam 的 `checkout/sendgift/<gift_id>` 页面返回好友时长限制文案，
+  服务端会把它识别为 `friend_duration_restricted`，订单错误统一为
+  「好友时长不足」，不会误报成赠送成功。
+
+```bash
+# 成为好友满多少天后才允许赠送；设为 0 关闭检查（仍要求双方是好友）
+STEAM_GIFT_MIN_FRIEND_DAYS=30
+# 无法确认成为好友时间时是否放行；默认 false，即阻止下单/赠送
+STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE=false
+```
+
+> 说明：Steam API 只有在服务账号好友列表公开时才返回 `friend_since`；未配置
+> API Key 或读取失败时会回退到项目内记录。项目记录时间只会让好友时长估计偏短，
+> 不会把不满足条件的账号误判为满足。需求 7 已预留的支付接口
+> （`/steam/orders/{id}/pay`、`/steam/orders/payment-callback`）保持不变，
+> 后续如果服务支持免费退款，可以在赠送失败时自动退款。
+
 ## 参考记录
 
 `docs/steam-ai-reference.md` 记录了本次 Steam 好友、库存礼物与游戏赠送逻辑所参考的

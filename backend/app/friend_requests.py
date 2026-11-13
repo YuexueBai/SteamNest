@@ -83,6 +83,10 @@ def _save_status(
             row = ServiceFriendRequest(user_id=user_id, attempts=0)
             db.add(row)
 
+        previous_status = row.status
+        previous_target = row.target_steam_id
+        previous_service = row.service_steam_id
+
         row.service_steam_id = service_steam_id
         row.target_steam_id = target_steam_id
         row.status = status
@@ -97,10 +101,24 @@ def _save_status(
             row.resolved_at = None
         else:
             row.expires_at = None
-            row.resolved_at = now
+            # 同一段好友关系被重复确认（例如再次调用 ensure_friend_request）时，
+            # 保留最早的接受时间，避免成为好友时间被不断往后推。
+            same_friendship = (
+                previous_status == ACCEPTED
+                and previous_target == target_steam_id
+                and previous_service == service_steam_id
+            )
+            if not (same_friendship and row.resolved_at is not None):
+                row.resolved_at = now
 
         if row.created_at is None:
             row.created_at = now
+
+        if status == ACCEPTED:
+            # 项目内记录成为好友时间，供需求 8 的赠送资格判断使用。
+            service_friends.record_friendship_accepted(
+                db, service_steam_id, target_steam_id, now
+            )
 
         try:
             db.commit()
@@ -140,6 +158,9 @@ def _expire_request(
         row.expires_at = None
         row.resolved_at = now
         row.updated_at = now
+        service_friends.record_friendship_accepted(
+            db, row.service_steam_id, row.target_steam_id, now
+        )
         db.commit()
         db.refresh(row)
         return row
@@ -295,6 +316,9 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
         row.expires_at = None
         row.resolved_at = now
         row.updated_at = now
+        service_friends.record_friendship_accepted(
+            db, row.service_steam_id, row.target_steam_id, now
+        )
         db.commit()
         db.refresh(row)
         return row
@@ -339,6 +363,9 @@ def cancel_pending_for_user(db: Session, user_id: int) -> None:
         row.expires_at = None
         row.resolved_at = now
         row.updated_at = now
+        service_friends.record_friendship_accepted(
+            db, row.service_steam_id, row.target_steam_id, now
+        )
         db.commit()
         return
 
@@ -403,6 +430,9 @@ def reconcile_accepted(
         row.expires_at = None
         row.resolved_at = now
         row.updated_at = now
+        service_friends.record_friendship_accepted(
+            db, service_steam_id, row.target_steam_id, now
+        )
     db.commit()
     return len(rows)
 

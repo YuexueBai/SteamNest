@@ -87,6 +87,10 @@ const ERROR_MESSAGES = {
   "Order is not in a deliverable state": "订单当前状态不可重试赠送。",
   "The bound Steam account changed; the gift cannot be delivered":
     "绑定账号已变更，无法继续赠送该订单，请联系管理员处理。",
+  "Unable to confirm when the service account became friends with this Steam account":
+    "无法确认服务账号与当前 Steam 账号成为好友的时间，暂时无法赠送。",
+  "Steam requires a longer friendship before this gift can be sent":
+    "Steam 判定好友时长不足，暂时无法赠送；已支付订单会保留，可等待满足条件后重试或退款。",
   "Payment must be confirmed by the payment provider":
     "当前为外部支付模式，请通过支付系统完成付款确认。",
   "Payment callback is not configured": "服务器未配置支付回调。",
@@ -140,6 +144,7 @@ const els = {
   friendOptions: document.getElementById("friend-options"),
   shopSection: document.getElementById("shop-section"),
   shopStatus: document.getElementById("shop-status"),
+  giftEligibility: document.getElementById("gift-eligibility"),
   gameSearchForm: document.getElementById("game-search-form"),
   gameQuery: document.getElementById("game-query"),
   gameSearchBtn: document.getElementById("game-search-btn"),
@@ -224,6 +229,8 @@ const state = {
   gamesQuery: "",
   orders: [],
   ordersLoaded: false,
+  giftEligibility: null,
+  giftEligibilityLoaded: false,
 };
 
 class ApiError extends Error {
@@ -260,11 +267,24 @@ function describeValidationItem(item) {
   return item.msg || "参数不合法。";
 }
 
+function describeEligibilityError(detail) {
+  if (typeof detail !== "string") {
+    return null;
+  }
+  const required = detail.match(
+    /^The service account friendship is too recent to send gifts \(requires (\d+) days\)$/,
+  );
+  if (required) {
+    return `赠送资格不足：服务账号与当前 Steam 账号需成为好友满 ${required[1]} 天。`;
+  }
+  return null;
+}
+
 function describeError(payload, status) {
   const detail = payload && payload.detail;
 
   if (typeof detail === "string") {
-    return ERROR_MESSAGES[detail] || detail;
+    return describeEligibilityError(detail) || ERROR_MESSAGES[detail] || detail;
   }
 
   if (Array.isArray(detail) && detail.length > 0) {
@@ -404,6 +424,7 @@ function renderSteam() {
   }
 
   renderFriendRequest();
+  renderGiftEligibility();
 
   els.steamIdValue.textContent = account.steam_id;
   const boundAt = account.bound_at ? new Date(account.bound_at) : null;
@@ -707,6 +728,76 @@ function describeGamesMode() {
   return "Steam 游戏大全";
 }
 
+function renderGiftEligibility() {
+  if (!els.giftEligibility) {
+    return;
+  }
+  els.giftEligibility.className = "hint gift-eligibility";
+
+  if (!state.steamAccount) {
+    els.giftEligibility.textContent = "";
+    els.giftEligibility.classList.add("hidden");
+    return;
+  }
+
+  if (!state.giftEligibilityLoaded) {
+    els.giftEligibility.textContent = "赠送资格：正在检查…";
+    return;
+  }
+
+  const eligibility = state.giftEligibility;
+  if (!eligibility) {
+    els.giftEligibility.textContent = "赠送资格：检查失败，暂时无法确认。";
+    els.giftEligibility.classList.add("eligibility-warn");
+    return;
+  }
+
+  if (eligibility.reason === "check_disabled") {
+    els.giftEligibility.textContent = "赠送资格：好友时长检查已关闭。";
+    return;
+  }
+
+  if (eligibility.reason === "friend_since_unknown") {
+    if (eligibility.eligible) {
+      els.giftEligibility.textContent = "赠送资格：无法确认成为好友的时间，按当前配置允许下单。";
+      els.giftEligibility.classList.add("eligibility-warn");
+    } else {
+      els.giftEligibility.textContent = "赠送资格：无法确认成为好友的时间，暂时无法下单赠送。";
+      els.giftEligibility.classList.add("eligibility-blocked");
+    }
+    return;
+  }
+
+  if (eligibility.reason === "not_friend") {
+    els.giftEligibility.textContent =
+      "赠送资格：服务账号尚未添加当前 Steam 账号为好友，请先完成好友请求。";
+    els.giftEligibility.classList.add("eligibility-blocked");
+    return;
+  }
+
+  if (eligibility.reason === "friendship_too_recent") {
+    const eligibleAt = eligibility.eligible_at ? new Date(eligibility.eligible_at) : null;
+    const eligibleText = eligibleAt && !Number.isNaN(eligibleAt.getTime())
+      ? `，预计 ${eligibleAt.toLocaleString("zh-CN")} 后可赠送`
+      : "";
+    const days = Number.isFinite(eligibility.friendship_days)
+      ? eligibility.friendship_days
+      : 0;
+    els.giftEligibility.textContent =
+      `赠送资格：已成为好友 ${days} 天，需满 ${eligibility.required_friend_days} 天${eligibleText}。`;
+    els.giftEligibility.classList.add("eligibility-blocked");
+    return;
+  }
+
+  const days = Number.isFinite(eligibility.friendship_days)
+    ? eligibility.friendship_days
+    : null;
+  els.giftEligibility.textContent = days === null
+    ? "赠送资格：已满足。"
+    : `赠送资格：已满足（已成为好友 ${days} 天，需满 ${eligibility.required_friend_days} 天）。`;
+  els.giftEligibility.classList.add("eligibility-ok");
+}
+
 function renderShop() {
   els.gameList.replaceChildren();
 
@@ -777,6 +868,15 @@ function renderShop() {
     buyButton.className = "btn steam game-buy-btn";
     buyButton.type = "button";
     buyButton.textContent = "购买并赠送";
+    const eligibilityBlocked = Boolean(
+      state.giftEligibilityLoaded
+        && state.giftEligibility
+        && !state.giftEligibility.eligible,
+    );
+    buyButton.disabled = eligibilityBlocked;
+    if (eligibilityBlocked) {
+      buyButton.title = "赠送资格未满足，暂时无法下单";
+    }
     buyButton.addEventListener("click", () => {
       void onBuyGame(game, buyButton);
     });
@@ -829,7 +929,9 @@ function renderOrders() {
     if (order.error) {
       const error = document.createElement("small");
       error.className = "gift-error";
-      error.textContent = ERROR_MESSAGES[order.error] || order.error;
+      error.textContent = describeEligibilityError(order.error)
+        || ERROR_MESSAGES[order.error]
+        || order.error;
       item.appendChild(error);
     }
 
@@ -970,6 +1072,44 @@ async function loadOrders({ silent = false } = {}) {
   }
 }
 
+async function loadGiftEligibility({ refresh = false, silent = true } = {}) {
+  if (!state.token || !state.steamAccount) {
+    state.giftEligibility = null;
+    state.giftEligibilityLoaded = false;
+    renderGiftEligibility();
+    return;
+  }
+
+  if (!silent) {
+    clearMessage();
+  }
+
+  try {
+    const data = await request(
+      `/steam/gift-eligibility?refresh=${refresh ? "true" : "false"}`,
+      { token: state.token },
+    );
+    state.giftEligibility = data || null;
+    state.giftEligibilityLoaded = true;
+    renderGiftEligibility();
+    renderShop();
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    state.giftEligibility = null;
+    state.giftEligibilityLoaded = true;
+    renderGiftEligibility();
+    renderShop();
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  }
+}
+
 async function onBuyGame(game, button) {
   clearMessage();
   setButtonBusy(button, true, "下单中…");
@@ -998,8 +1138,9 @@ async function onBuyGame(game, button) {
       return;
     }
     showMessage(error.message, "error");
-    // 下单失败可能因为库存变化，重新加载订单与游戏库存以便核对。
+    // 下单失败可能因为库存或好友资格变化，重新加载订单、资格与游戏库存以便核对。
     await loadOrders({ silent: true });
+    await loadGiftEligibility({ silent: true });
     await loadGames({ mode: state.gamesMode, query: state.gamesQuery, page: state.gamesPage, silent: true });
   } finally {
     setButtonBusy(button, false);
@@ -1035,8 +1176,9 @@ async function onPayOrder(order, button) {
       return;
     }
     showMessage(error.message, "error");
-    // 支付状态可能已经落库，重新读取订单确认。
+    // 支付状态可能已经落库，重新读取订单确认；好友资格也可能影响赠送结果。
     await loadOrders({ silent: true });
+    await loadGiftEligibility({ silent: true });
   } finally {
     setButtonBusy(button, false);
   }
@@ -1094,6 +1236,7 @@ async function onRetryOrder(order, button) {
     }
     showMessage(error.message, "error");
     await loadOrders({ silent: true });
+    await loadGiftEligibility({ silent: true });
   } finally {
     setButtonBusy(button, false);
   }
@@ -1150,6 +1293,8 @@ function clearSession() {
   state.gamesQuery = "";
   state.orders = [];
   state.ordersLoaded = false;
+  state.giftEligibility = null;
+  state.giftEligibilityLoaded = false;
   els.steamInput.value = "";
   els.serviceFriendsList.replaceChildren();
   els.friendsList.replaceChildren();
@@ -1181,6 +1326,8 @@ async function loadSteamBinding() {
     if (!state.steamAccount) {
       state.friendRequest = null;
       state.friendRequestLoaded = false;
+      state.giftEligibility = null;
+      state.giftEligibilityLoaded = false;
     }
     renderSteam();
 
@@ -1190,6 +1337,7 @@ async function loadSteamBinding() {
         loadFriends({ refresh: false, silent: true }),
         loadGifts({ silent: true }),
         loadFriendRequest({ silent: true }),
+        loadGiftEligibility({ silent: true }),
         loadOrders({ silent: true }),
         loadGames({ mode: "featured", silent: true }),
       ]);
@@ -1274,6 +1422,10 @@ async function loadServiceFriends() {
       source: data.source || "cache",
     };
     renderServiceFriends();
+    if (state.steamAccount) {
+      // 好友缓存刚刷新过，顺带更新当前账号的赠送资格。
+      void loadGiftEligibility({ silent: true });
+    }
     showMessage(
       `服务账号好友 ${state.serviceFriendsMeta.friendCount} 位，匹配到 ${state.serviceFriendsMeta.matchedCount} 个站点账号。`,
       "success",
@@ -1366,6 +1518,7 @@ async function onRefreshFriendRequest() {
   els.friendRequestRefreshBtn.textContent = "刷新中…";
   try {
     await loadFriendRequest();
+    await loadGiftEligibility({ refresh: true, silent: true });
     showMessage("好友请求状态已刷新。", "success");
   } finally {
     els.friendRequestRefreshBtn.disabled = false;
@@ -1602,6 +1755,8 @@ async function onBindSteam(event) {
     state.steamLoaded = true;
     state.friendRequest = null;
     state.friendRequestLoaded = false;
+    state.giftEligibility = null;
+    state.giftEligibilityLoaded = false;
     els.steamInput.value = "";
     renderSteam();
     showMessage("Steam 账号绑定成功。", "success");
@@ -1610,11 +1765,13 @@ async function onBindSteam(event) {
     void loadGifts({ silent: true });
     void loadOrders({ silent: true });
     void loadGames({ mode: "featured", silent: true });
+    void loadGiftEligibility({ silent: true });
     // 服务端的自动好友请求在响应后异步执行，稍后再读一次状态。
     void loadFriendRequest({ silent: true });
     setTimeout(() => {
       if (state.steamAccount) {
         void loadFriendRequest({ silent: true });
+        void loadGiftEligibility({ silent: true });
       }
     }, 2000);
   } catch (error) {
@@ -1652,6 +1809,8 @@ async function onUnbindSteam() {
     state.gamesTotal = 0;
     state.orders = [];
     state.ordersLoaded = false;
+    state.giftEligibility = null;
+    state.giftEligibilityLoaded = false;
     els.friendOptions.replaceChildren();
     els.giftOptions.replaceChildren();
     els.giftForm.reset();
