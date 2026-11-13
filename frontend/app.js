@@ -1,8 +1,8 @@
 "use strict";
 
 /**
- * SteamNest 账号注册 / 登录 / 退出验收页。
- * 页面由 FastAPI 直接托管在同源根路径，因此默认请求同源的 /auth/*。
+ * SteamNest 账号中心：注册 / 登录 / 退出、Steam 绑定、好友与游戏赠送。
+ * 页面由 FastAPI 直接托管在同源根路径，因此默认请求同源的 /auth/* 与 /steam/*。
  * 如果直接以 file:// 打开，则回退到本地后端 http://127.0.0.1:8000；
  * 也可以用 ?api=http://host:port 手动指定后端地址。
  */
@@ -28,6 +28,23 @@ const ERROR_MESSAGES = {
   "This account already has a bound Steam account": "当前账号已绑定 Steam 账号，请先解绑。",
   "This Steam account is already bound to another account": "该 Steam 账号已被其他账号绑定。",
   "Steam account binding conflict": "绑定发生冲突，请刷新页面后重试。",
+  "Bind a Steam account first": "请先绑定 Steam 账号。",
+  "STEAM_API_KEY is not configured": "服务器未配置 Steam Web API Key，暂时无法获取好友列表。",
+  "Steam friend list is not accessible; check STEAM_API_KEY or make the profile and friend list public":
+    "无法获取 Steam 好友列表：请检查 API Key，并将个人资料与好友列表设为公开。",
+  "Steam inventory is not accessible; it may be private":
+    "无法读取 Steam 礼物库存：请将 Steam 库存设为公开。",
+  "Steam store session is not configured": "服务器未配置 Steam 商店会话，无法赠送游戏。",
+  "Steam store session is not configured (STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE)":
+    "服务器未配置 Steam 商店会话，无法赠送游戏。",
+  "Steam store session is invalid or expired; update STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE":
+    "Steam 商店会话已失效，请更新服务器上的商店会话配置。",
+  "Steam store session does not belong to the bound Steam account":
+    "服务器上的 Steam 商店会话不属于当前绑定的 Steam 账号。",
+  "Recipient is not in the Steam friend list": "收礼人不在该 Steam 账号的好友列表中。",
+  "Cannot send a gift to yourself": "不能给自己赠送游戏。",
+  "Steam rejected the gift request": "Steam 拒绝了本次赠送请求，请检查礼物 ID 与好友关系。",
+  "Steam did not confirm the gift was sent": "Steam 未确认赠送成功，请稍后到 Steam 库存中核对。",
 };
 
 const els = {
@@ -51,8 +68,38 @@ const els = {
   steamIdValue: document.getElementById("steam-id-value"),
   steamBoundAt: document.getElementById("steam-bound-at"),
   steamUnbindBtn: document.getElementById("steam-unbind-btn"),
+  friendsSection: document.getElementById("friends-section"),
+  friendsStatus: document.getElementById("friends-status"),
+  friendsList: document.getElementById("friends-list"),
+  friendsRefreshBtn: document.getElementById("friends-refresh-btn"),
+  giftsSection: document.getElementById("gifts-section"),
+  giftsStatus: document.getElementById("gifts-status"),
+  giftsList: document.getElementById("gifts-list"),
+  giftInventoryBtn: document.getElementById("gift-inventory-btn"),
+  giftForm: document.getElementById("gift-form"),
+  giftId: document.getElementById("gift-id"),
+  giftRecipient: document.getElementById("gift-recipient"),
+  giftMessage: document.getElementById("gift-message"),
+  giftOptions: document.getElementById("gift-options"),
+  friendOptions: document.getElementById("friend-options"),
   logoutBtn: document.getElementById("logout-btn"),
   message: document.getElementById("message"),
+};
+
+const PERSONA_STATES = {
+  0: "离线",
+  1: "在线",
+  2: "忙碌",
+  3: "离开",
+  4: "打盹",
+  5: "想交易",
+  6: "想玩游戏",
+};
+
+const GIFT_STATUS_LABELS = {
+  pending: "处理中",
+  sent: "已赠送",
+  failed: "赠送失败",
 };
 
 const state = {
@@ -61,6 +108,12 @@ const state = {
   expiresAt: localStorage.getItem(STORAGE_KEYS.expiresAt) || "",
   steamAccount: null,
   steamLoaded: false,
+  friends: [],
+  friendsLoaded: false,
+  friendsSource: "cache",
+  friendsSyncedAt: null,
+  gifts: [],
+  giftsLoaded: false,
 };
 
 class ApiError extends Error {
@@ -79,8 +132,17 @@ function describeValidationItem(item) {
   if (field === "password") {
     return "密码长度需为 8-128 位。";
   }
-  if (field === "steam_id") {
+  if (field === "steam_id" || field === "recipient_steam_id") {
     return "请输入 SteamID64 或个人资料链接。";
+  }
+  if (field === "gift_id") {
+    return "礼物 ID 应为纯数字（可从礼物库存或 sendgift 链接中获取）。";
+  }
+  if (field === "message") {
+    return "礼物留言最多 512 个字符。";
+  }
+  if (field === "signature") {
+    return "礼物签名最多 128 个字符。";
   }
   return item.msg || "参数不合法。";
 }
@@ -206,6 +268,8 @@ function renderSteam() {
     els.steamStatus.textContent = "正在检查绑定状态…";
     els.steamForm.classList.add("hidden");
     els.steamBound.classList.add("hidden");
+    els.friendsSection.classList.add("hidden");
+    els.giftsSection.classList.add("hidden");
     return;
   }
 
@@ -213,6 +277,8 @@ function renderSteam() {
   els.steamStatus.textContent = account ? "已绑定" : "未绑定";
   els.steamForm.classList.toggle("hidden", Boolean(account));
   els.steamBound.classList.toggle("hidden", !account);
+  els.friendsSection.classList.toggle("hidden", !account);
+  els.giftsSection.classList.toggle("hidden", !account);
 
   if (!account) {
     return;
@@ -223,6 +289,138 @@ function renderSteam() {
   els.steamBoundAt.textContent = boundAt && !Number.isNaN(boundAt.getTime())
     ? `绑定时间：${boundAt.toLocaleString("zh-CN")}`
     : "";
+
+  renderFriends();
+  renderGifts();
+}
+
+function describePersonaState(friend) {
+  if (friend.game_name) {
+    return `正在玩 ${friend.game_name}`;
+  }
+  return PERSONA_STATES[friend.persona_state] || "状态未知";
+}
+
+function renderFriends() {
+  els.friendsList.replaceChildren();
+  els.friendOptions.replaceChildren();
+
+  if (!state.friendsLoaded) {
+    els.friendsStatus.textContent = "尚未同步好友列表，点击下方按钮从 Steam 获取。";
+    return;
+  }
+
+  const syncedAt = state.friendsSyncedAt ? new Date(state.friendsSyncedAt) : null;
+  const syncedText = syncedAt && !Number.isNaN(syncedAt.getTime())
+    ? `上次同步：${syncedAt.toLocaleString("zh-CN")}`
+    : "";
+
+  if (!state.friends.length) {
+    els.friendsStatus.textContent = state.friendsSyncedAt
+      ? `暂无好友。${syncedText}`
+      : "尚未同步好友列表，点击下方按钮从 Steam 获取。";
+    return;
+  }
+
+  const sourceText = state.friendsSource === "cache" ? "缓存" : "Steam";
+  els.friendsStatus.textContent =
+    `${state.friends.length} 位好友（${sourceText}）${syncedText ? ` · ${syncedText}` : ""}`;
+
+  for (const friend of state.friends) {
+    const item = document.createElement("li");
+    item.className = "friend-item";
+
+    const onlineDot = document.createElement("span");
+    onlineDot.className = "online-dot";
+    if (friend.persona_state) {
+      onlineDot.classList.add("online");
+    }
+    onlineDot.setAttribute("aria-hidden", "true");
+
+    const avatar = document.createElement("span");
+    avatar.className = "friend-avatar";
+    if (friend.avatar_url) {
+      const image = document.createElement("img");
+      image.src = friend.avatar_url.replace(/^http:/, "https:");
+      image.alt = "";
+      image.loading = "lazy";
+      avatar.appendChild(image);
+    } else {
+      avatar.textContent = (friend.personaname || friend.steam_id).slice(0, 1).toUpperCase();
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "friend-meta";
+    const name = document.createElement("strong");
+    name.textContent = friend.personaname || friend.steam_id;
+    const detail = document.createElement("small");
+    detail.textContent = describePersonaState(friend);
+    meta.append(name, detail);
+
+    item.append(onlineDot, avatar, meta);
+    if (friend.profile_url) {
+      item.title = friend.profile_url;
+    }
+    els.friendsList.appendChild(item);
+
+    const option = document.createElement("option");
+    option.value = friend.steam_id;
+    option.label = friend.personaname || friend.steam_id;
+    els.friendOptions.appendChild(option);
+  }
+}
+
+function renderGifts() {
+  els.giftsList.replaceChildren();
+
+  if (!state.giftsLoaded) {
+    els.giftsStatus.textContent = "尚未加载赠送记录。";
+    return;
+  }
+
+  if (!state.gifts.length) {
+    els.giftsStatus.textContent = "暂无赠送记录。";
+    return;
+  }
+
+  els.giftsStatus.textContent = `共 ${state.gifts.length} 条赠送记录`;
+
+  for (const gift of state.gifts) {
+    const item = document.createElement("li");
+    item.className = "gift-item";
+
+    const header = document.createElement("header");
+    const title = document.createElement("strong");
+    title.textContent = gift.recipient_name || gift.recipient_steam_id;
+    const statusPill = document.createElement("span");
+    statusPill.className = `status-pill ${gift.status}`;
+    statusPill.textContent = GIFT_STATUS_LABELS[gift.status] || gift.status;
+    header.append(title, statusPill);
+
+    const detail = document.createElement("small");
+    const createdAt = gift.created_at ? new Date(gift.created_at) : null;
+    const createdText = createdAt && !Number.isNaN(createdAt.getTime())
+      ? createdAt.toLocaleString("zh-CN")
+      : "时间未知";
+    detail.textContent = `礼物 ID：${gift.gift_id} · ${createdText}`;
+
+    item.append(header, detail);
+
+    if (gift.message) {
+      const message = document.createElement("small");
+      message.textContent = `留言：${gift.message}`;
+      item.appendChild(message);
+    }
+
+    if (gift.error) {
+      const error = document.createElement("small");
+      error.className = "gift-error";
+      error.textContent = ERROR_MESSAGES[gift.error] || gift.error;
+      item.appendChild(error);
+    }
+
+    els.giftsList.appendChild(item);
+  }
 }
 
 function saveSession(token, username, expiresAt) {
@@ -245,7 +443,18 @@ function clearSession() {
   state.expiresAt = "";
   state.steamAccount = null;
   state.steamLoaded = false;
+  state.friends = [];
+  state.friendsLoaded = false;
+  state.friendsSource = "cache";
+  state.friendsSyncedAt = null;
+  state.gifts = [];
+  state.giftsLoaded = false;
   els.steamInput.value = "";
+  els.friendsList.replaceChildren();
+  els.friendOptions.replaceChildren();
+  els.giftOptions.replaceChildren();
+  els.giftsList.replaceChildren();
+  els.giftForm.reset();
   Object.values(STORAGE_KEYS).forEach((key) => localStorage.removeItem(key));
 }
 
@@ -262,6 +471,14 @@ async function loadSteamBinding() {
     state.steamAccount = data.bound ? data.steam_account : null;
     state.steamLoaded = true;
     renderSteam();
+
+    if (state.steamAccount) {
+      // 页面加载时只读本地缓存，避免无谓地调用 Steam 接口；用户可手动刷新。
+      await Promise.all([
+        loadFriends({ refresh: false, silent: true }),
+        loadGifts({ silent: true }),
+      ]);
+    }
   } catch (error) {
     state.steamLoaded = false;
     renderSteam();
@@ -273,6 +490,117 @@ async function loadSteamBinding() {
       els.steamStatus.textContent = "绑定状态获取失败";
       showMessage(error.message, "error");
     }
+  }
+}
+
+async function loadFriends({ refresh = false, silent = false } = {}) {
+  if (!state.token || !state.steamAccount) {
+    return;
+  }
+
+  setButtonBusy(els.friendsRefreshBtn, true, "加载中…");
+  if (!state.friendsLoaded) {
+    els.friendsStatus.textContent = "正在获取好友列表…";
+  }
+
+  try {
+    const data = await request(`/steam/friends?refresh=${refresh ? "true" : "false"}`, {
+      token: state.token,
+    });
+    state.friends = Array.isArray(data.friends) ? data.friends : [];
+    state.friendsLoaded = true;
+    state.friendsSource = data.source || "cache";
+    state.friendsSyncedAt = data.synced_at || null;
+    renderFriends();
+
+    if (!silent) {
+      showMessage(
+        refresh
+          ? `已同步 ${state.friends.length} 位 Steam 好友。`
+          : `已加载 ${state.friends.length} 位好友缓存。`,
+        "success",
+      );
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.friendsStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setButtonBusy(els.friendsRefreshBtn, false);
+  }
+}
+
+async function loadGifts({ silent = false } = {}) {
+  if (!state.token) {
+    return;
+  }
+
+  try {
+    const gifts = await request("/steam/gifts", { token: state.token });
+    state.gifts = Array.isArray(gifts) ? gifts : [];
+    state.giftsLoaded = true;
+    renderGifts();
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.giftsStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  }
+}
+
+async function loadGiftInventory() {
+  if (!state.steamAccount) {
+    showMessage("请先绑定 Steam 账号。", "error");
+    return;
+  }
+
+  clearMessage();
+  setButtonBusy(els.giftInventoryBtn, true, "加载中…");
+  try {
+    const data = await request("/steam/gifts/inventory", { token: state.token });
+    const gifts = Array.isArray(data.gifts) ? data.gifts : [];
+    els.giftOptions.replaceChildren();
+
+    for (const gift of gifts) {
+      const option = document.createElement("option");
+      option.value = gift.gift_id;
+      option.label = gift.game_name
+        ? `${gift.game_name}（${gift.gift_id}）`
+        : `礼物 ${gift.gift_id}`;
+      els.giftOptions.appendChild(option);
+    }
+
+    els.giftsStatus.textContent = gifts.length
+      ? `库存中有 ${gifts.length} 个可赠送礼物，已加入礼物 ID 候选。`
+      : "库存中没有可赠送的礼物副本。";
+    showMessage(
+      gifts.length ? `已加载 ${gifts.length} 个礼物。` : "库存中没有可赠送的礼物副本。",
+      gifts.length ? "success" : "info",
+    );
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.giftsStatus.textContent = error.message;
+    showMessage(error.message, "error");
+  } finally {
+    setButtonBusy(els.giftInventoryBtn, false);
   }
 }
 
@@ -415,6 +743,9 @@ async function onBindSteam(event) {
     els.steamInput.value = "";
     renderSteam();
     showMessage("Steam 账号绑定成功。", "success");
+    // 好友同步可能较慢，不阻塞绑定按钮恢复。
+    void loadFriends({ refresh: true, silent: true });
+    void loadGifts({ silent: true });
   } catch (error) {
     if (error.status === 401) {
       clearSession();
@@ -435,6 +766,14 @@ async function onUnbindSteam() {
     await request("/steam/binding", { method: "DELETE", token: state.token });
     state.steamAccount = null;
     state.steamLoaded = true;
+    state.friends = [];
+    state.friendsLoaded = false;
+    state.friendsSyncedAt = null;
+    state.gifts = [];
+    state.giftsLoaded = false;
+    els.friendOptions.replaceChildren();
+    els.giftOptions.replaceChildren();
+    els.giftForm.reset();
     renderSteam();
     showMessage("已解绑 Steam 账号。", "success");
   } catch (error) {
@@ -450,6 +789,54 @@ async function onUnbindSteam() {
   }
 }
 
+async function onSendGift(event) {
+  event.preventDefault();
+  clearMessage();
+
+  if (!state.steamAccount) {
+    showMessage("请先绑定 Steam 账号。", "error");
+    return;
+  }
+
+  const giftId = els.giftId.value.trim();
+  const recipientSteamId = els.giftRecipient.value.trim();
+  const message = els.giftMessage.value.trim();
+  if (!giftId || !recipientSteamId) {
+    showMessage("请填写礼物 ID 和收礼好友。", "error");
+    return;
+  }
+
+  setFormBusy(els.giftForm, true, "赠送中…");
+  try {
+    const gift = await request("/steam/gifts", {
+      method: "POST",
+      token: state.token,
+      body: {
+        gift_id: giftId,
+        recipient_steam_id: recipientSteamId,
+        message,
+      },
+    });
+    state.gifts.unshift(gift);
+    state.giftsLoaded = true;
+    els.giftForm.reset();
+    renderGifts();
+    showMessage("游戏赠送成功。", "success");
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    // 后端即使失败也会留下赠送记录，重新加载以便核对失败原因。
+    await loadGifts({ silent: true });
+  } finally {
+    setFormBusy(els.giftForm, false);
+  }
+}
+
 function bindEvents() {
   els.tabs.forEach((tab) => {
     tab.addEventListener("click", () => setActiveTab(tab.dataset.tab));
@@ -458,6 +845,9 @@ function bindEvents() {
   els.registerForm.addEventListener("submit", onRegister);
   els.steamForm.addEventListener("submit", onBindSteam);
   els.steamUnbindBtn.addEventListener("click", onUnbindSteam);
+  els.friendsRefreshBtn.addEventListener("click", () => loadFriends({ refresh: true }));
+  els.giftInventoryBtn.addEventListener("click", loadGiftInventory);
+  els.giftForm.addEventListener("submit", onSendGift);
   els.logoutBtn.addEventListener("click", onLogout);
 }
 

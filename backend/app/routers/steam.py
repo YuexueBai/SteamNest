@@ -1,15 +1,28 @@
 import re
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import select
+from sqlalchemy import delete, func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.steam_service as steam_service
 from app.database import get_db
 from app.dependencies import get_current_user
-from app.models import SteamAccount, User
-from app.schemas import SteamAccountOut, SteamBindRequest, SteamBindingOut
+from app.models import SteamAccount, SteamFriend, SteamGift, User
+from app.schemas import (
+    SteamAccountOut,
+    SteamBindRequest,
+    SteamBindingOut,
+    SteamFriendOut,
+    SteamFriendsOut,
+    SteamGiftCreate,
+    SteamGiftInventoryItemOut,
+    SteamGiftInventoryOut,
+    SteamGiftOut,
+)
 from app.security import utc_now
+from app.steam_service import SteamServiceError
 
 router = APIRouter(prefix="/steam", tags=["steam"])
 
@@ -43,6 +56,130 @@ def normalize_steam_id(raw: str) -> str:
 def _get_binding(db: Session, user_id: int) -> SteamAccount | None:
     # user_id 是主键，直接按主键取即可。
     return db.get(SteamAccount, user_id)
+
+
+def _require_binding(db: Session, user_id: int) -> SteamAccount:
+    binding = _get_binding(db, user_id)
+    if binding is None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Bind a Steam account first",
+        )
+    return binding
+
+
+def _friend_to_out(friend: SteamFriend) -> SteamFriendOut:
+    return SteamFriendOut(
+        steam_id=friend.friend_steam_id,
+        relationship=friend.relationship_type,
+        friend_since=friend.friend_since,
+        personaname=friend.personaname,
+        profile_url=friend.profile_url,
+        avatar_url=friend.avatar_url,
+        persona_state=friend.persona_state,
+        game_id=friend.game_id,
+        game_name=friend.game_name,
+    )
+
+
+def _sort_friends(friends: list[SteamFriend]) -> list[SteamFriend]:
+    # 在线好友排在前面，其次按昵称排序。
+    return sorted(
+        friends,
+        key=lambda friend: (
+            friend.persona_state in (None, 0),
+            (friend.personaname or "").casefold(),
+        ),
+    )
+
+
+def _sync_friends(db: Session, user_id: int, steam_id: str) -> tuple[list[SteamFriend], datetime]:
+    """从 Steam 拉取好友列表并同步到本地缓存，返回同步后的好友与同步时间。"""
+
+    now = utc_now()
+    remote_friends = steam_service.fetch_steam_friends(steam_id)
+    existing = {
+        friend.friend_steam_id: friend
+        for friend in db.scalars(select(SteamFriend).where(SteamFriend.user_id == user_id)).all()
+    }
+
+    seen: set[str] = set()
+    for item in remote_friends:
+        friend_steam_id = item["steam_id"]
+        seen.add(friend_steam_id)
+        friend = existing.get(friend_steam_id)
+        if friend is None:
+            friend = SteamFriend(user_id=user_id, friend_steam_id=friend_steam_id)
+            db.add(friend)
+
+        friend.relationship_type = item["relationship"]
+        friend.friend_since = item["friend_since"]
+        friend.personaname = item["personaname"]
+        friend.profile_url = item["profile_url"]
+        friend.avatar_url = item["avatar_url"]
+        friend.persona_state = item["persona_state"]
+        friend.game_id = item["game_id"]
+        friend.game_name = item["game_name"]
+        friend.synced_at = now
+
+    # 已经不在好友列表里的缓存记录直接移除。
+    for friend_steam_id, friend in existing.items():
+        if friend_steam_id not in seen:
+            db.delete(friend)
+
+    try:
+        db.commit()
+    except IntegrityError:
+        # 并发刷新时可能同时插入同一个好友，回滚后直接返回数据库中的现有缓存。
+        db.rollback()
+
+    synced = db.scalars(select(SteamFriend).where(SteamFriend.user_id == user_id)).all()
+    return _sort_friends(list(synced)), now
+
+
+def _resolve_gift_recipient(
+    db: Session,
+    user_id: int,
+    account_steam_id: str,
+    recipient_steam_id: str,
+) -> SteamFriend | None:
+    """确认收礼人是绑定账号的 Steam 好友，并返回缓存资料。
+
+    Steam Web API Key 未配置或好友列表不可见时返回 None（由 Steam 商店最终校验）。
+    """
+
+    friend = db.scalar(
+        select(SteamFriend).where(
+            SteamFriend.user_id == user_id,
+            SteamFriend.friend_steam_id == recipient_steam_id,
+        )
+    )
+    if friend is not None:
+        return friend
+
+    if steam_service.steam_api_configured():
+        try:
+            friends, _ = _sync_friends(db, user_id, account_steam_id)
+        except SteamServiceError:
+            friends = None
+        if friends is not None:
+            for friend in friends:
+                if friend.friend_steam_id == recipient_steam_id:
+                    return friend
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Recipient is not in the Steam friend list",
+            )
+
+    cached_count = db.scalar(
+        select(func.count()).select_from(SteamFriend).where(SteamFriend.user_id == user_id)
+    )
+    if cached_count:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Recipient is not in the Steam friend list",
+        )
+    return None
 
 
 @router.get("/binding", response_model=SteamBindingOut)
@@ -101,6 +238,153 @@ def unbind_steam_account(
 ) -> Response:
     binding = _get_binding(db, current_user.id)
     if binding is not None:
+        # 好友缓存属于这个绑定账号，解绑时一并清理；赠送记录作为历史保留。
+        db.execute(delete(SteamFriend).where(SteamFriend.user_id == current_user.id))
         db.delete(binding)
         db.commit()
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.get("/friends", response_model=SteamFriendsOut)
+def list_steam_friends(
+    refresh: bool = True,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamFriendsOut:
+    """读取绑定账号的 Steam 好友列表。
+
+    refresh=true（默认）实时调用 Steam Web API 并更新本地缓存；
+    refresh=false 只返回上一次同步的缓存。
+    """
+
+    binding = _require_binding(db, current_user.id)
+
+    if refresh:
+        try:
+            friends, synced_at = _sync_friends(db, current_user.id, binding.steam_id)
+        except SteamServiceError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        return SteamFriendsOut(
+            friends=[_friend_to_out(friend) for friend in friends],
+            synced_at=synced_at,
+            source="steam",
+        )
+
+    friends = _sort_friends(
+        list(db.scalars(select(SteamFriend).where(SteamFriend.user_id == current_user.id)).all())
+    )
+    synced_at = max((friend.synced_at for friend in friends), default=None)
+    return SteamFriendsOut(
+        friends=[_friend_to_out(friend) for friend in friends],
+        synced_at=synced_at,
+        source="cache",
+    )
+
+
+@router.get("/gifts/inventory", response_model=SteamGiftInventoryOut)
+def list_gift_inventory(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGiftInventoryOut:
+    """列出绑定账号库存中可赠送的游戏礼物副本。"""
+
+    binding = _require_binding(db, current_user.id)
+    try:
+        gifts = steam_service.fetch_gift_inventory(binding.steam_id)
+    except SteamServiceError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    return SteamGiftInventoryOut(
+        gifts=[SteamGiftInventoryItemOut(**gift) for gift in gifts]
+    )
+
+
+@router.get("/gifts", response_model=list[SteamGiftOut])
+def list_steam_gifts(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[SteamGift]:
+    """返回当前账号的赠送记录（最新在前）。"""
+
+    return list(
+        db.scalars(
+            select(SteamGift)
+            .where(SteamGift.user_id == current_user.id)
+            .order_by(SteamGift.id.desc())
+        ).all()
+    )
+
+
+@router.post("/gifts", response_model=SteamGiftOut, status_code=status.HTTP_201_CREATED)
+def create_steam_gift(
+    payload: SteamGiftCreate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamGift:
+    """把绑定账号库存中的礼物副本赠送给 Steam 好友。"""
+
+    binding = _require_binding(db, current_user.id)
+    recipient_steam_id = normalize_steam_id(payload.recipient_steam_id)
+
+    if recipient_steam_id == binding.steam_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Cannot send a gift to yourself",
+        )
+
+    if not steam_service.store_session_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Steam store session is not configured",
+        )
+
+    # steamLoginSecure 中带有账号 SteamID64；会话必须属于当前绑定的 Steam 账号。
+    session_steam_id = steam_service.store_session_steam_id()
+    if session_steam_id is not None and session_steam_id != binding.steam_id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Steam store session does not belong to the bound Steam account",
+        )
+
+    friend = _resolve_gift_recipient(
+        db,
+        current_user.id,
+        binding.steam_id,
+        recipient_steam_id,
+    )
+
+    gift = SteamGift(
+        user_id=current_user.id,
+        gift_id=payload.gift_id,
+        recipient_steam_id=recipient_steam_id,
+        recipient_name=friend.personaname if friend is not None else None,
+        message=payload.message or None,
+        signature=payload.signature or None,
+        status="pending",
+        created_at=utc_now(),
+    )
+    db.add(gift)
+    db.commit()
+    db.refresh(gift)
+
+    try:
+        steam_service.send_gift(
+            gift_id=gift.gift_id,
+            recipient_steam_id=recipient_steam_id,
+            recipient_name=gift.recipient_name,
+            message=gift.message,
+            signature=gift.signature,
+        )
+    except SteamServiceError as exc:
+        gift.status = "failed"
+        gift.error = exc.detail[:500]
+        db.commit()
+        db.refresh(gift)
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+
+    gift.status = "sent"
+    gift.sent_at = utc_now()
+    gift.error = None
+    db.commit()
+    db.refresh(gift)
+    return gift
