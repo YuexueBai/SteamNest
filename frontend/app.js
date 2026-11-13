@@ -53,6 +53,16 @@ const ERROR_MESSAGES = {
     "无法读取服务账号好友：请将服务账号的个人资料与好友列表设为公开。",
   "Steam returned an unexpected friends page; the service cookie may be invalid":
     "Steam 返回了异常的好友页面，服务账号 Cookie 可能已失效。",
+  "Steam service cookie is missing sessionid; cannot send friend requests":
+    "服务账号 Cookie 缺少 sessionid，无法发起好友请求。",
+  "Steam says this account is already a friend": "服务账号与该 Steam 账号已是好友。",
+  "Steam service account friend list is full": "服务账号好友位已满，请等待待处理请求取消后重试。",
+  "Steam rate limited the friend request; try again later":
+    "Steam 限制了好友请求频率，请稍后再试。",
+  "No pending friend request": "当前没有待处理的好友请求。",
+  "Unable to save the friend request state": "服务器保存好友请求状态失败，请稍后重试。",
+  "Unable to verify the service friend list; try again later":
+    "暂时无法确认服务账号好友列表，请稍后重试。",
   "Steam rejected the gift request": "Steam 拒绝了本次赠送请求，请检查礼物 ID 与好友关系。",
   "Steam did not confirm the gift was sent": "Steam 未确认赠送成功，请稍后到 Steam 库存中核对。",
 };
@@ -78,6 +88,12 @@ const els = {
   steamIdValue: document.getElementById("steam-id-value"),
   steamBoundAt: document.getElementById("steam-bound-at"),
   steamUnbindBtn: document.getElementById("steam-unbind-btn"),
+  friendRequestSection: document.getElementById("friend-request-section"),
+  friendRequestStatus: document.getElementById("friend-request-status"),
+  friendRequestDetail: document.getElementById("friend-request-detail"),
+  friendRequestBtn: document.getElementById("friend-request-btn"),
+  friendRequestRefreshBtn: document.getElementById("friend-request-refresh-btn"),
+  friendRequestCancelBtn: document.getElementById("friend-request-cancel-btn"),
   serviceFriendsSection: document.getElementById("service-friends-section"),
   serviceFriendsStatus: document.getElementById("service-friends-status"),
   serviceFriendsList: document.getElementById("service-friends-list"),
@@ -116,12 +132,21 @@ const GIFT_STATUS_LABELS = {
   failed: "赠送失败",
 };
 
+const FRIEND_REQUEST_STATUS_LABELS = {
+  pending: "等待对方处理",
+  accepted: "已是好友",
+  cancelled: "已取消",
+  failed: "发送失败",
+};
+
 const state = {
   token: localStorage.getItem(STORAGE_KEYS.token),
   username: localStorage.getItem(STORAGE_KEYS.username) || "",
   expiresAt: localStorage.getItem(STORAGE_KEYS.expiresAt) || "",
   steamAccount: null,
   steamLoaded: false,
+  friendRequest: null,
+  friendRequestLoaded: false,
   serviceFriends: [],
   serviceFriendsLoaded: false,
   serviceFriendsMeta: null,
@@ -287,6 +312,7 @@ function renderSteam() {
     els.steamStatus.textContent = "正在检查绑定状态…";
     els.steamForm.classList.add("hidden");
     els.steamBound.classList.add("hidden");
+    els.friendRequestSection.classList.add("hidden");
     els.friendsSection.classList.add("hidden");
     els.giftsSection.classList.add("hidden");
     return;
@@ -296,12 +322,15 @@ function renderSteam() {
   els.steamStatus.textContent = account ? "已绑定" : "未绑定";
   els.steamForm.classList.toggle("hidden", Boolean(account));
   els.steamBound.classList.toggle("hidden", !account);
+  els.friendRequestSection.classList.toggle("hidden", !account);
   els.friendsSection.classList.toggle("hidden", !account);
   els.giftsSection.classList.toggle("hidden", !account);
 
   if (!account) {
     return;
   }
+
+  renderFriendRequest();
 
   els.steamIdValue.textContent = account.steam_id;
   const boundAt = account.bound_at ? new Date(account.bound_at) : null;
@@ -311,6 +340,60 @@ function renderSteam() {
 
   renderFriends();
   renderGifts();
+}
+
+function renderFriendRequest() {
+  els.friendRequestBtn.classList.remove("hidden");
+  els.friendRequestRefreshBtn.classList.add("hidden");
+  els.friendRequestCancelBtn.classList.add("hidden");
+  els.friendRequestBtn.disabled = false;
+
+  if (!state.friendRequestLoaded) {
+    els.friendRequestStatus.textContent = "正在读取好友请求状态…";
+    els.friendRequestDetail.textContent = "";
+    els.friendRequestBtn.classList.add("hidden");
+    return;
+  }
+
+  const request = state.friendRequest;
+  if (!request) {
+    els.friendRequestStatus.textContent = "尚未发起好友请求。";
+    els.friendRequestDetail.textContent =
+      "服务账号会主动向当前绑定的 Steam 账号发起好友请求，绑定后会自动尝试；请求超过 5 分钟未处理将自动取消。";
+    els.friendRequestBtn.textContent = "发起好友请求";
+    return;
+  }
+
+  els.friendRequestStatus.textContent =
+    `状态：${FRIEND_REQUEST_STATUS_LABELS[request.status] || request.status}`;
+
+  const expiresAt = request.expires_at ? new Date(request.expires_at) : null;
+  if (request.status === "pending") {
+    els.friendRequestDetail.textContent = expiresAt && !Number.isNaN(expiresAt.getTime())
+      ? `等待对方在 ${expiresAt.toLocaleTimeString("zh-CN")} 前处理；超时后服务账号会自动取消请求并释放好友位。`
+      : "等待对方处理；5 分钟内未处理会自动取消请求并释放好友位。";
+    els.friendRequestBtn.classList.add("hidden");
+    els.friendRequestRefreshBtn.classList.remove("hidden");
+    els.friendRequestCancelBtn.classList.remove("hidden");
+    return;
+  }
+
+  if (request.status === "accepted") {
+    els.friendRequestDetail.textContent = "服务账号与该 Steam 账号已是好友。";
+    els.friendRequestBtn.classList.add("hidden");
+    return;
+  }
+
+  if (request.status === "failed") {
+    els.friendRequestDetail.textContent =
+      `发送失败：${ERROR_MESSAGES[request.error] || request.error || "未知原因"}`;
+    els.friendRequestBtn.textContent = "重新发起好友请求";
+    return;
+  }
+
+  els.friendRequestDetail.textContent =
+    "请求已取消（5 分钟内未处理或手动取消），服务账号好友位已释放，可重新发起。";
+  els.friendRequestBtn.textContent = "重新发起好友请求";
 }
 
 function describePersonaState(friend) {
@@ -393,25 +476,26 @@ function renderServiceFriends() {
   els.serviceFriendsList.replaceChildren();
 
   if (!state.serviceFriendsLoaded) {
-    els.serviceFriendsStatus.textContent = "使用服务账号 Cookie 读取好友，并匹配已绑定的站点账号。";
+    els.serviceFriendsStatus.textContent = "读取服务账号好友长期缓存，并匹配已绑定的站点账号。";
     return;
   }
 
   const meta = state.serviceFriendsMeta || {};
   const syncedAt = meta.syncedAt ? new Date(meta.syncedAt) : null;
   const syncedText = syncedAt && !Number.isNaN(syncedAt.getTime())
-    ? ` · 读取时间：${syncedAt.toLocaleString("zh-CN")}`
+    ? ` · 同步时间：${syncedAt.toLocaleString("zh-CN")}`
     : "";
   const accountText = meta.serviceSteamId ? `服务账号 ${meta.serviceSteamId} · ` : "";
+  const sourceText = meta.source === "steam" ? "实时" : "缓存";
 
   if (!state.serviceFriends.length) {
     els.serviceFriendsStatus.textContent =
-      `服务账号暂无好友。${accountText ? `${accountText}${syncedText}` : syncedText}`;
+      `服务账号暂无好友（${sourceText}）。${accountText ? `${accountText}${syncedText}` : syncedText}`;
     return;
   }
 
   els.serviceFriendsStatus.textContent =
-    `${accountText}${meta.friendCount} 位好友 · 已匹配 ${meta.matchedCount} 个站点账号${syncedText}`;
+    `${accountText}${meta.friendCount} 位好友（${sourceText}） · 已匹配 ${meta.matchedCount} 个站点账号${syncedText}`;
 
   for (const friend of state.serviceFriends) {
     const item = document.createElement("li");
@@ -531,6 +615,8 @@ function clearSession() {
   state.expiresAt = "";
   state.steamAccount = null;
   state.steamLoaded = false;
+  state.friendRequest = null;
+  state.friendRequestLoaded = false;
   state.serviceFriends = [];
   state.serviceFriendsLoaded = false;
   state.serviceFriendsMeta = null;
@@ -562,6 +648,10 @@ async function loadSteamBinding() {
     const data = await request("/steam/binding", { token: state.token });
     state.steamAccount = data.bound ? data.steam_account : null;
     state.steamLoaded = true;
+    if (!state.steamAccount) {
+      state.friendRequest = null;
+      state.friendRequestLoaded = false;
+    }
     renderSteam();
 
     if (state.steamAccount) {
@@ -569,6 +659,7 @@ async function loadSteamBinding() {
       await Promise.all([
         loadFriends({ refresh: false, silent: true }),
         loadGifts({ silent: true }),
+        loadFriendRequest({ silent: true }),
       ]);
     }
   } catch (error) {
@@ -639,7 +730,8 @@ async function loadServiceFriends() {
   els.serviceFriendsStatus.textContent = "正在使用服务账号 Cookie 读取好友…";
 
   try {
-    const data = await request("/steam/service/friends", { token: state.token });
+    // 手动读取时强制回源，顺带刷新服务端的长期好友缓存。
+    const data = await request("/steam/service/friends?refresh=true", { token: state.token });
     state.serviceFriends = Array.isArray(data.friends) ? data.friends : [];
     state.serviceFriendsLoaded = true;
     state.serviceFriendsMeta = {
@@ -647,6 +739,7 @@ async function loadServiceFriends() {
       friendCount: data.friend_count ?? state.serviceFriends.length,
       matchedCount: data.matched_count ?? 0,
       syncedAt: data.synced_at || null,
+      source: data.source || "cache",
     };
     renderServiceFriends();
     showMessage(
@@ -665,6 +758,110 @@ async function loadServiceFriends() {
     showMessage(error.message, "error");
   } finally {
     setButtonBusy(els.serviceFriendsLoadBtn, false);
+  }
+}
+
+async function loadFriendRequest({ silent = false } = {}) {
+  if (!state.token || !state.steamAccount) {
+    state.friendRequest = null;
+    state.friendRequestLoaded = false;
+    renderFriendRequest();
+    return;
+  }
+
+  try {
+    const data = await request("/steam/friend-requests", { token: state.token });
+    state.friendRequest = data || null;
+    state.friendRequestLoaded = true;
+    renderFriendRequest();
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    state.friendRequestLoaded = true;
+    els.friendRequestStatus.textContent = error.message;
+    els.friendRequestDetail.textContent = "";
+    els.friendRequestBtn.classList.add("hidden");
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  }
+}
+
+async function onRequestFriend() {
+  if (!state.steamAccount) {
+    showMessage("请先绑定 Steam 账号。", "error");
+    return;
+  }
+
+  clearMessage();
+  els.friendRequestBtn.disabled = true;
+  els.friendRequestBtn.textContent = "发送中…";
+
+  try {
+    const requestData = await request("/steam/friend-requests", {
+      method: "POST",
+      token: state.token,
+    });
+    state.friendRequest = requestData;
+    state.friendRequestLoaded = true;
+    renderFriendRequest();
+    if (requestData.status === "accepted") {
+      showMessage("服务账号与该 Steam 账号已是好友。", "success");
+    } else {
+      showMessage("好友请求已发送，5 分钟内未处理会自动取消。", "success");
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadFriendRequest({ silent: true });
+  } finally {
+    els.friendRequestBtn.disabled = false;
+    renderFriendRequest();
+  }
+}
+
+async function onRefreshFriendRequest() {
+  els.friendRequestRefreshBtn.disabled = true;
+  els.friendRequestRefreshBtn.textContent = "刷新中…";
+  try {
+    await loadFriendRequest();
+    showMessage("好友请求状态已刷新。", "success");
+  } finally {
+    els.friendRequestRefreshBtn.disabled = false;
+    els.friendRequestRefreshBtn.textContent = "刷新状态";
+  }
+}
+
+async function onCancelFriendRequest() {
+  clearMessage();
+  els.friendRequestCancelBtn.disabled = true;
+  els.friendRequestCancelBtn.textContent = "取消中…";
+
+  try {
+    await request("/steam/friend-requests", { method: "DELETE", token: state.token });
+    showMessage("已取消好友请求。", "success");
+    await loadFriendRequest({ silent: true });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadFriendRequest({ silent: true });
+  } finally {
+    els.friendRequestCancelBtn.disabled = false;
+    els.friendRequestCancelBtn.textContent = "取消请求";
   }
 }
 
@@ -871,12 +1068,21 @@ async function onBindSteam(event) {
     });
     state.steamAccount = account;
     state.steamLoaded = true;
+    state.friendRequest = null;
+    state.friendRequestLoaded = false;
     els.steamInput.value = "";
     renderSteam();
     showMessage("Steam 账号绑定成功。", "success");
     // 好友同步可能较慢，不阻塞绑定按钮恢复。
     void loadFriends({ refresh: true, silent: true });
     void loadGifts({ silent: true });
+    // 服务端的自动好友请求在响应后异步执行，稍后再读一次状态。
+    void loadFriendRequest({ silent: true });
+    setTimeout(() => {
+      if (state.steamAccount) {
+        void loadFriendRequest({ silent: true });
+      }
+    }, 2000);
   } catch (error) {
     if (error.status === 401) {
       clearSession();
@@ -897,6 +1103,8 @@ async function onUnbindSteam() {
     await request("/steam/binding", { method: "DELETE", token: state.token });
     state.steamAccount = null;
     state.steamLoaded = true;
+    state.friendRequest = null;
+    state.friendRequestLoaded = false;
     state.friends = [];
     state.friendsLoaded = false;
     state.friendsSyncedAt = null;
@@ -976,6 +1184,9 @@ function bindEvents() {
   els.registerForm.addEventListener("submit", onRegister);
   els.steamForm.addEventListener("submit", onBindSteam);
   els.steamUnbindBtn.addEventListener("click", onUnbindSteam);
+  els.friendRequestBtn.addEventListener("click", onRequestFriend);
+  els.friendRequestRefreshBtn.addEventListener("click", onRefreshFriendRequest);
+  els.friendRequestCancelBtn.addEventListener("click", onCancelFriendRequest);
   els.serviceFriendsLoadBtn.addEventListener("click", loadServiceFriends);
   els.friendsRefreshBtn.addEventListener("click", () => loadFriends({ refresh: true }));
   els.giftInventoryBtn.addEventListener("click", loadGiftInventory);

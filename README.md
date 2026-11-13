@@ -62,6 +62,32 @@ STEAM_SERVICE_STEAM_ID=7656119xxxxxxxxxx
 `STEAM_STORE_SESSION_ID` + `STEAM_STORE_LOGIN_SECURE`（Steam 商店会话）。
 服务账号的个人资料与好友列表必须公开，否则 Steam 会拒绝返回好友页。
 
+## 服务账号好友请求与长期缓存
+
+需求 6 让服务账号主动与用户绑定的 Steam 账号建立好友关系，并把服务账号好友列表
+长期缓存到数据库，避免每次请求都抓取 Steam 好友页：
+
+- `GET /steam/service/friends`：默认读取长期好友缓存；`?refresh=true` 实时回源并刷新缓存。
+  响应中的 `source`（`cache` / `steam`）和 `synced_at` 表示数据来源与同步时间。
+- `GET /steam/friend-requests`：当前账号的好友请求状态
+  （`pending` / `accepted` / `cancelled` / `failed`）。
+- `POST /steam/friend-requests`：以服务账号身份向当前账号绑定的 Steam 账号发起好友请求。
+- `DELETE /steam/friend-requests`：手动取消尚未处理的好友请求。
+
+绑定 Steam 账号后会自动尝试发起好友请求；解绑时会撤回待处理的请求。
+发出去的好友请求同样占用服务账号好友位，因此请求发出后 5 分钟仍未处理会被后台任务
+自动取消。后台任务还会按 TTL 刷新服务账号好友缓存。
+
+```bash
+# 以下为默认值，一般无需修改
+STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS=300
+STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS=300
+STEAM_MAINTENANCE_INTERVAL_SECONDS=30
+```
+
+好友请求复用服务账号 Cookie 调用 Steam 社区的 `actions/AddFriendAjax`，
+取消待处理请求调用 `actions/RemoveFriendAjax`（Steam 未提供公开的好友请求 API）。
+
 ## 游戏赠送
 
 赠送记录与 Steam 库存礼物副本：

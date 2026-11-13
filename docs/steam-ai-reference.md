@@ -73,6 +73,35 @@ Cookie: sessionid=...; steamLoginSecure=<SteamID64>||<token>
 
 读取到的好友 ID 与 `steam_accounts.steam_id` 做匹配，即可得到「服务账号好友 → 站点账号」映射。
 
+### 2.4 发起与取消好友请求（需求 6）
+
+Steam 没有公开的好友请求 Web API，社区页面使用以下 AJAX 动作（均需登录 Cookie 中的
+`sessionid`，请求头带 `X-Requested-With: XMLHttpRequest`）：
+
+```http
+POST https://steamcommunity.com/actions/AddFriendAjax
+Cookie: sessionid=...; steamLoginSecure=...
+Content-Type: application/x-www-form-urlencoded
+
+sessionid=<sessionid>&steamid=<目标 SteamID64>&accept_invite=0
+```
+
+```http
+POST https://steamcommunity.com/actions/RemoveFriendAjax
+Cookie: sessionid=...; steamLoginSecure=...
+Content-Type: application/x-www-form-urlencoded
+
+sessionid=<sessionid>&steamid=<目标 SteamID64>
+```
+
+- 成功时返回 JSON `{"success": true}`；失败时读取 `message` / `errmsg`。
+- `AddFriendAjax` 的常见失败原因：已是好友、好友位已满、请求过于频繁。
+- 发出去但未被接受的好友请求也占用好友位，因此本项目把 pending 请求持久化，
+  超过 5 分钟未处理时调用 `RemoveFriendAjax` 撤回；撤回前先实时读取服务账号好友页，
+  若对方已经接受则记为 accepted，避免误删好友。
+- 好友页与服务账号好友列表持久化到 `service_friends` 表（含同步状态），
+  API 默认读缓存，后台任务按 TTL 刷新。
+
 ## 3. 礼物库存
 
 ### 3.1 库存接口
@@ -144,17 +173,21 @@ sessionid=<sessionid>
 
 | 文件 | 内容 |
 | --- | --- |
-| `backend/app/steam_service.py` | Steam Web API 好友/资料、库存解析、sendgift 表单赠送 |
-| `backend/app/models.py` | `SteamFriend` 好友缓存、`SteamGift` 赠送记录 |
-| `backend/app/schemas.py` | 好友/礼物请求与响应模型 |
-| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/gifts`、`/steam/gifts/inventory` |
-| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、超时等环境变量 |
-| `frontend/` | 好友列表、服务账号好友匹配、礼物库存选择、赠送与记录展示 |
+| `backend/app/steam_service.py` | Steam Web API 好友/资料、库存解析、sendgift 表单赠送、AddFriendAjax / RemoveFriendAjax |
+| `backend/app/service_friends.py` | 服务账号好友长期缓存与同步状态 |
+| `backend/app/friend_requests.py` | 好友请求发起/取消、5 分钟超时清理、后台维护循环 |
+| `backend/app/models.py` | `SteamFriend`、`ServiceFriend`、`ServiceFriendSync`、`ServiceFriendRequest`、`SteamGift` |
+| `backend/app/schemas.py` | 好友/礼物/好友请求的请求与响应模型 |
+| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/friend-requests`、`/steam/gifts` |
+| `backend/app/main.py` | 应用生命周期内启动/停止好友缓存与请求维护任务 |
+| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、好友请求超时、缓存 TTL 等环境变量 |
+| `frontend/` | 好友列表、服务账号好友匹配、好友请求状态、礼物库存选择、赠送与记录展示 |
 
 对外接口：
 
 - `GET /steam/friends?refresh=true|false`
-- `GET /steam/service/friends`（服务账号 Cookie → 好友 → 匹配站点绑定账号）
+- `GET /steam/service/friends?refresh=true|false`（默认读长期缓存；实时回源后更新缓存）
+- `GET/POST/DELETE /steam/friend-requests`（服务账号 → 绑定账号的好友请求）
 - `GET /steam/gifts/inventory`
 - `POST /steam/gifts`
 - `GET /steam/gifts`
@@ -167,3 +200,6 @@ sessionid=<sessionid>
 - 库存接口依赖账号库存公开；私密库存返回 403，此时只能手动填写礼物 ID。
 - 赠送为同步调用，受 `STEAM_HTTP_TIMEOUT_SECONDS` 限制；生产环境可改造为异步任务队列。
 - 未实现礼物退款、撤销、批量赠送；失败重试需要用户重新发起（库存礼物未被消耗时可重试）。
+- 好友请求使用 Steam 社区内部 AJAX 接口，不是官方 API，页面/接口变化时解析可能失效；
+  撤回时若无法读取服务账号好友页，会保留 pending 并交给下一轮后台任务重试，避免误删已接受的好友。
+- 后台维护任务按进程运行；多 worker 部署时每个进程都会执行，建议只启用一个维护实例或改用外部任务队列。

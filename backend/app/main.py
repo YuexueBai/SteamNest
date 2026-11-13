@@ -1,12 +1,13 @@
-from contextlib import asynccontextmanager
+import asyncio
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
+from app import friend_requests, models  # noqa: F401 - models register SQLAlchemy metadata
 from app.database import Base, engine
-from app import models  # noqa: F401 - ensure models are registered in SQLAlchemy metadata
 from app.routers.auth import router as auth_router
 from app.routers.steam import router as steam_router
 
@@ -15,7 +16,14 @@ from app.routers.steam import router as steam_router
 async def lifespan(_app: FastAPI):
     # For this starter, create_all keeps first startup simple. Use Alembic for schema evolution.
     Base.metadata.create_all(bind=engine)
-    yield
+    # 长期好友缓存刷新与超时好友请求撤回；在后台线程中执行，不阻塞请求。
+    maintenance = asyncio.create_task(friend_requests.maintenance_loop())
+    try:
+        yield
+    finally:
+        maintenance.cancel()
+        with suppress(asyncio.CancelledError):
+            await maintenance
 
 
 app = FastAPI(
