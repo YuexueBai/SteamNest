@@ -1,0 +1,147 @@
+# Steam 好友与游戏赠送 · AI 参考记录
+
+> 生成时间：2026-11-13
+> 关联项目：SteamNest（需求 4）
+> 用途：记录本次 Steam 好友、库存礼物与游戏赠送逻辑的参考实现，供后续复用/对照。
+>
+> 说明：本记录原计划保存到 `E:\projects\AutoTrade`，但当前会话没有该目录的读写权限，
+> 因此暂存于 SteamNest 仓库；获得权限后可直接复制到 AutoTrade。
+
+## 1. 能力范围
+
+| 能力 | Steam 侧实现方式 | 说明 |
+| --- | --- | --- |
+| 好友列表 | `ISteamUser/GetFriendList/v1` | 需要 Steam Web API Key；好友列表私密时上游返回 401/403 |
+| 好友资料 | `ISteamUser/GetPlayerSummaries/v2` | 单次最多 100 个 SteamID，需分批 |
+| 礼物库存 | `GET /inventory/<steamid>/753/1` | 未拆开的礼物副本在 app 753、context 1；详情中带 `checkout/sendgift/<gift_id>` |
+| 游戏赠送 | `POST /checkout/sendgift/<gift_id>` | Steam 无公开赠送 API，必须复用已登录商店会话（Cookie） |
+
+## 2. Steam Web API：好友
+
+### 2.1 获取好友列表
+
+```http
+GET https://api.steampowered.com/ISteamUser/GetFriendList/v1/?key=<API_KEY>&steamid=<SteamID64>&relationship=friend
+```
+
+响应：
+
+```json
+{
+  "friendslist": {
+    "friends": [
+      {"steamid": "76561198000000000", "relationship": "friend", "friend_since": 1700000000}
+    ]
+  }
+}
+```
+
+要点：
+
+- `friend_since` 是 Unix 秒，需要转换为 UTC 时间。
+- 好友列表/个人资料为私密时，Steam 返回 401 或 403，应提示用户把资料设为公开。
+- API Key 在 <https://steamcommunity.com/dev/apikey> 申请。
+
+### 2.2 获取玩家资料
+
+```http
+GET https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/?key=<API_KEY>&steamids=id1,id2,...
+```
+
+常用字段：`personaname`、`profileurl`、`avatarfull`、`personastate`、
+`gameid`、`gameextrainfo`。
+
+- `personastate`：0 离线、1 在线、2 忙碌、3 离开、4 打盹、5 想交易、6 想玩游戏。
+- 单次最多 100 个 ID，超过需要分批请求后合并。
+
+## 3. 礼物库存
+
+### 3.1 库存接口
+
+```http
+GET https://steamcommunity.com/inventory/<SteamID64>/753/1?l=schinese&count=2000
+```
+
+- `753` 是 Steam 平台 appid，`1` 是礼物 context。
+- 返回 `assets` 与 `descriptions`，按 `appid_classid_instanceid` 关联。
+- 分页字段：`more_items`、`last_assetid`，使用 `start_assetid` 继续请求。
+
+### 3.2 识别礼物与 gift_id
+
+在礼物描述中搜索以下任一形式的链接/字段：
+
+```text
+https://store.steampowered.com/checkout/sendgift/<gift_id>
+gift_id=<gift_id>
+```
+
+`gift_id` 即后续赠送接口路径中的数字。礼物名称通常形如 `Gift: 游戏名`
+（中文库存为 `礼物：游戏名`），展示前可去掉前缀。
+
+`market_fee_app` 可作为礼物对应的游戏 appid（不是 `appid`，礼物条目的 appid 是 753）。
+
+## 4. 游戏赠送
+
+### 4.1 前置条件
+
+1. 赠送账号库存中存在未拆开的礼物副本（通过库存接口获得 `gift_id`）。
+2. 收礼人必须是赠送账号的 Steam 好友。
+3. 服务器持有该账号已登录 Steam 商店的 Cookie：
+   - `sessionid`
+   - `steamLoginSecure`（形如 `<SteamID64>||<token>`）
+
+### 4.2 请求
+
+```http
+POST https://store.steampowered.com/checkout/sendgift/<gift_id>
+Content-Type: application/x-www-form-urlencoded
+Cookie: sessionid=<sessionid>; steamLoginSecure=<steamLoginSecure>
+
+GiftRecipient=<收礼人 SteamID64>
+GiftRecipientName=<收礼人昵称>
+GiftRecipientEmail=
+GiftMessage=<留言>
+GiftSignature=<签名>
+GiftSentiment=0
+sessionid=<sessionid>
+```
+
+### 4.3 结果判定
+
+- 成功：最终 URL 包含 `sendgiftsuccess`，或页面出现 “gift has been sent” / “礼物已送出”。
+- 登录失效：被重定向到 `/login/` 或 `login.steampowered.com`，应提示更新 Cookie。
+- 失败：页面包含 “There was a problem” / “unable to send” / “无法赠送”等文案。
+- **无法确认成功时不要当作成功处理**，避免重复赠送；应记录失败并提示用户到 Steam 库存核对。
+
+## 5. 安全与工程约束
+
+- `steamLoginSecure` 等同于账号登录态，只能存放在服务端环境变量/密钥管理中，不能下发给前端。
+- 赠送接口不是官方 API，Steam 页面结构可能变化；应把解析失败视为失败并保留错误记录。
+- 好友列表与库存缓存要绑定到具体的站点账号 + SteamID64；解绑时清理好友缓存，赠送历史保留。
+- 所有 SteamID 输入先统一换算为 SteamID64 再入库；支持 17 位 ID、`/profiles/<id>` 链接、
+  `STEAM_0:x:y`、`[U:1:z]`。
+
+## 6. SteamNest 实现映射
+
+| 文件 | 内容 |
+| --- | --- |
+| `backend/app/steam_service.py` | Steam Web API 好友/资料、库存解析、sendgift 表单赠送 |
+| `backend/app/models.py` | `SteamFriend` 好友缓存、`SteamGift` 赠送记录 |
+| `backend/app/schemas.py` | 好友/礼物请求与响应模型 |
+| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/gifts`、`/steam/gifts/inventory` |
+| `backend/app/config.py` | API Key、商店会话、超时等环境变量 |
+| `frontend/` | 好友列表、礼物库存选择、赠送与记录展示 |
+
+对外接口：
+
+- `GET /steam/friends?refresh=true|false`
+- `GET /steam/gifts/inventory`
+- `POST /steam/gifts`
+- `GET /steam/gifts`
+
+## 7. 已知限制
+
+- Steam Web API Key 只用于好友/资料读取，不能用于赠送。
+- 库存接口依赖账号库存公开；私密库存返回 403，此时只能手动填写礼物 ID。
+- 赠送为同步调用，受 `STEAM_HTTP_TIMEOUT_SECONDS` 限制；生产环境可改造为异步任务队列。
+- 未实现礼物退款、撤销、批量赠送；失败重试需要用户重新发起（库存礼物未被消耗时可重试）。

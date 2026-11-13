@@ -26,6 +26,16 @@ class User(Base):
         passive_deletes=True,
         uselist=False,
     )
+    steam_friends: Mapped[list["SteamFriend"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    steam_gifts: Mapped[list["SteamGift"]] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
 
 
 class Token(Base):
@@ -64,3 +74,57 @@ class SteamAccount(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="steam_account")
+
+
+class SteamFriend(Base):
+    __tablename__ = "steam_friends"
+    __table_args__ = (
+        UniqueConstraint("user_id", "friend_steam_id", name="uq_steam_friends_user_friend"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    friend_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
+    relationship_type: Mapped[str] = mapped_column(String(32), nullable=False, default="friend")
+    friend_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    personaname: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    profile_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    avatar_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    persona_state: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    game_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    game_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    user: Mapped[User] = relationship(back_populates="steam_friends")
+
+
+class SteamGift(Base):
+    __tablename__ = "steam_gifts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    # Steam 库存礼物副本的 ID（sendgift 链接里的数字）。
+    gift_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    recipient_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
+    recipient_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # pending / sent / failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped[User] = relationship(back_populates="steam_gifts")

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="SteamNest 账号注册、登录与退出验收页面">
+  <meta name="description" content="SteamNest 账号注册、登录、Steam 绑定、好友与游戏赠送">
   <title>SteamNest · 账号中心</title>
   <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2224%22 fill=%22%2338bdf8%22/><text x=%2250%22 y=%2270%22 font-size=%2256%22 font-family=%22Arial%22 font-weight=%22bold%22 text-anchor=%22middle%22 fill=%22%230b1220%22>S</text></svg>">
   <link rel="stylesheet" href="styles.css">
@@ -14,7 +14,7 @@
       <div class="logo" aria-hidden="true">SN</div>
       <div>
         <h1>SteamNest</h1>
-        <p class="subtitle">账号注册 · 登录 · 退出 验收</p>
+        <p class="subtitle">账号 · Steam 绑定 · 好友 · 游戏赠送</p>
       </div>
     </header>
 
@@ -98,6 +98,57 @@
           <p class="steam-id">SteamID64：<code id="steam-id-value">—</code></p>
           <p id="steam-bound-at" class="hint"></p>
           <button id="steam-unbind-btn" class="btn danger" type="button">解绑 Steam 账号</button>
+        </div>
+      </div>
+
+      <!-- Steam 好友：实时同步或读取本地缓存 -->
+      <div id="friends-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark friend-mark" aria-hidden="true">F</span>
+          <div class="user-meta">
+            <strong>Steam 好友</strong>
+            <small id="friends-status">尚未同步好友列表。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <ul id="friends-list" class="friends-list" aria-live="polite"></ul>
+          <button id="friends-refresh-btn" class="btn ghost" type="button">刷新好友列表</button>
+        </div>
+      </div>
+
+      <!-- 游戏赠送：从库存礼物副本中选择并发送给好友 -->
+      <div id="gifts-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark gift-mark" aria-hidden="true">G</span>
+          <div class="user-meta">
+            <strong>游戏赠送</strong>
+            <small id="gifts-status">把库存中的礼物副本发送给 Steam 好友。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <button id="gift-inventory-btn" class="btn ghost" type="button">加载礼物库存</button>
+          <form id="gift-form" class="gift-form">
+            <label class="field" for="gift-id">
+              <span>礼物 ID</span>
+              <input id="gift-id" name="gift_id" type="text" list="gift-options" autocomplete="off"
+                     placeholder="从库存选择，或填写 sendgift 链接中的数字" required>
+            </label>
+            <datalist id="gift-options"></datalist>
+            <label class="field" for="gift-recipient">
+              <span>收礼好友 SteamID64</span>
+              <input id="gift-recipient" name="recipient_steam_id" type="text" list="friend-options"
+                     autocomplete="off" placeholder="选择好友或输入 SteamID64" required>
+            </label>
+            <datalist id="friend-options"></datalist>
+            <label class="field" for="gift-message">
+              <span>礼物留言（可选）</span>
+              <input id="gift-message" name="message" type="text" maxlength="512"
+                     autocomplete="off" placeholder="祝对方游戏愉快">
+            </label>
+            <p class="hint">赠送需要服务器配置 Steam 商店会话；收礼人必须是绑定账号的 Steam 好友。</p>
+            <button id="gift-send-btn" class="btn steam" type="submit">赠送游戏</button>
+          </form>
+          <ul id="gifts-list" class="gifts-list" aria-live="polite"></ul>
         </div>
       </div>
 
