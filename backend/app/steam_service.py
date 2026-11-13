@@ -22,7 +22,11 @@ from app.config import (
     STEAM_SERVICE_COOKIE,
     STEAM_SERVICE_COOKIE_FILE,
     STEAM_SERVICE_STEAM_ID,
+    STEAM_SERVICE_STORE_LOGIN_SECURE,
+    STEAM_SERVICE_STORE_SESSION_ID,
     STEAM_STORE_BASE,
+    STEAM_STORE_COUNTRY,
+    STEAM_STORE_LANGUAGE,
     STEAM_STORE_LOGIN_SECURE,
     STEAM_STORE_SESSION_ID,
     STEAM_WEB_API_BASE,
@@ -37,6 +41,14 @@ _FRIEND_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetFriendList/v1/"
 _PLAYER_SUMMARIES_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
 _INVENTORY_URL = f"{STEAM_COMMUNITY_BASE}/inventory/{{steam_id}}/753/1"
 _STORE_HOST = urlparse(STEAM_STORE_BASE).hostname or "store.steampowered.com"
+
+# 游戏目录与商店价格：GetAppList 无需 API Key；storesearch / featuredcategories /
+# appdetails 是商店页面自身使用的接口，返回当前地区的实时价格。
+_APP_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamApps/GetAppList/v2/"
+_STORE_SEARCH_URL = f"{STEAM_STORE_BASE}/api/storesearch/"
+_STORE_FEATURED_URL = f"{STEAM_STORE_BASE}/api/featuredcategories"
+_STORE_APP_DETAILS_URL = f"{STEAM_STORE_BASE}/api/appdetails"
+_FEATURED_CATEGORIES = ("top_sellers", "new_releases", "specials")
 
 # 礼物在 Steam 库存中属于 app 753、context 1，详情里带有 sendgift 链接。
 _GIFT_ID_RE = re.compile(r"(?:/checkout/sendgift/|gift_id=)(\d+)", re.IGNORECASE)
@@ -111,6 +123,42 @@ def store_session_steam_id() -> str | None:
     return None
 
 
+def _service_cookie_pairs() -> dict[str, str]:
+    try:
+        return _parse_cookie_header(_service_cookie_header())
+    except SteamServiceError:
+        return {}
+
+
+def service_store_session_id() -> str:
+    """服务账号的商店 sessionid：优先显式配置，否则复用服务账号 Cookie。"""
+
+    if STEAM_SERVICE_STORE_SESSION_ID:
+        return STEAM_SERVICE_STORE_SESSION_ID
+    return _service_cookie_pairs().get("sessionid", "")
+
+
+def service_store_login_secure() -> str:
+    """服务账号的 steamLoginSecure：优先显式配置，否则复用服务账号 Cookie。"""
+
+    if STEAM_SERVICE_STORE_LOGIN_SECURE:
+        return STEAM_SERVICE_STORE_LOGIN_SECURE
+    return _service_cookie_pairs().get("steamLoginSecure", "")
+
+
+def service_store_session_configured() -> bool:
+    return bool(service_store_session_id() and service_store_login_secure())
+
+
+def service_store_session_steam_id() -> str | None:
+    """从服务账号的 steamLoginSecure 中解析该商店会话属于哪个账号。"""
+
+    steam_id = service_store_login_secure().split("||", 1)[0].strip()
+    if len(steam_id) == 17 and steam_id.isdigit():
+        return steam_id
+    return None
+
+
 def _build_url(url: str, params: dict[str, object] | None = None) -> str:
     if not params:
         return url
@@ -118,11 +166,13 @@ def _build_url(url: str, params: dict[str, object] | None = None) -> str:
     return f"{url}?{query}" if query else url
 
 
-def _request(request: Request) -> tuple[bytes, str]:
+def _request(request: Request, timeout: float | None = None) -> tuple[bytes, str]:
     """执行请求，把网络错误转换为统一的 SteamServiceError。"""
 
     try:
-        with build_opener().open(request, timeout=STEAM_HTTP_TIMEOUT_SECONDS) as response:
+        with build_opener().open(
+            request, timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS
+        ) as response:
             return response.read(), response.geturl()
     except HTTPError as exc:
         exc.close()
@@ -137,13 +187,21 @@ def _request(request: Request) -> tuple[bytes, str]:
         raise SteamServiceError("Steam request timed out", status_code=504) from exc
 
 
-def _get_json(url: str, params: dict[str, object] | None = None) -> object:
+def _get_json(
+    url: str,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> object:
+    request_headers = {"Accept": "application/json", "User-Agent": _BROWSER_USER_AGENT}
+    if headers:
+        request_headers.update(headers)
     request = Request(
         _build_url(url, params),
-        headers={"Accept": "application/json", "User-Agent": _BROWSER_USER_AGENT},
+        headers=request_headers,
         method="GET",
     )
-    body, _ = _request(request)
+    body, _ = _request(request, timeout=timeout)
     try:
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -249,6 +307,214 @@ def fetch_steam_friends(steam_id: str) -> list[dict]:
             }
         )
     return result
+
+
+# --- 游戏目录与商店价格 ---
+
+
+def _store_params(extra: dict[str, object] | None = None) -> dict[str, object]:
+    params: dict[str, object] = {"cc": STEAM_STORE_COUNTRY, "l": STEAM_STORE_LANGUAGE}
+    if extra:
+        params.update(extra)
+    return params
+
+
+def _as_int(value: object) -> int | None:
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+
+
+def _discount_percent(initial: int | None, final: int | None, explicit: object = None) -> int | None:
+    if (percent := _as_int(explicit)) is not None:
+        return percent
+    if initial and final is not None and initial > 0 and final < initial:
+        return round((initial - final) * 100 / initial)
+    return None
+
+
+def _normalize_price(
+    *,
+    currency: object,
+    initial: object,
+    final: object,
+    discount: object = None,
+    initial_formatted: object = None,
+    final_formatted: object = None,
+) -> dict | None:
+    """把各商店接口的差异字段统一成前端使用的价格结构（金额单位为分）。"""
+
+    initial_cents = _as_int(initial)
+    final_cents = _as_int(final)
+    if initial_cents is None and final_cents is None:
+        return None
+    return {
+        "currency": str(currency) if currency else None,
+        "initial_cents": initial_cents,
+        "final_cents": final_cents,
+        "discount_percent": _discount_percent(initial_cents, final_cents, discount),
+        "initial_formatted": str(initial_formatted) if initial_formatted else None,
+        "final_formatted": str(final_formatted) if final_formatted else None,
+    }
+
+
+def fetch_app_list() -> list[dict]:
+    """获取 Steam 全量应用目录（无需 API Key）。
+
+    返回的列表包含工具、DLC 和非游戏软件，只保留 appid 与名称；
+    下单前会通过 appdetails 校验具体条目的类型与价格。
+    """
+
+    # GetAppList 体积较大，给全量目录同步留出比普通接口更长的超时时间。
+    payload = _get_json(_APP_LIST_URL, timeout=max(STEAM_HTTP_TIMEOUT_SECONDS, 60.0))
+    if not isinstance(payload, dict):
+        raise SteamServiceError("Steam returned an invalid app list", status_code=502)
+
+    applist = payload.get("applist")
+    apps = applist.get("apps") if isinstance(applist, dict) else None
+    if not isinstance(apps, list):
+        raise SteamServiceError("Steam returned an invalid app list", status_code=502)
+
+    result: list[dict] = []
+    for item in apps:
+        if not isinstance(item, dict):
+            continue
+        app_id = _as_int(item.get("appid"))
+        name = str(item.get("name") or "").strip()
+        if app_id is None or app_id <= 0 or not name:
+            continue
+        result.append({"app_id": app_id, "name": name[:512]})
+    return result
+
+
+def fetch_store_search(term: str) -> list[dict]:
+    """按关键词搜索 Steam 商店，返回带价格的候选游戏。"""
+
+    payload = _get_json(_STORE_SEARCH_URL, _store_params({"term": term}))
+    if not isinstance(payload, dict):
+        raise SteamServiceError("Steam returned an invalid search response", status_code=502)
+
+    results: list[dict] = []
+    for item in payload.get("items") or []:
+        if not isinstance(item, dict):
+            continue
+        # storesearch 也会返回合辑/套装（type=sub/bundle），只有 app 能按 appid 赠送。
+        if item.get("type") not in (None, "app"):
+            continue
+        app_id = _as_int(item.get("id"))
+        name = str(item.get("name") or "").strip()
+        if app_id is None or app_id <= 0 or not name:
+            continue
+
+        raw_price = item.get("price") if isinstance(item.get("price"), dict) else {}
+        results.append(
+            {
+                "app_id": app_id,
+                "name": name,
+                "image_url": item.get("tiny_image") or item.get("header_image"),
+                "price": _normalize_price(
+                    currency=raw_price.get("currency"),
+                    initial=raw_price.get("initial"),
+                    final=raw_price.get("final"),
+                ),
+            }
+        )
+    return results
+
+
+def fetch_featured_games() -> list[dict]:
+    """读取 Steam 商店首页的热销、新品与特惠，作为默认推荐列表。"""
+
+    payload = _get_json(_STORE_FEATURED_URL, {"cc": STEAM_STORE_COUNTRY, "l": STEAM_STORE_LANGUAGE})
+    if not isinstance(payload, dict):
+        raise SteamServiceError("Steam returned an invalid featured response", status_code=502)
+
+    results: list[dict] = []
+    seen: set[int] = set()
+    for category in _FEATURED_CATEGORIES:
+        section = payload.get(category)
+        items = section.get("items") if isinstance(section, dict) else None
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            # type=0 表示单项应用；合辑/套装无法按 appid 赠送。
+            if item.get("type") not in (None, 0):
+                continue
+            app_id = _as_int(item.get("id"))
+            name = str(item.get("name") or "").strip()
+            if app_id is None or app_id <= 0 or app_id in seen or not name:
+                continue
+            seen.add(app_id)
+            results.append(
+                {
+                    "app_id": app_id,
+                    "name": name,
+                    "image_url": item.get("large_capsule_image")
+                    or item.get("header_image")
+                    or item.get("small_capsule_image"),
+                    "price": _normalize_price(
+                        currency=item.get("currency"),
+                        initial=item.get("original_price"),
+                        final=item.get("final_price"),
+                        discount=item.get("discount_percent"),
+                    ),
+                    "category": category,
+                }
+            )
+    return results
+
+
+def fetch_game_details(app_id: int) -> dict:
+    """读取单个游戏的详情与实时价格（下单时用于快照订单金额）。"""
+
+    payload = _get_json(
+        _STORE_APP_DETAILS_URL,
+        _store_params({"appids": app_id}),
+    )
+    entry = payload.get(str(app_id)) if isinstance(payload, dict) else None
+    if not isinstance(entry, dict) or not entry.get("success"):
+        raise SteamServiceError(
+            "Steam game details are not available for this app",
+            status_code=404,
+            code="app_unavailable",
+        )
+
+    data = entry.get("data")
+    if not isinstance(data, dict):
+        raise SteamServiceError(
+            "Steam game details are not available for this app",
+            status_code=502,
+            code="app_unavailable",
+        )
+
+    price_overview = data.get("price_overview")
+    price = None
+    if isinstance(price_overview, dict) and not data.get("is_free"):
+        price = _normalize_price(
+            currency=price_overview.get("currency"),
+            initial=price_overview.get("initial"),
+            final=price_overview.get("final"),
+            discount=price_overview.get("discount_percent"),
+            initial_formatted=price_overview.get("initial_formatted"),
+            final_formatted=price_overview.get("final_formatted"),
+        )
+
+    release_date = data.get("release_date") if isinstance(data.get("release_date"), dict) else {}
+    return {
+        "app_id": app_id,
+        "name": str(data.get("name") or "").strip() or f"App {app_id}",
+        "type": str(data.get("type") or "").strip() or None,
+        "is_free": bool(data.get("is_free")),
+        "short_description": data.get("short_description") or None,
+        "header_image": data.get("header_image") or None,
+        "developers": ", ".join(str(item) for item in data.get("developers") or []) or None,
+        "publishers": ", ".join(str(item) for item in data.get("publishers") or []) or None,
+        "release_date": release_date.get("date") or None,
+        "price": price,
+    }
 
 
 def service_cookie_configured() -> bool:
@@ -678,17 +944,28 @@ def _normalize_inventory(payload: object) -> tuple[list[dict], list[dict], bool,
     return assets, descriptions, more_items, str(last_assetid) if last_assetid else None
 
 
-def fetch_gift_inventory(steam_id: str) -> list[dict]:
-    """读取 Steam 账号库存中未拆开的游戏礼物。"""
+def fetch_gift_inventory(steam_id: str, *, service_account: bool = False) -> list[dict]:
+    """读取 Steam 账号库存中未拆开的游戏礼物。
+
+    ``service_account=True`` 时附带服务账号 Cookie，这样即使服务账号库存是私密的
+    也能读取；普通站点用户没有其 Steam 登录态，只能读取公开库存。
+    """
 
     url = _INVENTORY_URL.format(steam_id=steam_id)
-    params: dict[str, object] = {"l": "schinese", "count": 2000}
+    params: dict[str, object] = {"l": STEAM_STORE_LANGUAGE, "count": 2000}
+    headers: dict[str, str] | None = None
+    if service_account:
+        try:
+            headers = {"Cookie": _service_cookie_header()}
+        except SteamServiceError:
+            # 没有可用的服务账号 Cookie 时退回公开库存读取。
+            headers = None
     gifts: list[dict] = []
     seen_gift_ids: set[str] = set()
 
     for _ in range(_MAX_INVENTORY_PAGES):
         try:
-            payload = _get_json(url, params)
+            payload = _get_json(url, params, headers=headers)
         except SteamServiceError as exc:
             if exc.upstream_status in (401, 403):
                 raise SteamServiceError(
@@ -735,11 +1012,11 @@ def fetch_gift_inventory(steam_id: str) -> list[dict]:
     return gifts
 
 
-def _store_cookie_jar() -> CookieJar:
+def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
     jar = CookieJar()
     for name, value in (
-        ("sessionid", STEAM_STORE_SESSION_ID),
-        ("steamLoginSecure", STEAM_STORE_LOGIN_SECURE),
+        ("sessionid", session_id),
+        ("steamLoginSecure", login_secure),
     ):
         jar.set_cookie(
             Cookie(
@@ -764,25 +1041,17 @@ def _store_cookie_jar() -> CookieJar:
     return jar
 
 
-def send_gift(
+def _send_gift_with_session(
     gift_id: str,
     recipient_steam_id: str,
     recipient_name: str | None,
     message: str | None,
     signature: str | None,
+    *,
+    session_id: str,
+    login_secure: str,
+    session_hint: str,
 ) -> None:
-    """把库存中的礼物副本赠送给好友。
-
-    Steam 没有公开的赠送 API，这里走商店页面的 sendgift 表单：
-    POST {STEAM_STORE_BASE}/checkout/sendgift/{gift_id}
-    """
-
-    if not store_session_configured():
-        raise SteamServiceError(
-            "Steam store session is not configured (STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE)",
-            status_code=503,
-        )
-
     form = {
         "GiftRecipient": recipient_steam_id,
         "GiftRecipientName": recipient_name or "",
@@ -790,7 +1059,7 @@ def send_gift(
         "GiftMessage": message or "",
         "GiftSignature": signature or "",
         "GiftSentiment": "0",
-        "sessionid": STEAM_STORE_SESSION_ID,
+        "sessionid": session_id,
     }
     request = Request(
         f"{STEAM_STORE_BASE}/checkout/sendgift/{gift_id}",
@@ -807,7 +1076,7 @@ def send_gift(
     )
 
     try:
-        with build_opener(HTTPCookieProcessor(_store_cookie_jar())).open(
+        with build_opener(HTTPCookieProcessor(_store_cookie_jar(session_id, login_secure))).open(
             request,
             timeout=STEAM_HTTP_TIMEOUT_SECONDS,
         ) as response:
@@ -816,7 +1085,7 @@ def send_gift(
     except HTTPError as exc:
         if exc.code in (401, 403):
             raise SteamServiceError(
-                "Steam store session is invalid or expired; update STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE",
+                f"Steam store session is invalid or expired; update {session_hint}",
                 status_code=502,
                 upstream_status=exc.code,
             ) from exc
@@ -835,7 +1104,7 @@ def send_gift(
 
     if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
         raise SteamServiceError(
-            "Steam store session is invalid or expired; update STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE",
+            f"Steam store session is invalid or expired; update {session_hint}",
             status_code=502,
         )
 
@@ -847,3 +1116,65 @@ def send_gift(
 
     # 没拿到明确的成功页时不要误报成功，避免重复赠送。
     raise SteamServiceError("Steam did not confirm the gift was sent", status_code=502)
+
+
+def send_gift(
+    gift_id: str,
+    recipient_steam_id: str,
+    recipient_name: str | None,
+    message: str | None,
+    signature: str | None,
+) -> None:
+    """以用户绑定账号的商店会话把库存礼物副本赠送给好友。
+
+    Steam 没有公开的赠送 API，这里走商店页面的 sendgift 表单：
+    POST {STEAM_STORE_BASE}/checkout/sendgift/{gift_id}
+    """
+
+    if not store_session_configured():
+        raise SteamServiceError(
+            "Steam store session is not configured (STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE)",
+            status_code=503,
+        )
+
+    _send_gift_with_session(
+        gift_id,
+        recipient_steam_id,
+        recipient_name,
+        message,
+        signature,
+        session_id=STEAM_STORE_SESSION_ID,
+        login_secure=STEAM_STORE_LOGIN_SECURE,
+        session_hint="STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE",
+    )
+
+
+def send_service_gift(
+    gift_id: str,
+    recipient_steam_id: str,
+    recipient_name: str | None,
+    message: str | None,
+    signature: str | None,
+) -> None:
+    """以服务账号的商店会话赠送礼物副本；收礼人须已是服务账号好友。"""
+
+    if not service_store_session_configured():
+        raise SteamServiceError(
+            "Steam service store session is not configured "
+            "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)",
+            status_code=503,
+        )
+
+    _send_gift_with_session(
+        gift_id,
+        recipient_steam_id,
+        recipient_name,
+        message,
+        signature,
+        session_id=service_store_session_id(),
+        login_secure=service_store_login_secure(),
+        session_hint=(
+            "STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE "
+            "or STEAM_SERVICE_COOKIE"
+        ),
+    )

@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.game_orders as game_orders
 import app.steam_service as steam_service
 from app import service_friends
 from app.config import (
@@ -452,6 +453,14 @@ def run_maintenance_once() -> None:
                 logger.info("Cancelled %s expired service friend request(s)", cancelled)
         except SteamServiceError as exc:
             logger.info("Friend request expiry skipped: %s", exc.detail)
+
+        try:
+            expired_orders = game_orders.expire_pending_orders(db)
+            if expired_orders:
+                logger.info("Cancelled %s expired game order(s)", expired_orders)
+        except Exception:
+            logger.exception("Game order expiry failed")
+            db.rollback()
     except Exception:
         logger.exception("Steam maintenance task failed")
         db.rollback()

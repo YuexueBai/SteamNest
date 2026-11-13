@@ -34,6 +34,29 @@ STEAM_SERVICE_STEAM_ID = os.getenv("STEAM_SERVICE_STEAM_ID", "").strip()
 
 STEAM_HTTP_TIMEOUT_SECONDS = float(os.getenv("STEAM_HTTP_TIMEOUT_SECONDS", "10"))
 
+# 服务账号的 Steam 商店会话（用于以服务账号身份赠送游戏）。
+# 未配置时回退到服务账号社区 Cookie 中的 sessionid / steamLoginSecure。
+STEAM_SERVICE_STORE_SESSION_ID = os.getenv("STEAM_SERVICE_STORE_SESSION_ID", "").strip()
+STEAM_SERVICE_STORE_LOGIN_SECURE = os.getenv("STEAM_SERVICE_STORE_LOGIN_SECURE", "").strip()
+
+# --- Steam 游戏目录与下单赠送 ---
+# appdetails / storesearch / featuredcategories 使用的商店地区与语言。
+STEAM_STORE_COUNTRY = os.getenv("STEAM_STORE_COUNTRY", "CN").strip().upper()
+STEAM_STORE_LANGUAGE = os.getenv("STEAM_STORE_LANGUAGE", "schinese").strip()
+# 本地游戏目录（ISteamApps/GetAppList）的刷新周期，默认 7 天。
+STEAM_GAME_CATALOG_TTL_SECONDS = float(
+    os.getenv("STEAM_GAME_CATALOG_TTL_SECONDS", str(7 * 24 * 3600))
+)
+# 服务账号礼物库存缓存周期；下单时会强制回源确认库存。
+STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS", "300")
+)
+# 未支付订单的礼物锁定时间；超时后释放礼物副本。
+STEAM_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_ORDER_HOLD_SECONDS", "900"))
+# 支付模式：mock（验收环境模拟支付）/ callback（由外部支付系统回调确认）。
+STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "mock").strip().lower()
+STEAM_PAYMENT_CALLBACK_SECRET = os.getenv("STEAM_PAYMENT_CALLBACK_SECRET", "").strip()
+
 # --- 服务账号好友请求与长期缓存 ---
 # 服务账号发出的好友请求会占用好友位；超过该时间未处理就自动取消。
 STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS = float(
@@ -56,3 +79,13 @@ if STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_MAINTENANCE_INTERVAL_SECONDS <= 0:
     raise ValueError("STEAM_MAINTENANCE_INTERVAL_SECONDS must be greater than zero")
+if STEAM_GAME_CATALOG_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_GAME_CATALOG_TTL_SECONDS must be greater than zero")
+if STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_ORDER_HOLD_SECONDS <= 0:
+    raise ValueError("STEAM_ORDER_HOLD_SECONDS must be greater than zero")
+if STEAM_PAYMENT_MODE not in ("mock", "callback"):
+    raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
+if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:
+    raise ValueError("STEAM_PAYMENT_CALLBACK_SECRET is required when STEAM_PAYMENT_MODE=callback")

@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -157,6 +157,100 @@ class ServiceFriendRequest(Base):
     # pending 时为请求的自动取消时间；进入终态后清空。
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class SteamGame(Base):
+    """Steam 游戏目录（来自 ISteamApps/GetAppList），下单时再取实时价格。"""
+
+    __tablename__ = "steam_games"
+
+    app_id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
+    # appdetails 缓存字段；未查询过详情时为空。
+    type: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    is_free: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    header_image: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    short_description: Mapped[str | None] = mapped_column(String(2048), nullable=True)
+    developers: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    publishers: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    release_date: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    price_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    price_initial_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_final_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_discount_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    price_initial_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    price_final_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class SteamGameCatalogSync(Base):
+    """本地游戏目录的同步状态；固定只有一行（id=1）。"""
+
+    __tablename__ = "steam_game_catalog_syncs"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    app_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class ServiceGift(Base):
+    """服务账号库存中未拆开的礼物副本，用于自动匹配用户下单的游戏。"""
+
+    __tablename__ = "service_gifts"
+
+    gift_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    service_steam_id: Mapped[str] = mapped_column(String(17), nullable=False, index=True)
+    app_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    game_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    # available / reserved / sent
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="available", index=True)
+    order_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    reserved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ServiceGiftSync(Base):
+    """服务账号礼物库存缓存状态；即使库存为 0 也能表示已经同步过。"""
+
+    __tablename__ = "service_gift_syncs"
+
+    service_steam_id: Mapped[str] = mapped_column(String(17), primary_key=True)
+    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    gift_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+
+class GameOrder(Base):
+    """游戏购买订单：用户选择游戏并支付后，由服务账号赠送一份库存礼物副本。"""
+
+    __tablename__ = "game_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    app_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    game_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    # 下单时绑定的 SteamID64 快照；赠送前会再次核对绑定关系。
+    recipient_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
+    price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False)
+    price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # pending_payment / paid / gifted / cancelled
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_payment", index=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    gift_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    # 未支付订单的礼物锁定截止时间；支付或取消后清空。
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    gifted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class SteamGift(Base):

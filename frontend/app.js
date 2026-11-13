@@ -65,6 +65,32 @@ const ERROR_MESSAGES = {
     "暂时无法确认服务账号好友列表，请稍后重试。",
   "Steam rejected the gift request": "Steam 拒绝了本次赠送请求，请检查礼物 ID 与好友关系。",
   "Steam did not confirm the gift was sent": "Steam 未确认赠送成功，请稍后到 Steam 库存中核对。",
+  "The service account has not added this Steam account as a friend":
+    "服务账号尚未添加当前 Steam 账号为好友，请先通过好友请求建立好友关系。",
+  "No gift copy of this game is available in the service account inventory":
+    "服务账号库存中没有该游戏的礼物副本，暂时无法下单。",
+  "The game is free or has no purchasable price in the configured store region":
+    "该游戏免费或当前商店地区不可购买，无法下单。",
+  "Only Steam games can be purchased with this flow": "该条目不是可购买的游戏，无法下单。",
+  "Steam game details are not available for this app":
+    "Steam 未返回该游戏的信息，可能已下架或当前地区不可用。",
+  "Steam service store session is not configured (STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)":
+    "服务器未配置服务账号的 Steam 商店会话，无法由服务账号赠送游戏。",
+  "Steam service store session is invalid or expired; update STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE":
+    "服务账号的 Steam 商店会话已失效，请更新服务器上的服务账号商店会话配置。",
+  "Steam service store session does not belong to the service account":
+    "服务器上的 Steam 商店会话不属于服务账号。",
+  "Order not found": "订单不存在。",
+  "Order is not awaiting payment": "订单当前状态不可支付或取消。",
+  "Order has expired": "订单已超时，锁定的礼物已释放，请重新下单。",
+  "Order is not ready for gifting": "订单尚未支付，无法赠送。",
+  "Order is not in a deliverable state": "订单当前状态不可重试赠送。",
+  "The bound Steam account changed; the gift cannot be delivered":
+    "绑定账号已变更，无法继续赠送该订单，请联系管理员处理。",
+  "Payment must be confirmed by the payment provider":
+    "当前为外部支付模式，请通过支付系统完成付款确认。",
+  "Payment callback is not configured": "服务器未配置支付回调。",
+  "Invalid payment callback secret": "支付回调密钥无效。",
 };
 
 const els = {
@@ -112,6 +138,21 @@ const els = {
   giftMessage: document.getElementById("gift-message"),
   giftOptions: document.getElementById("gift-options"),
   friendOptions: document.getElementById("friend-options"),
+  shopSection: document.getElementById("shop-section"),
+  shopStatus: document.getElementById("shop-status"),
+  gameSearchForm: document.getElementById("game-search-form"),
+  gameQuery: document.getElementById("game-query"),
+  gameSearchBtn: document.getElementById("game-search-btn"),
+  gameFeaturedBtn: document.getElementById("game-featured-btn"),
+  gameCatalogBtn: document.getElementById("game-catalog-btn"),
+  gamePager: document.getElementById("game-pager"),
+  gamePageLabel: document.getElementById("game-page-label"),
+  gamePrevBtn: document.getElementById("game-prev-btn"),
+  gameNextBtn: document.getElementById("game-next-btn"),
+  gameList: document.getElementById("game-list"),
+  orderMessage: document.getElementById("order-message"),
+  ordersStatus: document.getElementById("orders-status"),
+  ordersList: document.getElementById("orders-list"),
   logoutBtn: document.getElementById("logout-btn"),
   message: document.getElementById("message"),
 };
@@ -139,6 +180,23 @@ const FRIEND_REQUEST_STATUS_LABELS = {
   failed: "发送失败",
 };
 
+const ORDER_STATUS_LABELS = {
+  pending_payment: "待支付",
+  paid: "已支付 · 待赠送",
+  gifted: "已赠送",
+  cancelled: "已取消",
+};
+
+const CURRENCY_SYMBOLS = {
+  CNY: "¥",
+  USD: "$",
+  EUR: "€",
+  GBP: "£",
+  JPY: "¥",
+};
+
+const GAME_PAGE_SIZE = 20;
+
 const state = {
   token: localStorage.getItem(STORAGE_KEYS.token),
   username: localStorage.getItem(STORAGE_KEYS.username) || "",
@@ -156,6 +214,16 @@ const state = {
   friendsSyncedAt: null,
   gifts: [],
   giftsLoaded: false,
+  games: [],
+  gamesLoaded: false,
+  gamesMode: "featured",
+  gamesSource: "steam",
+  gamesPage: 1,
+  gamesPageSize: GAME_PAGE_SIZE,
+  gamesTotal: 0,
+  gamesQuery: "",
+  orders: [],
+  ordersLoaded: false,
 };
 
 class ApiError extends Error {
@@ -179,6 +247,9 @@ function describeValidationItem(item) {
   }
   if (field === "gift_id") {
     return "礼物 ID 应为纯数字（可从礼物库存或 sendgift 链接中获取）。";
+  }
+  if (field === "app_id") {
+    return "请选择有效的 Steam 游戏。";
   }
   if (field === "message") {
     return "礼物留言最多 512 个字符。";
@@ -315,6 +386,7 @@ function renderSteam() {
     els.friendRequestSection.classList.add("hidden");
     els.friendsSection.classList.add("hidden");
     els.giftsSection.classList.add("hidden");
+    els.shopSection.classList.add("hidden");
     return;
   }
 
@@ -325,6 +397,7 @@ function renderSteam() {
   els.friendRequestSection.classList.toggle("hidden", !account);
   els.friendsSection.classList.toggle("hidden", !account);
   els.giftsSection.classList.toggle("hidden", !account);
+  els.shopSection.classList.toggle("hidden", !account);
 
   if (!account) {
     return;
@@ -340,6 +413,7 @@ function renderSteam() {
 
   renderFriends();
   renderGifts();
+  renderShop();
 }
 
 function renderFriendRequest() {
@@ -595,6 +669,446 @@ function renderGifts() {
   }
 }
 
+function formatDateTime(value) {
+  const date = value ? new Date(value) : null;
+  return date && !Number.isNaN(date.getTime()) ? date.toLocaleString("zh-CN") : "";
+}
+
+function formatGamePrice(price) {
+  if (!price) {
+    return "以下单时价格为准";
+  }
+  if (price.final_formatted) {
+    return price.discount_percent ? `${price.final_formatted}（-${price.discount_percent}%）` : price.final_formatted;
+  }
+  if (price.final_cents === null || price.final_cents === undefined) {
+    return "暂无价格";
+  }
+  const symbol = CURRENCY_SYMBOLS[price.currency] || (price.currency ? `${price.currency} ` : "");
+  const amount = `${symbol}${(price.final_cents / 100).toFixed(2)}`;
+  return price.discount_percent ? `${amount}（-${price.discount_percent}%）` : amount;
+}
+
+function formatOrderPrice(order) {
+  if (order.price_formatted) {
+    return order.price_formatted;
+  }
+  const symbol = CURRENCY_SYMBOLS[order.currency] || (order.currency ? `${order.currency} ` : "");
+  return `${symbol}${(order.price_cents / 100).toFixed(2)}`;
+}
+
+function describeGamesMode() {
+  if (state.gamesMode === "featured") {
+    return "Steam 推荐";
+  }
+  if (state.gamesMode === "search") {
+    return `搜索「${state.gamesQuery}」`;
+  }
+  return "Steam 游戏大全";
+}
+
+function renderShop() {
+  els.gameList.replaceChildren();
+
+  if (!state.gamesLoaded) {
+    els.shopStatus.textContent = "选择「推荐游戏」或浏览「游戏大全」，支付后由服务账号赠送。";
+    els.gamePager.classList.add("hidden");
+    return;
+  }
+
+  const modeText = describeGamesMode();
+  const sourceText = state.gamesSource === "catalog" ? "本地目录" : "Steam 商店";
+
+  if (!state.games.length) {
+    els.shopStatus.textContent = `${modeText}：没有找到游戏。`;
+    els.gamePager.classList.add("hidden");
+    return;
+  }
+
+  els.shopStatus.textContent = `${modeText} · ${state.gamesTotal} 个结果（${sourceText}）`;
+
+  const totalPages = Math.max(1, Math.ceil(state.gamesTotal / state.gamesPageSize));
+  // 商店搜索失败时会回退到本地目录，这时同样需要分页。
+  const showPager = state.gamesSource === "catalog";
+  els.gamePager.classList.toggle("hidden", !showPager);
+  if (showPager) {
+    els.gamePageLabel.textContent = `第 ${state.gamesPage} / ${totalPages} 页`;
+    els.gamePrevBtn.disabled = state.gamesPage <= 1;
+    els.gameNextBtn.disabled = state.gamesPage >= totalPages;
+  }
+
+  for (const game of state.games) {
+    const item = document.createElement("li");
+    item.className = "game-item";
+
+    const cover = document.createElement("span");
+    cover.className = "game-cover";
+    if (game.image_url) {
+      const image = document.createElement("img");
+      image.src = game.image_url.replace(/^http:/, "https:");
+      image.alt = "";
+      image.loading = "lazy";
+      image.addEventListener("error", () => {
+        image.remove();
+        cover.textContent = (game.name || "S").slice(0, 1).toUpperCase();
+      });
+      cover.appendChild(image);
+    } else {
+      cover.textContent = (game.name || "S").slice(0, 1).toUpperCase();
+    }
+
+    const meta = document.createElement("div");
+    meta.className = "game-meta";
+    const name = document.createElement("strong");
+    name.textContent = game.name || `App ${game.app_id}`;
+    name.title = game.name || "";
+    const price = document.createElement("small");
+    price.textContent = `价格：${formatGamePrice(game.price)}`;
+    const stock = document.createElement("small");
+    stock.textContent = game.available_gifts > 0
+      ? `服务账号库存：${game.available_gifts} 份`
+      : "服务账号库存暂无该游戏礼物，下单可能失败";
+    if (!(game.available_gifts > 0)) {
+      stock.className = "game-stock-empty";
+    }
+    meta.append(name, price, stock);
+
+    const buyButton = document.createElement("button");
+    buyButton.className = "btn steam game-buy-btn";
+    buyButton.type = "button";
+    buyButton.textContent = "购买并赠送";
+    buyButton.addEventListener("click", () => {
+      void onBuyGame(game, buyButton);
+    });
+
+    item.append(cover, meta, buyButton);
+    els.gameList.appendChild(item);
+  }
+}
+
+function renderOrders() {
+  els.ordersList.replaceChildren();
+
+  if (!state.ordersLoaded) {
+    els.ordersStatus.textContent = "我的订单：尚未加载。";
+    return;
+  }
+
+  if (!state.orders.length) {
+    els.ordersStatus.textContent = "我的订单：暂无订单。";
+    return;
+  }
+
+  els.ordersStatus.textContent = `我的订单：共 ${state.orders.length} 笔`;
+
+  for (const order of state.orders) {
+    const item = document.createElement("li");
+    item.className = "gift-item order-item";
+
+    const header = document.createElement("header");
+    const title = document.createElement("strong");
+    title.textContent = order.game_name || `App ${order.app_id}`;
+    const statusPill = document.createElement("span");
+    statusPill.className = `status-pill ${order.status}`;
+    statusPill.textContent = ORDER_STATUS_LABELS[order.status] || order.status;
+    header.append(title, statusPill);
+
+    const detail = document.createElement("small");
+    const createdText = formatDateTime(order.created_at);
+    detail.textContent =
+      `${formatOrderPrice(order)} · 收礼 SteamID64：${order.recipient_steam_id}${createdText ? ` · ${createdText}` : ""}`;
+
+    item.append(header, detail);
+
+    if (order.message) {
+      const message = document.createElement("small");
+      message.textContent = `留言：${order.message}`;
+      item.appendChild(message);
+    }
+
+    if (order.error) {
+      const error = document.createElement("small");
+      error.className = "gift-error";
+      error.textContent = ERROR_MESSAGES[order.error] || order.error;
+      item.appendChild(error);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "friend-request-actions order-actions";
+
+    if (order.status === "pending_payment") {
+      const payButton = document.createElement("button");
+      payButton.className = "btn steam";
+      payButton.type = "button";
+      payButton.textContent = "支付";
+      payButton.addEventListener("click", () => {
+        void onPayOrder(order, payButton);
+      });
+
+      const cancelButton = document.createElement("button");
+      cancelButton.className = "btn ghost";
+      cancelButton.type = "button";
+      cancelButton.textContent = "取消订单";
+      cancelButton.addEventListener("click", () => {
+        void onCancelOrder(order, cancelButton);
+      });
+
+      actions.append(payButton, cancelButton);
+    } else if (order.status === "paid") {
+      const retryButton = document.createElement("button");
+      retryButton.className = "btn steam";
+      retryButton.type = "button";
+      retryButton.textContent = "重试赠送";
+      retryButton.addEventListener("click", () => {
+        void onRetryOrder(order, retryButton);
+      });
+      actions.appendChild(retryButton);
+    }
+
+    if (actions.childElementCount) {
+      item.appendChild(actions);
+    }
+    els.ordersList.appendChild(item);
+  }
+}
+
+function replaceOrder(updated) {
+  const index = state.orders.findIndex((order) => order.id === updated.id);
+  if (index >= 0) {
+    state.orders[index] = updated;
+  } else {
+    state.orders.unshift(updated);
+  }
+  state.ordersLoaded = true;
+  renderOrders();
+}
+
+function setGameButtonsBusy(busy) {
+  for (const button of [els.gameSearchBtn, els.gameFeaturedBtn, els.gameCatalogBtn]) {
+    button.disabled = busy;
+  }
+}
+
+async function loadGames({ mode = state.gamesMode, query = "", page = 1, silent = false } = {}) {
+  if (!state.token || !state.steamAccount) {
+    return;
+  }
+
+  if (!silent) {
+    clearMessage();
+  }
+  setGameButtonsBusy(true);
+  els.shopStatus.textContent = mode === "catalog"
+    ? "正在加载 Steam 游戏大全…"
+    : mode === "search"
+      ? "正在搜索 Steam 商店…"
+      : "正在加载 Steam 推荐游戏…";
+
+  try {
+    let data;
+    if (mode === "featured") {
+      data = await request("/steam/games/featured", { token: state.token });
+    } else {
+      const params = new URLSearchParams({
+        query: mode === "search" ? query : "",
+        page: String(page),
+        page_size: String(GAME_PAGE_SIZE),
+      });
+      data = await request(`/steam/games?${params.toString()}`, { token: state.token });
+    }
+
+    state.games = Array.isArray(data.games) ? data.games : [];
+    state.gamesLoaded = true;
+    state.gamesMode = mode;
+    state.gamesQuery = mode === "search" ? query : "";
+    state.gamesSource = data.source || (mode === "featured" ? "steam" : "catalog");
+    state.gamesPage = Number(data.page) || page || 1;
+    state.gamesPageSize = Number(data.page_size) || GAME_PAGE_SIZE;
+    state.gamesTotal = Number.isFinite(data.total) ? data.total : state.games.length;
+    renderShop();
+
+    if (!silent) {
+      showMessage(`${describeGamesMode()}：共 ${state.gamesTotal} 个结果。`, "success");
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.shopStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setGameButtonsBusy(false);
+  }
+}
+
+async function loadOrders({ silent = false } = {}) {
+  if (!state.token) {
+    return;
+  }
+
+  try {
+    const orders = await request("/steam/orders", { token: state.token });
+    state.orders = Array.isArray(orders) ? orders : [];
+    state.ordersLoaded = true;
+    renderOrders();
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.ordersStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  }
+}
+
+async function onBuyGame(game, button) {
+  clearMessage();
+  setButtonBusy(button, true, "下单中…");
+
+  try {
+    const order = await request("/steam/orders", {
+      method: "POST",
+      token: state.token,
+      body: {
+        app_id: game.app_id,
+        message: els.orderMessage.value.trim(),
+      },
+    });
+    replaceOrder(order);
+    if (game.available_gifts > 0) {
+      game.available_gifts -= 1;
+    }
+    renderShop();
+    els.orderMessage.value = "";
+    showMessage(`已锁定一份「${order.game_name}」礼物，请完成支付。`, "success");
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    // 下单失败可能因为库存变化，重新加载订单与游戏库存以便核对。
+    await loadOrders({ silent: true });
+    await loadGames({ mode: state.gamesMode, query: state.gamesQuery, page: state.gamesPage, silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onPayOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "支付中…");
+
+  try {
+    const updated = await request(`/steam/orders/${order.id}/pay`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceOrder(updated);
+    if (updated.status === "gifted") {
+      showMessage(`支付成功，服务账号已赠送「${updated.game_name}」。`, "success");
+    } else {
+      showMessage("支付成功，赠送尚未完成，可稍后重试赠送。", "info");
+    }
+    await loadGames({
+      mode: state.gamesMode,
+      query: state.gamesQuery,
+      page: state.gamesPage,
+      silent: true,
+    });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    // 支付状态可能已经落库，重新读取订单确认。
+    await loadOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onCancelOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "取消中…");
+
+  try {
+    const updated = await request(`/steam/orders/${order.id}/cancel`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceOrder(updated);
+    showMessage("订单已取消，锁定的礼物已释放。", "success");
+    await loadGames({ mode: state.gamesMode, query: state.gamesQuery, page: state.gamesPage, silent: true });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onRetryOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "赠送中…");
+
+  try {
+    const updated = await request(`/steam/orders/${order.id}/gift`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceOrder(updated);
+    showMessage(`服务账号已赠送「${updated.game_name}」。`, "success");
+    await loadGames({
+      mode: state.gamesMode,
+      query: state.gamesQuery,
+      page: state.gamesPage,
+      silent: true,
+    });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onGameSearch(event) {
+  event.preventDefault();
+  const term = els.gameQuery.value.trim();
+  await loadGames({
+    mode: term ? "search" : "catalog",
+    query: term,
+    page: 1,
+  });
+}
+
 function saveSession(token, username, expiresAt) {
   state.token = token;
   state.username = username;
@@ -626,13 +1140,29 @@ function clearSession() {
   state.friendsSyncedAt = null;
   state.gifts = [];
   state.giftsLoaded = false;
+  state.games = [];
+  state.gamesLoaded = false;
+  state.gamesMode = "featured";
+  state.gamesSource = "steam";
+  state.gamesPage = 1;
+  state.gamesPageSize = GAME_PAGE_SIZE;
+  state.gamesTotal = 0;
+  state.gamesQuery = "";
+  state.orders = [];
+  state.ordersLoaded = false;
   els.steamInput.value = "";
   els.serviceFriendsList.replaceChildren();
   els.friendsList.replaceChildren();
   els.friendOptions.replaceChildren();
   els.giftOptions.replaceChildren();
   els.giftsList.replaceChildren();
+  els.gameList.replaceChildren();
+  els.ordersList.replaceChildren();
+  els.gamePager.classList.add("hidden");
+  els.ordersStatus.textContent = "我的订单：尚未加载。";
+  els.shopStatus.textContent = "搜索 Steam 游戏或浏览游戏大全，支付后由服务账号赠送。";
   els.giftForm.reset();
+  els.gameSearchForm.reset();
   Object.values(STORAGE_KEYS).forEach((key) => localStorage.removeItem(key));
 }
 
@@ -660,6 +1190,8 @@ async function loadSteamBinding() {
         loadFriends({ refresh: false, silent: true }),
         loadGifts({ silent: true }),
         loadFriendRequest({ silent: true }),
+        loadOrders({ silent: true }),
+        loadGames({ mode: "featured", silent: true }),
       ]);
     }
   } catch (error) {
@@ -1076,6 +1608,8 @@ async function onBindSteam(event) {
     // 好友同步可能较慢，不阻塞绑定按钮恢复。
     void loadFriends({ refresh: true, silent: true });
     void loadGifts({ silent: true });
+    void loadOrders({ silent: true });
+    void loadGames({ mode: "featured", silent: true });
     // 服务端的自动好友请求在响应后异步执行，稍后再读一次状态。
     void loadFriendRequest({ silent: true });
     setTimeout(() => {
@@ -1110,9 +1644,20 @@ async function onUnbindSteam() {
     state.friendsSyncedAt = null;
     state.gifts = [];
     state.giftsLoaded = false;
+    state.games = [];
+    state.gamesLoaded = false;
+    state.gamesMode = "featured";
+    state.gamesQuery = "";
+    state.gamesPage = 1;
+    state.gamesTotal = 0;
+    state.orders = [];
+    state.ordersLoaded = false;
     els.friendOptions.replaceChildren();
     els.giftOptions.replaceChildren();
     els.giftForm.reset();
+    els.gameList.replaceChildren();
+    els.ordersList.replaceChildren();
+    els.gamePager.classList.add("hidden");
     renderSteam();
     showMessage("已解绑 Steam 账号。", "success");
   } catch (error) {
@@ -1191,6 +1736,30 @@ function bindEvents() {
   els.friendsRefreshBtn.addEventListener("click", () => loadFriends({ refresh: true }));
   els.giftInventoryBtn.addEventListener("click", loadGiftInventory);
   els.giftForm.addEventListener("submit", onSendGift);
+  els.gameSearchForm.addEventListener("submit", onGameSearch);
+  els.gameFeaturedBtn.addEventListener("click", () => {
+    void loadGames({ mode: "featured" });
+  });
+  els.gameCatalogBtn.addEventListener("click", () => {
+    els.gameQuery.value = "";
+    void loadGames({ mode: "catalog", query: "", page: 1 });
+  });
+  els.gamePrevBtn.addEventListener("click", () => {
+    if (state.gamesPage > 1) {
+      void loadGames({
+        mode: state.gamesMode,
+        query: state.gamesQuery,
+        page: state.gamesPage - 1,
+      });
+    }
+  });
+  els.gameNextBtn.addEventListener("click", () => {
+    void loadGames({
+      mode: state.gamesMode,
+      query: state.gamesQuery,
+      page: state.gamesPage + 1,
+    });
+  });
   els.logoutBtn.addEventListener("click", onLogout);
 }
 
