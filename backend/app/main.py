@@ -8,6 +8,7 @@ from fastapi.staticfiles import StaticFiles
 from app.database import Base, engine
 from app import models  # noqa: F401 - ensure models are registered in SQLAlchemy metadata
 from app.routers.auth import router as auth_router
+from app.routers.steam import router as steam_router
 
 
 @asynccontextmanager
@@ -32,6 +33,7 @@ app.add_middleware(
 )
 
 app.include_router(auth_router)
+app.include_router(steam_router)
 
 
 @app.get("/health", tags=["health"])

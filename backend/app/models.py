@@ -20,6 +20,12 @@ class User(Base):
         passive_deletes=True,
         uselist=False,
     )
+    steam_account: Mapped["SteamAccount | None"] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+    )
 
 
 class Token(Base):
@@ -39,3 +45,22 @@ class Token(Base):
     )
 
     user: Mapped[User] = relationship(back_populates="token")
+
+
+class SteamAccount(Base):
+    __tablename__ = "steam_accounts"
+
+    # user_id 同时是主键和外键：一个账号最多只能绑定一个 Steam 账号。
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    # SteamID64 全局唯一：同一个 Steam 账号不能被多个站点账号绑定。
+    steam_id: Mapped[str] = mapped_column(String(17), nullable=False, unique=True)
+    bound_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+
+    user: Mapped[User] = relationship(back_populates="steam_account")

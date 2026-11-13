@@ -269,6 +269,70 @@ h1 {
   color: var(--muted);
 }
 
+.steam-section {
+  padding: 16px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(2, 6, 23, 0.5);
+}
+
+.steam-header {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.steam-mark {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  font-size: 1.1rem;
+  font-weight: 800;
+  color: #04101f;
+  background: linear-gradient(135deg, #66c0f4, #2a6f97);
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.25);
+}
+
+.steam-body {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.steam-id {
+  margin: 0;
+  font-size: 0.86rem;
+  color: var(--muted);
+}
+
+.steam-id code {
+  padding: 3px 8px;
+  border-radius: 7px;
+  font-size: 0.86rem;
+  color: var(--text);
+  background: rgba(102, 192, 244, 0.14);
+}
+
+.btn.steam {
+  color: #04101f;
+  background: linear-gradient(135deg, #66c0f4, #3d8bd4);
+  box-shadow: 0 10px 24px rgba(102, 192, 244, 0.2);
+}
+
+.btn.steam:hover:not(:disabled) {
+  box-shadow: 0 14px 30px rgba(102, 192, 244, 0.32);
+  transform: translateY(-1px);
+}
+
+.btn.steam:active:not(:disabled) {
+  transform: translateY(0);
+}
+
 .message {
   min-height: 22px;
   margin: 18px 0 0;

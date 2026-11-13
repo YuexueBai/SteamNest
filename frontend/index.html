@@ -73,6 +73,34 @@
           <small id="token-expiry">登录状态有效</small>
         </div>
       </div>
+
+      <!-- 每个账号最多绑定一个 Steam 账号 -->
+      <div class="steam-section">
+        <div class="steam-header">
+          <span class="steam-mark" aria-hidden="true">S</span>
+          <div class="user-meta">
+            <strong>Steam 账号</strong>
+            <small id="steam-status">正在检查绑定状态…</small>
+          </div>
+        </div>
+
+        <form id="steam-form" class="steam-body hidden">
+          <label class="field" for="steam-input">
+            <span>SteamID64 / 个人资料链接</span>
+            <input id="steam-input" name="steam_id" type="text" autocomplete="off"
+                   placeholder="例如 76561198000000000" required>
+          </label>
+          <p class="hint">支持 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式；每个账号仅可绑定一个 Steam 账号。</p>
+          <button id="steam-bind-btn" class="btn steam" type="submit">绑定 Steam 账号</button>
+        </form>
+
+        <div id="steam-bound" class="steam-body hidden">
+          <p class="steam-id">SteamID64：<code id="steam-id-value">—</code></p>
+          <p id="steam-bound-at" class="hint"></p>
+          <button id="steam-unbind-btn" class="btn danger" type="button">解绑 Steam 账号</button>
+        </div>
+      </div>
+
       <button id="logout-btn" class="btn danger" type="button">退出登录</button>
     </section>
 
