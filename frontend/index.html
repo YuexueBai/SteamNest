@@ -101,6 +101,21 @@
         </div>
       </div>
 
+      <!-- 服务账号好友：用 AutoTrade 的 Cookie 读取，并匹配已绑定的站点账号 -->
+      <div id="service-friends-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark service-mark" aria-hidden="true">SV</span>
+          <div class="user-meta">
+            <strong>服务账号好友</strong>
+            <small id="service-friends-status">使用服务账号 Cookie 读取好友，并匹配已绑定的站点账号。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <ul id="service-friends-list" class="friends-list" aria-live="polite"></ul>
+          <button id="service-friends-load-btn" class="btn ghost" type="button">读取服务账号好友</button>
+        </div>
+      </div>
+
       <!-- Steam 好友：实时同步或读取本地缓存 -->
       <div id="friends-section" class="steam-section hidden">
         <div class="steam-header">

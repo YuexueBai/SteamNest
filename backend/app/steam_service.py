@@ -8,15 +8,20 @@ sendgift 表单。本模块把这些外部调用集中在一起，方便路由�
 import json
 import re
 from datetime import datetime, timezone
+from html import unescape
 from http.cookiejar import Cookie, CookieJar
+from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode, urlparse
+from urllib.parse import unquote, urlencode, urlparse
 from urllib.request import HTTPCookieProcessor, Request, build_opener
 
 from app.config import (
     STEAM_API_KEY,
     STEAM_COMMUNITY_BASE,
     STEAM_HTTP_TIMEOUT_SECONDS,
+    STEAM_SERVICE_COOKIE,
+    STEAM_SERVICE_COOKIE_FILE,
+    STEAM_SERVICE_STEAM_ID,
     STEAM_STORE_BASE,
     STEAM_STORE_LOGIN_SECURE,
     STEAM_STORE_SESSION_ID,
@@ -38,6 +43,20 @@ _GIFT_ID_RE = re.compile(r"(?:/checkout/sendgift/|gift_id=)(\d+)", re.IGNORECASE
 _GIFT_NAME_PREFIX_RE = re.compile(r"^\s*(?:Gift|礼物)\s*[:：]\s*", re.IGNORECASE)
 _INVENTORY_ICON_BASE = "https://steamcommunity-a.akamaihd.net/economy/image/"
 _MAX_INVENTORY_PAGES = 20
+
+# 目标服务账号好友页：Steam 社区页面直接输出好友块，data-steamid 是稳定的好友标识。
+_FRIEND_PAGE_URL = f"{STEAM_COMMUNITY_BASE}/profiles/{{steam_id}}/friends/"
+_FRIEND_BLOCK_OPEN_RE = re.compile(r"<div\b[^>]*\bfriend_block_v2\b[^>]*>", re.IGNORECASE)
+_STEAM_ID_ATTR_RE = re.compile(r'data-steamid="(\d{17})"', re.IGNORECASE)
+_FRIEND_NAME_RE = re.compile(
+    r'<span[^>]*class="[^"]*friend_block_name[^"]*"[^>]*>(.*?)</span>',
+    re.IGNORECASE | re.DOTALL,
+)
+_FRIEND_PROFILE_HREF_RE = re.compile(
+    r'href="(https?://steamcommunity\.com/(?:profiles/\d{17}|id/[^"?#]+))"',
+    re.IGNORECASE,
+)
+_FRIEND_AVATAR_RE = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
 
 # 判断赠送结果时使用的页面标记（Steam 会按账号语言返回不同文案）。
 _GIFT_SUCCESS_MARKERS = ("sendgiftsuccess", "gift has been sent", "礼物已送出", "礼物已经送出")
@@ -223,6 +242,240 @@ def fetch_steam_friends(steam_id: str) -> list[dict]:
             }
         )
     return result
+
+
+def service_cookie_configured() -> bool:
+    """目标服务账号 Cookie 是否可用。
+
+    优先使用从 AutoTrade 拷贝的 Cookie；没有配置时回退到 Steam 商店会话配置，
+    方便沿用已有部署环境。
+    """
+
+    return bool(
+        STEAM_SERVICE_COOKIE
+        or STEAM_SERVICE_COOKIE_FILE
+        or (STEAM_STORE_SESSION_ID and STEAM_STORE_LOGIN_SECURE)
+    )
+
+
+def _read_service_cookie_file(path: str) -> str:
+    try:
+        return Path(path).expanduser().read_text(encoding="utf-8-sig", errors="replace")
+    except OSError as exc:
+        raise SteamServiceError(
+            f"Unable to read Steam service cookie file: {path}",
+            status_code=503,
+        ) from exc
+
+
+def _json_cookie_pairs(payload: object) -> dict[str, str]:
+    pairs: dict[str, str] = {}
+    if isinstance(payload, dict):
+        cookies = payload.get("cookies")
+        if isinstance(cookies, (dict, list)):
+            return _json_cookie_pairs(cookies)
+        if "name" in payload and "value" in payload:
+            name = str(payload["name"]).strip()
+            if name:
+                pairs[name] = str(payload["value"])
+            return pairs
+        for name, value in payload.items():
+            if isinstance(value, str) and str(name).strip():
+                pairs[str(name).strip()] = value
+    elif isinstance(payload, list):
+        for item in payload:
+            pairs.update(_json_cookie_pairs(item))
+    return pairs
+
+
+def _normalize_cookie_text(raw: str) -> str:
+    """把 AutoTrade 可能保存的 Cookie 原始串 / JSON / Netscape 文件统一成请求头。"""
+
+    text = raw.strip()
+    if not text:
+        return ""
+
+    if text.startswith(("{", "[")):
+        try:
+            payload = json.loads(text)
+        except json.JSONDecodeError:
+            payload = None
+        if payload is not None:
+            pairs = _json_cookie_pairs(payload)
+            return "; ".join(f"{name}={value}" for name, value in pairs.items())
+
+    if "\t" in text:
+        # 浏览器扩展导出的 Netscape cookies.txt：domain, flag, path, secure, expiry, name, value
+        pairs: dict[str, str] = {}
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith("#HttpOnly_"):
+                stripped = stripped[len("#HttpOnly_") :]
+            elif stripped.startswith("#"):
+                continue
+            fields = stripped.split("\t")
+            if len(fields) >= 7 and fields[5] and fields[5].lower() != "name":
+                pairs[fields[5]] = fields[6]
+        if pairs:
+            return "; ".join(f"{name}={value}" for name, value in pairs.items())
+
+    return text
+
+
+def _service_cookie_header() -> str:
+    if STEAM_SERVICE_COOKIE:
+        raw = STEAM_SERVICE_COOKIE
+    elif STEAM_SERVICE_COOKIE_FILE:
+        raw = _read_service_cookie_file(STEAM_SERVICE_COOKIE_FILE)
+    elif STEAM_STORE_SESSION_ID and STEAM_STORE_LOGIN_SECURE:
+        raw = f"sessionid={STEAM_STORE_SESSION_ID}; steamLoginSecure={STEAM_STORE_LOGIN_SECURE}"
+    else:
+        raw = ""
+
+    header = _normalize_cookie_text(raw)
+    if not header:
+        raise SteamServiceError(
+            "Steam service cookie is not configured (STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE)",
+            status_code=503,
+        )
+    return header
+
+
+def _parse_cookie_header(header: str) -> dict[str, str]:
+    cookies: dict[str, str] = {}
+    for part in header.split(";"):
+        name, separator, value = part.partition("=")
+        name = name.strip()
+        if separator and name:
+            cookies[name] = unquote(value.strip().strip('"'))
+    return cookies
+
+
+def _steam_id_from_cookie_header(header: str) -> str | None:
+    cookies = _parse_cookie_header(header)
+    value = cookies.get("steamLoginSecure") or cookies.get("steamid") or cookies.get("steamID")
+    if not value:
+        return None
+    steam_id = unquote(value).split("||", 1)[0].strip()
+    return steam_id if len(steam_id) == 17 and steam_id.isdigit() else None
+
+
+def service_account_steam_id() -> str | None:
+    """目标服务账号的 SteamID64：优先显式配置，否则从 Cookie 的 steamLoginSecure 解析。"""
+
+    configured = STEAM_SERVICE_STEAM_ID.strip()
+    if len(configured) == 17 and configured.isdigit():
+        return configured
+
+    try:
+        return _steam_id_from_cookie_header(_service_cookie_header())
+    except SteamServiceError:
+        return None
+
+
+def _html_text(value: str) -> str | None:
+    text = unescape(re.sub(r"<[^>]+>", " ", value))
+    text = re.sub(r"\s+", " ", text).strip()
+    return text or None
+
+
+def _parse_service_friend_page(html: str, service_steam_id: str) -> list[dict]:
+    blocks = list(_FRIEND_BLOCK_OPEN_RE.finditer(html))
+    friends: dict[str, dict] = {}
+
+    for index, match in enumerate(blocks):
+        end = blocks[index + 1].start() if index + 1 < len(blocks) else len(html)
+        block = html[match.start() : end]
+        steam_id_match = _STEAM_ID_ATTR_RE.search(match.group(0)) or _STEAM_ID_ATTR_RE.search(block)
+        if steam_id_match is None:
+            continue
+
+        steam_id = steam_id_match.group(1)
+        if steam_id == service_steam_id or steam_id in friends:
+            continue
+
+        name_match = _FRIEND_NAME_RE.search(block)
+        href_match = _FRIEND_PROFILE_HREF_RE.search(block)
+        avatar_match = _FRIEND_AVATAR_RE.search(block)
+        avatar_url = avatar_match.group(1) if avatar_match else None
+        if avatar_url and avatar_url.startswith("//"):
+            avatar_url = f"https:{avatar_url}"
+
+        friends[steam_id] = {
+            "steam_id": steam_id,
+            "personaname": _html_text(name_match.group(1)) if name_match else None,
+            "profile_url": href_match.group(1) if href_match else f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}",
+            "avatar_url": avatar_url,
+        }
+
+    if not friends:
+        # 页面结构变化时回退到所有 data-steamid 属性，至少保证 ID 匹配可用。
+        for steam_id in _STEAM_ID_ATTR_RE.findall(html):
+            if steam_id == service_steam_id or steam_id in friends:
+                continue
+            friends[steam_id] = {
+                "steam_id": steam_id,
+                "personaname": None,
+                "profile_url": f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}",
+                "avatar_url": None,
+            }
+
+    return list(friends.values())
+
+
+def fetch_service_friends() -> list[dict]:
+    """使用从 AutoTrade 拷贝的服务账号 Cookie 读取目标服务账号的 Steam 好友。"""
+
+    cookie = _service_cookie_header()
+    steam_id = STEAM_SERVICE_STEAM_ID.strip()
+    if not (len(steam_id) == 17 and steam_id.isdigit()):
+        steam_id = _steam_id_from_cookie_header(cookie) or ""
+    if not steam_id:
+        raise SteamServiceError(
+            "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+            status_code=503,
+        )
+
+    request = Request(
+        _build_url(_FRIEND_PAGE_URL.format(steam_id=steam_id), {"l": "english"}),
+        headers={
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+            "Cookie": cookie,
+            "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}/",
+            "User-Agent": _BROWSER_USER_AGENT,
+        },
+        method="GET",
+    )
+    body, final_url = _request(request)
+    html = body.decode("utf-8", errors="replace")
+
+    lowered_url = final_url.lower()
+    if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
+        raise SteamServiceError(
+            "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+            status_code=502,
+        )
+
+    lowered_html = html.lower()
+    if "profile_private_info" in lowered_html or "this profile is private" in lowered_html:
+        raise SteamServiceError(
+            "Steam service account friend list is not accessible; make the profile and friend list public",
+            status_code=403,
+        )
+    if (
+        "friend_block" not in lowered_html
+        and "friendslist" not in lowered_html
+        and "friends" not in lowered_html
+    ):
+        raise SteamServiceError(
+            "Steam returned an unexpected friends page; the service cookie may be invalid",
+            status_code=502,
+        )
+
+    return _parse_service_friend_page(html, steam_id)
 
 
 def _extract_gift_id(description: dict) -> str | None:

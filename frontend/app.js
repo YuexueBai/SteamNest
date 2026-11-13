@@ -43,6 +43,16 @@ const ERROR_MESSAGES = {
     "服务器上的 Steam 商店会话不属于当前绑定的 Steam 账号。",
   "Recipient is not in the Steam friend list": "收礼人不在该 Steam 账号的好友列表中。",
   "Cannot send a gift to yourself": "不能给自己赠送游戏。",
+  "Steam service cookie is not configured (STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE)":
+    "服务器未配置服务账号 Cookie，无法读取服务账号好友。",
+  "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE":
+    "服务账号 Cookie 已失效，请更新服务器上的 Cookie 配置。",
+  "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie":
+    "无法确定服务账号的 SteamID64，请检查 Cookie 中是否包含 steamLoginSecure。",
+  "Steam service account friend list is not accessible; make the profile and friend list public":
+    "无法读取服务账号好友：请将服务账号的个人资料与好友列表设为公开。",
+  "Steam returned an unexpected friends page; the service cookie may be invalid":
+    "Steam 返回了异常的好友页面，服务账号 Cookie 可能已失效。",
   "Steam rejected the gift request": "Steam 拒绝了本次赠送请求，请检查礼物 ID 与好友关系。",
   "Steam did not confirm the gift was sent": "Steam 未确认赠送成功，请稍后到 Steam 库存中核对。",
 };
@@ -68,6 +78,10 @@ const els = {
   steamIdValue: document.getElementById("steam-id-value"),
   steamBoundAt: document.getElementById("steam-bound-at"),
   steamUnbindBtn: document.getElementById("steam-unbind-btn"),
+  serviceFriendsSection: document.getElementById("service-friends-section"),
+  serviceFriendsStatus: document.getElementById("service-friends-status"),
+  serviceFriendsList: document.getElementById("service-friends-list"),
+  serviceFriendsLoadBtn: document.getElementById("service-friends-load-btn"),
   friendsSection: document.getElementById("friends-section"),
   friendsStatus: document.getElementById("friends-status"),
   friendsList: document.getElementById("friends-list"),
@@ -108,6 +122,9 @@ const state = {
   expiresAt: localStorage.getItem(STORAGE_KEYS.expiresAt) || "",
   steamAccount: null,
   steamLoaded: false,
+  serviceFriends: [],
+  serviceFriendsLoaded: false,
+  serviceFriendsMeta: null,
   friends: [],
   friendsLoaded: false,
   friendsSource: "cache",
@@ -242,6 +259,8 @@ function render() {
   const loggedIn = Boolean(state.token);
   els.guestView.classList.toggle("hidden", loggedIn);
   els.userView.classList.toggle("hidden", !loggedIn);
+  // 服务账号好友与当前账号是否绑定 Steam 无关，登录后即可读取。
+  els.serviceFriendsSection.classList.toggle("hidden", !loggedIn);
 
   if (!loggedIn) {
     return;
@@ -370,6 +389,75 @@ function renderFriends() {
   }
 }
 
+function renderServiceFriends() {
+  els.serviceFriendsList.replaceChildren();
+
+  if (!state.serviceFriendsLoaded) {
+    els.serviceFriendsStatus.textContent = "使用服务账号 Cookie 读取好友，并匹配已绑定的站点账号。";
+    return;
+  }
+
+  const meta = state.serviceFriendsMeta || {};
+  const syncedAt = meta.syncedAt ? new Date(meta.syncedAt) : null;
+  const syncedText = syncedAt && !Number.isNaN(syncedAt.getTime())
+    ? ` · 读取时间：${syncedAt.toLocaleString("zh-CN")}`
+    : "";
+  const accountText = meta.serviceSteamId ? `服务账号 ${meta.serviceSteamId} · ` : "";
+
+  if (!state.serviceFriends.length) {
+    els.serviceFriendsStatus.textContent =
+      `服务账号暂无好友。${accountText ? `${accountText}${syncedText}` : syncedText}`;
+    return;
+  }
+
+  els.serviceFriendsStatus.textContent =
+    `${accountText}${meta.friendCount} 位好友 · 已匹配 ${meta.matchedCount} 个站点账号${syncedText}`;
+
+  for (const friend of state.serviceFriends) {
+    const item = document.createElement("li");
+    item.className = "friend-item";
+    if (friend.user_id !== null && friend.user_id !== undefined) {
+      item.classList.add("matched");
+    }
+
+    const avatar = document.createElement("span");
+    avatar.className = "friend-avatar";
+    if (friend.avatar_url) {
+      const image = document.createElement("img");
+      image.src = friend.avatar_url.replace(/^http:/, "https:");
+      image.alt = "";
+      image.loading = "lazy";
+      avatar.appendChild(image);
+    } else {
+      avatar.textContent = (friend.personaname || friend.steam_id).slice(0, 1).toUpperCase();
+    }
+
+    const friendMeta = document.createElement("div");
+    friendMeta.className = "friend-meta";
+    const name = document.createElement("strong");
+    name.textContent = friend.personaname || friend.steam_id;
+    const detail = document.createElement("small");
+    detail.textContent = friend.username
+      ? `已绑定站点账号：${friend.username}`
+      : `SteamID64：${friend.steam_id}`;
+    friendMeta.append(name, detail);
+
+    item.append(avatar, friendMeta);
+
+    if (friend.username) {
+      const badge = document.createElement("span");
+      badge.className = "friend-badge";
+      badge.textContent = "已匹配";
+      item.appendChild(badge);
+    }
+
+    if (friend.profile_url) {
+      item.title = friend.profile_url;
+    }
+    els.serviceFriendsList.appendChild(item);
+  }
+}
+
 function renderGifts() {
   els.giftsList.replaceChildren();
 
@@ -443,6 +531,9 @@ function clearSession() {
   state.expiresAt = "";
   state.steamAccount = null;
   state.steamLoaded = false;
+  state.serviceFriends = [];
+  state.serviceFriendsLoaded = false;
+  state.serviceFriendsMeta = null;
   state.friends = [];
   state.friendsLoaded = false;
   state.friendsSource = "cache";
@@ -450,6 +541,7 @@ function clearSession() {
   state.gifts = [];
   state.giftsLoaded = false;
   els.steamInput.value = "";
+  els.serviceFriendsList.replaceChildren();
   els.friendsList.replaceChildren();
   els.friendOptions.replaceChildren();
   els.giftOptions.replaceChildren();
@@ -534,6 +626,45 @@ async function loadFriends({ refresh = false, silent = false } = {}) {
     }
   } finally {
     setButtonBusy(els.friendsRefreshBtn, false);
+  }
+}
+
+async function loadServiceFriends() {
+  if (!state.token) {
+    return;
+  }
+
+  clearMessage();
+  setButtonBusy(els.serviceFriendsLoadBtn, true, "读取中…");
+  els.serviceFriendsStatus.textContent = "正在使用服务账号 Cookie 读取好友…";
+
+  try {
+    const data = await request("/steam/service/friends", { token: state.token });
+    state.serviceFriends = Array.isArray(data.friends) ? data.friends : [];
+    state.serviceFriendsLoaded = true;
+    state.serviceFriendsMeta = {
+      serviceSteamId: data.service_steam_id || null,
+      friendCount: data.friend_count ?? state.serviceFriends.length,
+      matchedCount: data.matched_count ?? 0,
+      syncedAt: data.synced_at || null,
+    };
+    renderServiceFriends();
+    showMessage(
+      `服务账号好友 ${state.serviceFriendsMeta.friendCount} 位，匹配到 ${state.serviceFriendsMeta.matchedCount} 个站点账号。`,
+      "success",
+    );
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    state.serviceFriendsLoaded = false;
+    els.serviceFriendsStatus.textContent = error.message;
+    showMessage(error.message, "error");
+  } finally {
+    setButtonBusy(els.serviceFriendsLoadBtn, false);
   }
 }
 
@@ -845,6 +976,7 @@ function bindEvents() {
   els.registerForm.addEventListener("submit", onRegister);
   els.steamForm.addEventListener("submit", onBindSteam);
   els.steamUnbindBtn.addEventListener("click", onUnbindSteam);
+  els.serviceFriendsLoadBtn.addEventListener("click", loadServiceFriends);
   els.friendsRefreshBtn.addEventListener("click", () => loadFriends({ refresh: true }));
   els.giftInventoryBtn.addEventListener("click", loadGiftInventory);
   els.giftForm.addEventListener("submit", onSendGift);
