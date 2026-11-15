@@ -581,6 +581,31 @@ def _json_cookie_pairs(payload: object) -> dict[str, str]:
             if name:
                 pairs[name] = str(payload["value"])
             return pairs
+
+        # AutoTrade 的 config/steam_config.json 格式：
+        #   {"7656119xxxxxxxxxx": [{name, value, domain, ...}, ...], ...}
+        # 用 STEAM_SERVICE_STEAM_ID 选择服务账号；只有一个账号时自动选择。
+        account_keys = [
+            str(key)
+            for key, value in payload.items()
+            if isinstance(key, str)
+            and len(key) == 17
+            and key.isdigit()
+            and isinstance(value, (list, dict))
+        ]
+        if account_keys:
+            configured = STEAM_SERVICE_STEAM_ID.strip()
+            selected = configured if configured in account_keys else None
+            if selected is None and len(account_keys) == 1:
+                selected = account_keys[0]
+            if selected is None:
+                raise SteamServiceError(
+                    "Steam service cookie file contains multiple accounts; "
+                    "set STEAM_SERVICE_STEAM_ID to choose one",
+                    status_code=503,
+                )
+            return _json_cookie_pairs(payload[selected])
+
         for name, value in payload.items():
             if isinstance(value, str) and str(name).strip():
                 pairs[str(name).strip()] = value
