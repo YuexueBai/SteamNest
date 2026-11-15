@@ -530,6 +530,13 @@ h1 {
   background: linear-gradient(135deg, #f472b6, #8b5cf6);
 }
 
+/* 游戏出售控件包裹层：与 .steam-body 保持同样的纵向间距。 */
+.shop-selling {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
 .shop-pager {
   display: flex;
   align-items: center;
@@ -782,6 +789,71 @@ h1 {
 .checkbox-field input {
   flex: none;
   accent-color: var(--accent);
+}
+
+/* --- 管理后台（需求 9） --- */
+.card.admin {
+  width: min(640px, 100%);
+}
+
+.feature-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.feature-item {
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: rgba(148, 163, 184, 0.06);
+}
+
+.feature-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 6px;
+}
+
+.feature-title {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.feature-title strong {
+  font-size: 0.95rem;
+}
+
+.feature-title code {
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 0.72rem;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.12);
+}
+
+.feature-description,
+.feature-meta {
+  display: block;
+  font-size: 0.74rem;
+  line-height: 1.55;
+  color: var(--muted);
+}
+
+.feature-meta {
+  margin-top: 4px;
+  color: rgba(148, 163, 184, 0.65);
+}
+
+.admin #admin-view .btn.danger {
+  margin-top: 16px;
 }
 
 .message {

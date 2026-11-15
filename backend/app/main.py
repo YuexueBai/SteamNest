@@ -6,11 +6,13 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app import award_orders, friend_requests, models  # noqa: F401 - models register SQLAlchemy metadata
+from app import award_orders, features, friend_requests, models  # noqa: F401 - models register SQLAlchemy metadata
 from app.database import Base, SessionLocal, engine
 from app.routers.admin import router as admin_router
+from app.routers.admin_console import router as admin_console_router
 from app.routers.auth import router as auth_router
 from app.routers.awards import router as awards_router
+from app.routers.features import router as features_router
 from app.routers.steam import router as steam_router
 
 
@@ -22,6 +24,8 @@ async def lifespan(_app: FastAPI):
     db = SessionLocal()
     try:
         award_orders.ensure_pricing(db)
+        # 功能开关只补齐缺失 key，不覆盖后台已经调整过的值。
+        features.ensure_feature_defaults(db)
     finally:
         db.close()
     # 长期好友缓存刷新与超时好友请求撤回；在后台线程中执行，不阻塞请求。
@@ -52,6 +56,9 @@ app.include_router(auth_router)
 app.include_router(steam_router)
 app.include_router(awards_router)
 app.include_router(admin_router)
+app.include_router(admin_console_router)
+# 公开只读功能开关必须在 StaticFiles 挂载之前注册。
+app.include_router(features_router)
 
 
 @app.get("/health", tags=["health"])

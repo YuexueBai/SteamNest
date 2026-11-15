@@ -260,6 +260,85 @@ STEAM_ADMIN_TOKEN=强随机管理密钥
 需要更新 `backend/app/award_service.py`。当前版本只支持人民币国内渠道，不判断地区、
 不提供美元定价；多进程部署时点数占用锁需替换为数据库/分布式锁。
 
+## 管理后台与功能开关（需求 9）
+
+管理后台用于控制付费服务的上线状态，页面地址为 <http://127.0.0.1:8000/admin.html>。
+管理员与站点用户完全独立：使用单独的 `admin_users` / `admin_tokens` 表，站点注册不会
+产生管理员，管理员 Token 也不会覆盖或复用站点用户 Token。管理后台不提供注册或管理员
+管理入口，账号只能由运维在服务器本地预先创建。
+
+功能开关固定为两个 key（由 `backend/app/features.py` 的 `FEATURE_DEFINITIONS` 定义），
+首次启动时写入默认值 `false`；启动时只补齐缺失的 key，不覆盖数据库已有值：
+
+| key | 名称 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `game_shop` | 游戏出售 | `false` | 游戏商店的搜索、推荐、大全、详情与下单 |
+| `community_rewards` | 社区奖励 | `false` | 需求 10 上线后生效；目前没有对应接口 |
+
+Steam 绑定、好友、好友请求、赠送自己库存礼物、赠送资格查询等免费功能不受开关影响。
+
+### 创建与重置管理员
+
+在 `backend/` 目录、使用与服务器相同的 `DATABASE_URL` 执行（密码通过 `getpass`
+交互输入两次，命令输出与数据库都不会出现明文密码）：
+
+```bash
+python -m app.admin_cli create-admin <username>   # 已存在时报错，不覆盖原密码
+python -m app.admin_cli reset-password <username> # 更新密码并使旧 Token 失效
+python -m app.admin_cli list-admins
+```
+
+管理员登录 Token 有效期与站点用户一致（`ACCESS_TOKEN_EXPIRE_DAYS`），每个管理员只保留
+一个有效 Token。`/admin.html` 本身是公开静态页面，却没有登录限流、MFA 或 IP 限制；
+部署时建议置于内网或反向代理访问控制之后，并使用强密码。
+
+### 接口
+
+公开只读（无需登录，只暴露布尔值）：
+
+- `GET /features`：返回 `{"features": {"game_shop": false, "community_rewards": false}}`。
+
+管理员接口（`Authorization: Bearer <admin token>`）：
+
+- `POST /admin/login`：请求体 `{"username", "password"}`，返回 bearer Token；用户名不存在
+  或密码错误统一返回 401。
+- `POST /admin/logout`：注销当前管理员 Token，返回 204。
+- `GET /admin/me`：当前管理员信息。
+- `GET /admin/features`：两个开关的当前状态、最近更新时间与操作管理员。
+- `PATCH /admin/features/{key}`：请求体 `{"enabled": true|false}`；未知 key 返回 404。
+  开关实时读库，保存后立即生效，无需重启服务。
+
+### `game_shop=false` 时的影响
+
+被阻断并返回 403 `Feature is disabled: game_shop` 的接口（停止新的浏览与下单）：
+
+- `GET /steam/games`
+- `GET /steam/games/featured`
+- `GET /steam/games/{app_id}`
+- `POST /steam/games/sync`
+- `POST /steam/orders`
+
+保持原有行为、不因开关新增 403 的接口（存量订单仍可查看与履约）：
+
+- `GET /steam/orders`
+- `POST /steam/orders/{id}/pay`
+- `POST /steam/orders/{id}/cancel`
+- `POST /steam/orders/{id}/gift`
+- `POST /steam/orders/payment-callback`
+- `GET /steam/gift-eligibility` 及其余免费功能接口
+
+用户端在 `game_shop=false` 时隐藏游戏搜索、推荐、大全、购买控件与赠送资格提示，显示
+「游戏出售服务暂未开放」；「我的订单」区域与存量订单保持可见。前端启动时调用
+`GET /features`，请求失败时按 `false` 降级。
+
+### 约定
+
+新增付费功能时必须同时在 `FEATURE_DEFINITIONS` 中登记 key，并在对应接口上使用
+`Depends(require_feature("<key>"))`，否则开关会被绕过。`community_rewards` 目前只是
+预留 key；需求 10 的新接口必须复用 `require_feature("community_rewards")` 才会生效。
+开关只新增表，不修改 `users` 等既有表；SQLite 与 `create_all` 只适合新增表，后续修改
+`feature_flags` / `admin_users` 的列结构需要 Alembic 或手工迁移。
+
 ## 参考记录
 
 `docs/steam-ai-reference.md` 记录了本次 Steam 好友、库存礼物与游戏赠送逻辑所参考的
