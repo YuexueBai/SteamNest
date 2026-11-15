@@ -196,6 +196,70 @@ STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE=false
 > （`/steam/orders/{id}/pay`、`/steam/orders/payment-callback`）保持不变，
 > 后续如果服务支持免费退款，可以在赠送失败时自动退款。
 
+## Steam 社区奖励购买（需求 10）
+
+登录并绑定 Steam 账号后，可以购买当前个人资料仍可获得的社区奖励（Community
+Awards），由服务账号使用自己的 Steam 点数逐项赠送。收礼人固定为当前账号绑定的
+SteamID；奖励默认整套全选，也允许逐项取消勾选，价格按所选奖励点数计算：
+
+```text
+price_cents = ceil(所选奖励总点数 × 每 1000 点价格（分）÷ 1000)
+```
+
+默认每 1000 点 100 分（1 元），12 个 500 点奖励即 600 分（6 元）。测试期
+`free_mode` 默认开启：订单实收 0 元、立即付费并交付，同时保存按定价计算的原价快照。
+
+相关接口（均需登录，收礼人取自绑定账号）：
+
+- `GET /steam/awards/offer`：读取目标资料公开状态、已获得/剩余奖励、剩余总点数、
+  定价以及每个启用服务账号的实时点数、已占用点数、可用点数、`selectable` 与 `reason`。
+- `POST /steam/awards/orders`：请求体为
+  `{"provider_steam_id": "...", "reactionids": ["..."]}`；下单前复核绑定、服务账号、
+  目标公开、奖励可用性、可用点数与未完成订单，返回 409 时不写订单。
+- `GET /steam/awards/orders`：当前账号的奖励订单（最新在前）。
+- `POST /steam/awards/orders/{id}/pay`：`mock` 支付模式下确认付款。
+- `POST /steam/awards/orders/{id}/retry`：先对账并只重试 `pending` / `failed` 项。
+- `POST /steam/awards/orders/{id}/cancel`：取消未支付订单并释放点数占用。
+- `POST /steam/awards/orders/payment-callback`：`callback` 模式下的外部支付回调，
+  通过 `X-Payment-Secret` 校验 `STEAM_PAYMENT_CALLBACK_SECRET`。
+
+订单状态：`pending_payment → paid → delivered / partially_delivered / failed`，
+`pending_payment → cancelled`。交付逐个调用 Steam Loyalty API 的 `AddReaction`，
+默认间隔 1.5 秒；交付前回查 `GetReactions` 对账，交付后再次回查，只有确认出现的
+`reactionid` 才标记 `sent`。`AddReaction` 不可撤销，失败不自动退款。
+
+服务账号配置（Cookie 只放服务器文件，禁止提交到仓库或写日志）：
+
+```bash
+# 参考脚本格式：[{nickname, steamid, cookie: [...]}] 或 AutoTrade 的 {steamid: [cookie...]}
+STEAM_AWARD_ACCOUNT_CONFIG=E:\secrets\award_accounts.json
+# 只启用指定 SteamID64（逗号分隔）；留空时启用配置文件中的全部账号
+STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
+# 可选；未配置账号文件时回退到 STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE
+STEAM_AWARD_POINTS_CACHE_TTL_SECONDS=60
+STEAM_AWARD_ORDER_HOLD_SECONDS=900
+STEAM_AWARD_DELIVERY_INTERVAL_SECONDS=1.5
+STEAM_AWARD_REQUEST_TIMEOUT_SECONDS=30
+```
+
+定价管理（独立 `X-Admin-Token`，前端 token 只存 sessionStorage）：
+
+- `GET /admin/awards/pricing`：读取 `free_mode`、`currency`（固定 CNY）与
+  `price_cents_per_1000_points`。
+- `PUT /admin/awards/pricing`：修改免费开关与每 1000 点价格，只影响新订单。
+- 未配置 `STEAM_ADMIN_TOKEN` 时返回 503，token 错误返回 401。
+
+```bash
+STEAM_ADMIN_TOKEN=强随机管理密钥
+```
+
+社区奖励由 `ILoyaltyRewardsService` 的 `GetSummary` / `GetReactionConfig` /
+`GetReactions` / `AddReaction` 实现，webapi token 从
+`store.steampowered.com/points/shop/c/awards/` 的 `data-loyaltystore` 中解析，
+失败时回退社区聊天 token。该接口属于 Steam 内部接口，字段或 token 提取方式变化时
+需要更新 `backend/app/award_service.py`。当前版本只支持人民币国内渠道，不判断地区、
+不提供美元定价；多进程部署时点数占用锁需替换为数据库/分布式锁。
+
 ## 参考记录
 
 `docs/steam-ai-reference.md` 记录了本次 Steam 好友、库存礼物与游戏赠送逻辑所参考的

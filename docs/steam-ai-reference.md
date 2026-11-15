@@ -272,3 +272,61 @@ Steam 社区好友页（`/profiles/<steamid>/friends/`）不展示成为好友�
   项目记录可能沿用旧时间；配置 API Key 并保持服务账号好友列表公开可避免。
 - Steam 页面文案变化会导致 `friend_duration_restricted` 识别失效；此时仍会作为
   普通赠送失败处理，订单保持 `paid`，不会误报成功。
+
+## 9. Steam 社区奖励（需求 10）
+
+### 9.1 接口与 token
+
+社区奖励走 Steam 内部的 `ILoyaltyRewardsService`（基础地址
+`https://api.steampowered.com/ILoyaltyRewardsService`），需要服务账号的
+`access_token`（webapi token）与 SteamID64：
+
+| 接口 | 用途 | 关键参数 |
+| --- | --- | --- |
+| `GetSummary/v1` | 服务账号当前 Steam 点数 | `access_token`、`steamid` |
+| `GetReactionConfig/v1` | 当前可购买的奖励配置 | 同上 |
+| `GetReactions/v1` | 目标资料已获得的奖励 | `target_type=3`、`targetid=<SteamID64>` |
+| `AddReaction/v1` | 赠送一个奖励（POST） | `reactionid`、`target_type=3`、`targetid` |
+
+`target_type=3` 表示个人资料。奖励配置里只保留 `purchaseable=true`、
+`valid_target_types` 含 3、`available_until` 为 0 或未来的条目。
+
+webapi token 优先从商店页面
+`https://store.steampowered.com/points/shop/c/awards/` 的
+`data-loyaltystore="{...webapi_token...}"` 解析（HTML 实体反转义后 JSON 解析）；
+失败时回退 `https://steamcommunity.com/chat/clientjstoken`。两种方式都失效或页面
+重定向到登录页时，视为服务账号 Cookie 失效。
+
+### 9.2 SteamNest 实现映射
+
+| 文件 | 内容 |
+| --- | --- |
+| `backend/app/award_service.py` | 账号配置解析、token 获取与缓存、点数/奖励查询、AddReaction |
+| `backend/app/award_orders.py` | 定价、点数占用、offer、订单创建、交付对账与重试、超时取消 |
+| `backend/app/routers/awards.py` | `/steam/awards` 用户接口 |
+| `backend/app/routers/admin.py` | `/admin/awards/pricing` 管理接口（X-Admin-Token） |
+| `backend/app/models.py` | `AwardPricing`、`AwardOrder`、`AwardOrderItem` |
+| `frontend/` | 奖励勾选、服务账号选择、订单进度/重试与定价管理面板 |
+
+### 9.3 交付与一致性
+
+1. 下单在进程内 `RLock` 内复核绑定、服务账号、目标公开、奖励剩余、点数与未完成订单。
+2. 可用点数 = 实时点数 − 未完成订单（`pending_payment` / `paid` /
+   `partially_delivered` / `failed`）中 `pending` / `failed` 项的点数之和。
+3. 免费订单创建即 `paid` 并同步交付；收费订单 900 秒未支付自动取消并释放占用。
+4. 交付前 `GetReactions` 对账，目标已获得的项直接标记 `sent`，避免重复赠送。
+5. `AddReaction` 成功后不直接信任返回值；交付后再次 `GetReactions`，只有确认出现的
+   `reactionid` 才标记 `sent`。部分成功为 `partially_delivered`，全部失败为 `failed`。
+6. 重试只处理 `pending` / `failed` 项，已 `sent` 项永不重复赠送。
+
+### 9.4 已知限制
+
+- `ILoyaltyRewardsService` 是内部接口，token 提取与字段可能变化；代码集中在
+  `award_service.py`，便于快速修复。
+- `AddReaction` 不可撤销，部分失败没有自动退款；订单快照与逐项结果用于审计。
+- 点数在预览、下单、交付之间可能变化；单进程锁与交付前复核可降低超卖风险，
+  多进程部署需要数据库行锁或分布式锁。
+- 免费期可能被滥用消耗点数；本期用「收礼人必须与站点绑定账号一致」降低刷号风险，
+  后续可增加每账号每日限购。
+- 同步交付 12 项约 18 秒，网关超时较短时需改为后台任务 + 轮询。
+- 本期只支持人民币（CNY）与每 1000 点计价，海外渠道与整套美元定价未实现。

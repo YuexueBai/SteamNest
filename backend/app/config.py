@@ -67,6 +67,29 @@ STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE = os.getenv(
     "STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE", ""
 ).strip().lower() in ("1", "true", "yes", "on")
 
+# --- Steam 社区奖励（需求 10）---
+# 服务账号配置文件路径。兼容参考脚本的 [{nickname, steamid, cookie: [...]}] 列表格式，
+# 也兼容 AutoTrade 的 {steamid: [cookie...]} 字典格式；Cookie 属敏感凭据，只放服务器文件。
+STEAM_AWARD_ACCOUNT_CONFIG = os.getenv("STEAM_AWARD_ACCOUNT_CONFIG", "").strip()
+# 启用作为社区奖励服务账号的 SteamID64 列表（逗号分隔）；为空时启用配置文件中的全部账号。
+STEAM_AWARD_PROVIDER_STEAM_IDS = os.getenv("STEAM_AWARD_PROVIDER_STEAM_IDS", "").strip()
+# offer 展示的服务账号点数缓存周期；下单与交付会强制回源刷新。
+STEAM_AWARD_POINTS_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS", "60")
+)
+# 未支付奖励订单占用点数的保留时间。
+STEAM_AWARD_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_AWARD_ORDER_HOLD_SECONDS", "900"))
+# 逐项 AddReaction 之间的间隔，避免触发 Steam 风控。
+STEAM_AWARD_DELIVERY_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS", "1.5")
+)
+# Steam Loyalty 内部接口的单次请求超时。
+STEAM_AWARD_REQUEST_TIMEOUT_SECONDS = float(
+    os.getenv("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS", "30")
+)
+# 奖励价格与免费开关的管理 API 共享密钥（X-Admin-Token）；为空时管理接口返回 503。
+STEAM_ADMIN_TOKEN = os.getenv("STEAM_ADMIN_TOKEN", "").strip()
+
 # --- 服务账号好友请求与长期缓存 ---
 # 服务账号发出的好友请求会占用好友位；超过该时间未处理就自动取消。
 STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS = float(
@@ -97,6 +120,14 @@ if STEAM_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_ORDER_HOLD_SECONDS must be greater than zero")
 if STEAM_GIFT_MIN_FRIEND_DAYS < 0:
     raise ValueError("STEAM_GIFT_MIN_FRIEND_DAYS must be zero or greater")
+if STEAM_AWARD_POINTS_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_AWARD_ORDER_HOLD_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_ORDER_HOLD_SECONDS must be greater than zero")
+if STEAM_AWARD_DELIVERY_INTERVAL_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS must be greater than zero")
+if STEAM_AWARD_REQUEST_TIMEOUT_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS must be greater than zero")
 if STEAM_PAYMENT_MODE not in ("mock", "callback"):
     raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:

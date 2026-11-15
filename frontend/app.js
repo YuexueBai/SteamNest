@@ -95,6 +95,47 @@ const ERROR_MESSAGES = {
     "当前为外部支付模式，请通过支付系统完成付款确认。",
   "Payment callback is not configured": "服务器未配置支付回调。",
   "Invalid payment callback secret": "支付回调密钥无效。",
+  "Steam award provider accounts are not configured":
+    "服务器未配置社区奖励服务账号（STEAM_AWARD_ACCOUNT_CONFIG / STEAM_AWARD_PROVIDER_STEAM_IDS）。",
+  "Steam profile must be public to receive community awards":
+    "收礼的 Steam 资料必须设为公开，且 Steam 社区资料可见性为公开。",
+  "Steam profile was not found": "未找到该 Steam 资料，请检查绑定账号是否正确。",
+  "This Steam profile has already received all available community awards":
+    "当前 Steam 账号已获得全部可赠送的社区奖励。",
+  "The target Steam account cannot be its own service account":
+    "收礼账号不能同时作为服务账号，请选择其它服务账号。",
+  "The selected service account does not have enough Steam points":
+    "所选服务账号的可用 Steam 点数不足。",
+  "The selected service account is not enabled": "所选服务账号不在启用列表中。",
+  "Some selected community awards are no longer available":
+    "部分所选社区奖励已不可赠送，请重新查询后再下单。",
+  "You already have an unfinished community award order":
+    "已有未完成的社区奖励订单，请先完成、取消或等待超时。",
+  "Select at least one community award": "请至少选择一个社区奖励。",
+  "Steam points are unavailable for all service accounts":
+    "暂时无法读取任何服务账号的 Steam 点数，请检查 Cookie 或稍后重试。",
+  "Steam points are unavailable for the selected service account":
+    "暂时无法读取该服务账号的 Steam 点数。",
+  "The service account cookie is invalid or expired":
+    "服务账号 Cookie 已失效，请更新服务器上的奖励账号配置。",
+  "Unable to read community awards from the service accounts":
+    "暂时无法从服务账号读取社区奖励配置，请稍后重试。",
+  "Order is not ready for community award delivery": "订单当前状态不可交付社区奖励。",
+  "The service account used by this order is no longer enabled":
+    "该订单使用的服务账号已不在启用列表中，无法继续交付。",
+  "Award admin API is not configured": "服务器未配置 STEAM_ADMIN_TOKEN，管理接口不可用。",
+  "Invalid admin token": "管理 token 无效。",
+  "Only CNY is supported": "当前只支持人民币（CNY）定价。",
+  "Steam loyalty store is unavailable; try again later":
+    "Steam 点数商店暂时不可用，请稍后重试。",
+  "Unable to obtain the Steam loyalty token for the service account":
+    "无法获取服务账号的 Steam Loyalty token，请检查 Cookie 是否有效。",
+  "Steam service cookie is invalid or expired; update the award account config":
+    "奖励服务账号 Cookie 已失效，请更新服务器上的账号配置。",
+  "Unable to read the Steam award account config":
+    "无法读取社区奖励账号配置文件，请检查路径与权限。",
+  "Steam award account config is not valid JSON":
+    "社区奖励账号配置文件不是有效的 JSON。",
 };
 
 const els = {
@@ -158,6 +199,25 @@ const els = {
   orderMessage: document.getElementById("order-message"),
   ordersStatus: document.getElementById("orders-status"),
   ordersList: document.getElementById("orders-list"),
+  awardsSection: document.getElementById("awards-section"),
+  awardsStatus: document.getElementById("awards-status"),
+  awardsRefreshBtn: document.getElementById("awards-refresh-btn"),
+  awardsOffer: document.getElementById("awards-offer"),
+  awardsTarget: document.getElementById("awards-target"),
+  awardList: document.getElementById("award-list"),
+  awardsSummary: document.getElementById("awards-summary"),
+  awardsProvidersStatus: document.getElementById("awards-providers-status"),
+  awardsProviders: document.getElementById("awards-providers"),
+  awardsOrderBtn: document.getElementById("awards-order-btn"),
+  awardOrdersStatus: document.getElementById("award-orders-status"),
+  awardOrdersList: document.getElementById("award-orders-list"),
+  awardsAdminSection: document.getElementById("awards-admin-section"),
+  awardsAdminStatus: document.getElementById("awards-admin-status"),
+  awardsAdminToken: document.getElementById("awards-admin-token"),
+  awardsAdminLoadBtn: document.getElementById("awards-admin-load-btn"),
+  awardsAdminSaveBtn: document.getElementById("awards-admin-save-btn"),
+  awardsFreeMode: document.getElementById("awards-free-mode"),
+  awardsPrice: document.getElementById("awards-price"),
   logoutBtn: document.getElementById("logout-btn"),
   message: document.getElementById("message"),
 };
@@ -191,6 +251,31 @@ const ORDER_STATUS_LABELS = {
   gifted: "已赠送",
   cancelled: "已取消",
 };
+
+const AWARD_ORDER_STATUS_LABELS = {
+  pending_payment: "待支付",
+  paid: "已支付 · 待交付",
+  delivered: "已交付",
+  partially_delivered: "部分交付",
+  failed: "交付失败",
+  cancelled: "已取消",
+};
+
+const AWARD_ITEM_STATUS_LABELS = {
+  pending: "待交付",
+  sent: "已赠送",
+  failed: "失败",
+};
+
+const AWARD_PROVIDER_REASON_LABELS = {
+  ok: "点数充足",
+  insufficient_points: "可用点数不足",
+  target_is_provider: "收礼账号不能作为服务账号",
+  cookie_expired: "服务账号 Cookie 已失效",
+  points_unavailable: "无法读取服务账号点数",
+};
+
+const ADMIN_TOKEN_STORAGE_KEY = "steamnest.adminToken";
 
 const CURRENCY_SYMBOLS = {
   CNY: "¥",
@@ -231,6 +316,14 @@ const state = {
   ordersLoaded: false,
   giftEligibility: null,
   giftEligibilityLoaded: false,
+  awardsOffer: null,
+  awardsOfferLoaded: false,
+  awardSelected: new Set(),
+  awardProviderId: null,
+  awardOrders: [],
+  awardOrdersLoaded: false,
+  awardsBusy: false,
+  adminPricing: null,
 };
 
 class ApiError extends Error {
@@ -242,7 +335,8 @@ class ApiError extends Error {
 }
 
 function describeValidationItem(item) {
-  const field = Array.isArray(item.loc) ? item.loc[item.loc.length - 1] : "";
+  const loc = Array.isArray(item.loc) ? item.loc : [];
+  const field = loc.length ? loc[loc.length - 1] : "";
   if (field === "username") {
     return "用户名需为 3-32 位字母、数字、下划线、点或短横线。";
   }
@@ -257,6 +351,12 @@ function describeValidationItem(item) {
   }
   if (field === "app_id") {
     return "请选择有效的 Steam 游戏。";
+  }
+  if (loc.includes("provider_steam_id")) {
+    return "请选择有效的服务账号。";
+  }
+  if (loc.includes("reactionids")) {
+    return "请至少选择一个有效的社区奖励。";
   }
   if (field === "message") {
     return "礼物留言最多 512 个字符。";
@@ -294,13 +394,16 @@ function describeError(payload, status) {
   return `请求失败（HTTP ${status}）。`;
 }
 
-async function request(path, { method = "GET", body, token } = {}) {
+async function request(path, { method = "GET", body, token, headers: extraHeaders } = {}) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) {
     headers["Content-Type"] = "application/json";
   }
   if (token) {
     headers.Authorization = `Bearer ${token}`;
+  }
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
 
   let response;
@@ -377,6 +480,8 @@ function render() {
   els.userView.classList.toggle("hidden", !loggedIn);
   // 服务账号好友与当前账号是否绑定 Steam 无关，登录后即可读取。
   els.serviceFriendsSection.classList.toggle("hidden", !loggedIn);
+  // 定价管理使用独立 token，与 Steam 绑定无关。
+  els.awardsAdminSection.classList.toggle("hidden", !loggedIn);
 
   if (!loggedIn) {
     return;
@@ -407,6 +512,7 @@ function renderSteam() {
     els.friendsSection.classList.add("hidden");
     els.giftsSection.classList.add("hidden");
     els.shopSection.classList.add("hidden");
+    els.awardsSection.classList.add("hidden");
     return;
   }
 
@@ -418,6 +524,7 @@ function renderSteam() {
   els.friendsSection.classList.toggle("hidden", !account);
   els.giftsSection.classList.toggle("hidden", !account);
   els.shopSection.classList.toggle("hidden", !account);
+  els.awardsSection.classList.toggle("hidden", !account);
 
   if (!account) {
     return;
@@ -435,6 +542,8 @@ function renderSteam() {
   renderFriends();
   renderGifts();
   renderShop();
+  renderAwards();
+  renderAwardOrders();
 }
 
 function renderFriendRequest() {
@@ -985,6 +1094,542 @@ function replaceOrder(updated) {
   renderOrders();
 }
 
+// --- Steam 社区奖励（需求 10） ---
+
+function formatCents(cents, currency) {
+  const symbol = CURRENCY_SYMBOLS[currency] || (currency ? `${currency} ` : "");
+  return `${symbol}${((Number(cents) || 0) / 100).toFixed(2)}`;
+}
+
+function selectedAwards() {
+  const offer = state.awardsOffer;
+  if (!offer) {
+    return [];
+  }
+  return offer.awards.filter((award) => state.awardSelected.has(award.reactionid));
+}
+
+function updateAwardOrderButton() {
+  const offer = state.awardsOffer;
+  const provider = offer
+    ? offer.providers.find((item) => item.steam_id === state.awardProviderId)
+    : null;
+  const disabled = Boolean(
+    state.awardsBusy
+      || !offer
+      || !provider
+      || !provider.selectable
+      || selectedAwards().length === 0,
+  );
+  els.awardsOrderBtn.disabled = disabled;
+}
+
+function updateAwardsSummary() {
+  const offer = state.awardsOffer;
+  if (!offer) {
+    els.awardsSummary.textContent = "";
+    return;
+  }
+
+  const selected = selectedAwards();
+  const points = selected.reduce((total, award) => total + award.points_cost, 0);
+  const listPrice = points > 0
+    ? Math.ceil((points * offer.price_cents_per_1000_points) / 1000)
+    : 0;
+  const actualPrice = offer.free_mode ? 0 : listPrice;
+  const priceText = offer.free_mode
+    ? `测试期免费（原价 ${formatCents(listPrice, offer.currency)}）`
+    : `实付 ${formatCents(actualPrice, offer.currency)}（原价 ${formatCents(listPrice, offer.currency)}）`;
+  els.awardsSummary.textContent =
+    `已选 ${selected.length}/${offer.awards.length} 个奖励 · 需要 ${points} 点 · ${priceText}`;
+}
+
+function renderAwards() {
+  els.awardList.replaceChildren();
+  els.awardsProviders.replaceChildren();
+
+  if (!state.awardsOfferLoaded) {
+    els.awardsOffer.classList.add("hidden");
+    els.awardsStatus.textContent =
+      "点击「查询可赠送奖励」读取当前绑定账号仍可获得的社区奖励。";
+    return;
+  }
+
+  const offer = state.awardsOffer;
+  if (!offer) {
+    els.awardsOffer.classList.add("hidden");
+    return;
+  }
+
+  els.awardsOffer.classList.remove("hidden");
+  const targetName = offer.target.personaname
+    ? `${offer.target.personaname}（${offer.target.steam_id}）`
+    : offer.target.steam_id;
+  els.awardsStatus.textContent = offer.free_mode
+    ? `收礼账号：${targetName} · 测试期免费`
+    : `收礼账号：${targetName}`;
+  els.awardsTarget.textContent =
+    `收礼 SteamID64：${offer.target.steam_id} · 资料公开 · 剩余可赠 ${offer.awards.length} 个奖励`;
+
+  for (const award of offer.awards) {
+    const item = document.createElement("li");
+    item.className = "award-item";
+    const label = document.createElement("label");
+    label.className = "award-option";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.value = award.reactionid;
+    checkbox.checked = state.awardSelected.has(award.reactionid);
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        state.awardSelected.add(award.reactionid);
+      } else {
+        state.awardSelected.delete(award.reactionid);
+      }
+      updateAwardsSummary();
+      updateAwardOrderButton();
+    });
+    const title = document.createElement("span");
+    title.className = "award-title";
+    title.textContent = award.title || `社区奖励 ${award.reactionid}`;
+    const cost = document.createElement("small");
+    cost.textContent = `${award.points_cost} 点`;
+    label.append(checkbox, title, cost);
+    item.appendChild(label);
+    els.awardList.appendChild(item);
+  }
+
+  els.awardsProvidersStatus.textContent =
+    `服务账号（实时 Steam 点数，已占用 = 未完成订单中待交付/失败项）`;
+  for (const provider of offer.providers) {
+    const item = document.createElement("li");
+    item.className = `award-provider${provider.selectable ? "" : " disabled"}`;
+    const label = document.createElement("label");
+    label.className = "award-option";
+    const radio = document.createElement("input");
+    radio.type = "radio";
+    radio.name = "award-provider";
+    radio.value = provider.steam_id;
+    radio.disabled = !provider.selectable;
+    radio.checked = state.awardProviderId === provider.steam_id;
+    radio.addEventListener("change", () => {
+      state.awardProviderId = provider.steam_id;
+      updateAwardOrderButton();
+    });
+    const meta = document.createElement("span");
+    meta.className = "award-provider-meta";
+    const name = document.createElement("strong");
+    name.textContent = provider.nickname || provider.steam_id;
+    const detail = document.createElement("small");
+    const pointsText = provider.points === null
+      ? "点数不可用"
+      : `点数 ${provider.points} · 已占用 ${provider.reserved_points} · 可用 ${provider.available_points}`;
+    const reasonText = provider.reason === "ok"
+      ? ""
+      : ` · ${AWARD_PROVIDER_REASON_LABELS[provider.reason] || provider.reason}`;
+    detail.textContent = `${pointsText}${reasonText}`;
+    meta.append(name, detail);
+    label.append(radio, meta);
+    item.appendChild(label);
+    els.awardsProviders.appendChild(item);
+  }
+
+  updateAwardsSummary();
+  updateAwardOrderButton();
+}
+
+function replaceAwardOrder(updated) {
+  const index = state.awardOrders.findIndex((order) => order.id === updated.id);
+  if (index >= 0) {
+    state.awardOrders[index] = updated;
+  } else {
+    state.awardOrders.unshift(updated);
+  }
+  state.awardOrdersLoaded = true;
+  renderAwardOrders();
+}
+
+function renderAwardOrders() {
+  els.awardOrdersList.replaceChildren();
+
+  if (!state.awardOrdersLoaded) {
+    els.awardOrdersStatus.textContent = "我的奖励订单：尚未加载。";
+    return;
+  }
+
+  if (!state.awardOrders.length) {
+    els.awardOrdersStatus.textContent = "我的奖励订单：暂无订单。";
+    return;
+  }
+
+  els.awardOrdersStatus.textContent = `我的奖励订单：共 ${state.awardOrders.length} 笔`;
+
+  for (const order of state.awardOrders) {
+    const item = document.createElement("li");
+    item.className = "gift-item order-item";
+
+    const header = document.createElement("header");
+    const title = document.createElement("strong");
+    title.textContent = order.target_personaname || order.target_steam_id;
+    const statusPill = document.createElement("span");
+    statusPill.className = `status-pill ${order.status}`;
+    statusPill.textContent = AWARD_ORDER_STATUS_LABELS[order.status] || order.status;
+    header.append(title, statusPill);
+
+    const detail = document.createElement("small");
+    const createdText = formatDateTime(order.created_at);
+    const priceText = order.free_mode
+      ? `免费（原价 ${formatCents(order.list_price_cents, order.currency)}）`
+      : formatCents(order.price_cents, order.currency);
+    detail.textContent =
+      `${priceText} · ${order.required_points} 点 · 服务账号 ${order.provider_nickname || order.provider_steam_id}` +
+      (createdText ? ` · ${createdText}` : "");
+    item.append(header, detail);
+
+    for (const award of order.items || []) {
+      const line = document.createElement("small");
+      line.className = award.status === "failed" ? "gift-error" : "award-order-item";
+      const label = award.title || `社区奖励 ${award.reactionid}`;
+      const status = AWARD_ITEM_STATUS_LABELS[award.status] || award.status;
+      line.textContent = `${label} · ${award.points_cost} 点 · ${status}` +
+        (award.error ? ` · ${ERROR_MESSAGES[award.error] || award.error}` : "");
+      item.appendChild(line);
+    }
+
+    if (order.error) {
+      const error = document.createElement("small");
+      error.className = "gift-error";
+      error.textContent = ERROR_MESSAGES[order.error] || order.error;
+      item.appendChild(error);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "friend-request-actions order-actions";
+    if (order.status === "pending_payment") {
+      const payButton = document.createElement("button");
+      payButton.className = "btn steam";
+      payButton.type = "button";
+      payButton.textContent = "支付";
+      payButton.addEventListener("click", () => {
+        void onPayAwardOrder(order, payButton);
+      });
+      const cancelButton = document.createElement("button");
+      cancelButton.className = "btn ghost";
+      cancelButton.type = "button";
+      cancelButton.textContent = "取消订单";
+      cancelButton.addEventListener("click", () => {
+        void onCancelAwardOrder(order, cancelButton);
+      });
+      actions.append(payButton, cancelButton);
+    } else if (["paid", "partially_delivered", "failed"].includes(order.status)) {
+      const retryButton = document.createElement("button");
+      retryButton.className = "btn steam";
+      retryButton.type = "button";
+      retryButton.textContent = "重试交付";
+      retryButton.addEventListener("click", () => {
+        void onRetryAwardOrder(order, retryButton);
+      });
+      actions.appendChild(retryButton);
+    }
+
+    if (actions.childElementCount) {
+      item.appendChild(actions);
+    }
+    els.awardOrdersList.appendChild(item);
+  }
+}
+
+async function loadAwardsOffer({ silent = false } = {}) {
+  if (!state.token || !state.steamAccount) {
+    return;
+  }
+
+  if (!silent) {
+    clearMessage();
+  }
+  setButtonBusy(els.awardsRefreshBtn, true, "查询中…");
+  els.awardsStatus.textContent = "正在查询社区奖励与服务账号 Steam 点数…";
+
+  try {
+    const data = await request("/steam/awards/offer", { token: state.token });
+    state.awardsOffer = data;
+    state.awardsOfferLoaded = true;
+    state.awardSelected = new Set((data.awards || []).map((award) => award.reactionid));
+    const firstSelectable = (data.providers || []).find((provider) => provider.selectable);
+    state.awardProviderId = firstSelectable ? firstSelectable.steam_id : null;
+    renderAwards();
+    if (!silent) {
+      showMessage(
+        `可赠送 ${data.awards.length} 个社区奖励，共需 ${data.total_points} 点。`,
+        "success",
+      );
+    }
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    state.awardsOffer = null;
+    state.awardsOfferLoaded = true;
+    state.awardSelected = new Set();
+    state.awardProviderId = null;
+    renderAwards();
+    els.awardsStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setButtonBusy(els.awardsRefreshBtn, false);
+  }
+}
+
+async function loadAwardOrders({ silent = false } = {}) {
+  if (!state.token) {
+    return;
+  }
+
+  try {
+    const orders = await request("/steam/awards/orders", { token: state.token });
+    state.awardOrders = Array.isArray(orders) ? orders : [];
+    state.awardOrdersLoaded = true;
+    renderAwardOrders();
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.awardOrdersStatus.textContent = error.message;
+    if (!silent) {
+      showMessage(error.message, "error");
+    }
+  }
+}
+
+async function onCreateAwardOrder() {
+  const offer = state.awardsOffer;
+  if (!offer || !state.awardProviderId) {
+    return;
+  }
+
+  const reactionids = selectedAwards().map((award) => award.reactionid);
+  if (!reactionids.length) {
+    showMessage("请至少选择一个社区奖励。", "error");
+    return;
+  }
+
+  clearMessage();
+  state.awardsBusy = true;
+  updateAwardOrderButton();
+  setButtonBusy(els.awardsOrderBtn, true, "下单中…");
+
+  try {
+    const order = await request("/steam/awards/orders", {
+      method: "POST",
+      token: state.token,
+      body: {
+        provider_steam_id: state.awardProviderId,
+        reactionids,
+      },
+    });
+    replaceAwardOrder(order);
+    if (order.status === "delivered") {
+      showMessage("社区奖励已全部赠送，可重新查询剩余奖励。", "success");
+    } else if (order.status === "pending_payment") {
+      showMessage("奖励订单已创建，请完成支付。", "success");
+    } else {
+      showMessage("订单已创建，但交付未完全成功，可在订单中重试。", "info");
+    }
+    await loadAwardsOffer({ silent: true });
+    await loadAwardOrders({ silent: true });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadAwardOrders({ silent: true });
+    await loadAwardsOffer({ silent: true });
+  } finally {
+    state.awardsBusy = false;
+    setButtonBusy(els.awardsOrderBtn, false);
+    updateAwardOrderButton();
+  }
+}
+
+function awardOrderActionError(error) {
+  if (error.status === 401) {
+    clearSession();
+    render();
+    showMessage("登录状态已失效，请重新登录。", "error");
+    return true;
+  }
+  return false;
+}
+
+async function onPayAwardOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "支付中…");
+  try {
+    const updated = await request(`/steam/awards/orders/${order.id}/pay`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceAwardOrder(updated);
+    showMessage(
+      updated.status === "delivered"
+        ? "支付成功，社区奖励已全部赠送。"
+        : "支付成功，交付尚未完全成功，可在订单中重试。",
+      updated.status === "delivered" ? "success" : "info",
+    );
+    await loadAwardsOffer({ silent: true });
+    await loadAwardOrders({ silent: true });
+  } catch (error) {
+    if (awardOrderActionError(error)) {
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadAwardOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onCancelAwardOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "取消中…");
+  try {
+    const updated = await request(`/steam/awards/orders/${order.id}/cancel`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceAwardOrder(updated);
+    showMessage("奖励订单已取消，占用的点数已释放。", "success");
+    await loadAwardsOffer({ silent: true });
+    await loadAwardOrders({ silent: true });
+  } catch (error) {
+    if (awardOrderActionError(error)) {
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadAwardOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+async function onRetryAwardOrder(order, button) {
+  clearMessage();
+  setButtonBusy(button, true, "交付中…");
+  try {
+    const updated = await request(`/steam/awards/orders/${order.id}/retry`, {
+      method: "POST",
+      token: state.token,
+    });
+    replaceAwardOrder(updated);
+    showMessage(
+      updated.status === "delivered"
+        ? "社区奖励已全部赠送。"
+        : "已重试交付，仍有未成功的奖励，可稍后再次重试。",
+      updated.status === "delivered" ? "success" : "info",
+    );
+    await loadAwardsOffer({ silent: true });
+    await loadAwardOrders({ silent: true });
+  } catch (error) {
+    if (awardOrderActionError(error)) {
+      return;
+    }
+    showMessage(error.message, "error");
+    await loadAwardOrders({ silent: true });
+  } finally {
+    setButtonBusy(button, false);
+  }
+}
+
+// --- 社区奖励定价管理（X-Admin-Token，token 只存 sessionStorage） ---
+
+function currentAdminToken() {
+  return (
+    els.awardsAdminToken.value.trim()
+    || sessionStorage.getItem(ADMIN_TOKEN_STORAGE_KEY)
+    || ""
+  );
+}
+
+function applyAdminPricing(pricing) {
+  state.adminPricing = pricing;
+  els.awardsFreeMode.checked = Boolean(pricing.free_mode);
+  els.awardsPrice.value = String(pricing.price_cents_per_1000_points);
+  els.awardsAdminStatus.textContent =
+    `当前定价：${pricing.free_mode ? "免费" : "收费"} · 每 1000 点 ${pricing.price_cents_per_1000_points} 分 · ${pricing.currency}`;
+}
+
+async function loadAwardPricingFromAdmin() {
+  const adminToken = currentAdminToken();
+  if (!adminToken) {
+    els.awardsAdminStatus.textContent = "请先填写管理 token。";
+    showMessage("请先填写管理 token。", "error");
+    return;
+  }
+
+  setButtonBusy(els.awardsAdminLoadBtn, true, "读取中…");
+  try {
+    const pricing = await request("/admin/awards/pricing", {
+      headers: { "X-Admin-Token": adminToken },
+    });
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, adminToken);
+    applyAdminPricing(pricing);
+    showMessage("已读取社区奖励定价。", "success");
+  } catch (error) {
+    els.awardsAdminStatus.textContent = error.message;
+    showMessage(error.message, "error");
+  } finally {
+    setButtonBusy(els.awardsAdminLoadBtn, false);
+  }
+}
+
+async function saveAwardPricing() {
+  const adminToken = currentAdminToken();
+  if (!adminToken) {
+    els.awardsAdminStatus.textContent = "请先填写管理 token。";
+    showMessage("请先填写管理 token。", "error");
+    return;
+  }
+
+  const priceValue = Number(els.awardsPrice.value);
+  if (!Number.isInteger(priceValue) || priceValue < 0) {
+    els.awardsAdminStatus.textContent = "每 1000 点价格必须是非负整数（单位：分）。";
+    showMessage("每 1000 点价格必须是非负整数（单位：分）。", "error");
+    return;
+  }
+
+  setButtonBusy(els.awardsAdminSaveBtn, true, "保存中…");
+  try {
+    const pricing = await request("/admin/awards/pricing", {
+      method: "PUT",
+      headers: { "X-Admin-Token": adminToken },
+      body: {
+        free_mode: els.awardsFreeMode.checked,
+        price_cents_per_1000_points: priceValue,
+        currency: "CNY",
+      },
+    });
+    sessionStorage.setItem(ADMIN_TOKEN_STORAGE_KEY, adminToken);
+    applyAdminPricing(pricing);
+    showMessage("社区奖励定价已保存，改价只影响新订单。", "success");
+  } catch (error) {
+    els.awardsAdminStatus.textContent = error.message;
+    showMessage(error.message, "error");
+  } finally {
+    setButtonBusy(els.awardsAdminSaveBtn, false);
+  }
+}
+
 function setGameButtonsBusy(busy) {
   for (const button of [els.gameSearchBtn, els.gameFeaturedBtn, els.gameCatalogBtn]) {
     button.disabled = busy;
@@ -1295,6 +1940,13 @@ function clearSession() {
   state.ordersLoaded = false;
   state.giftEligibility = null;
   state.giftEligibilityLoaded = false;
+  state.awardsOffer = null;
+  state.awardsOfferLoaded = false;
+  state.awardSelected = new Set();
+  state.awardProviderId = null;
+  state.awardOrders = [];
+  state.awardOrdersLoaded = false;
+  state.awardsBusy = false;
   els.steamInput.value = "";
   els.serviceFriendsList.replaceChildren();
   els.friendsList.replaceChildren();
@@ -1303,8 +1955,15 @@ function clearSession() {
   els.giftsList.replaceChildren();
   els.gameList.replaceChildren();
   els.ordersList.replaceChildren();
+  els.awardList.replaceChildren();
+  els.awardsProviders.replaceChildren();
+  els.awardOrdersList.replaceChildren();
+  els.awardsOffer.classList.add("hidden");
   els.gamePager.classList.add("hidden");
   els.ordersStatus.textContent = "我的订单：尚未加载。";
+  els.awardsStatus.textContent =
+    "查询当前绑定账号仍可获得的个人资料奖励，由服务账号赠送到该账号。";
+  els.awardOrdersStatus.textContent = "我的奖励订单：尚未加载。";
   els.shopStatus.textContent = "搜索 Steam 游戏或浏览游戏大全，支付后由服务账号赠送。";
   els.giftForm.reset();
   els.gameSearchForm.reset();
@@ -1328,6 +1987,10 @@ async function loadSteamBinding() {
       state.friendRequestLoaded = false;
       state.giftEligibility = null;
       state.giftEligibilityLoaded = false;
+      state.awardsOffer = null;
+      state.awardsOfferLoaded = false;
+      state.awardSelected = new Set();
+      state.awardProviderId = null;
     }
     renderSteam();
 
@@ -1340,6 +2003,7 @@ async function loadSteamBinding() {
         loadGiftEligibility({ silent: true }),
         loadOrders({ silent: true }),
         loadGames({ mode: "featured", silent: true }),
+        loadAwardOrders({ silent: true }),
       ]);
     }
   } catch (error) {
@@ -1766,6 +2430,7 @@ async function onBindSteam(event) {
     void loadOrders({ silent: true });
     void loadGames({ mode: "featured", silent: true });
     void loadGiftEligibility({ silent: true });
+    void loadAwardOrders({ silent: true });
     // 服务端的自动好友请求在响应后异步执行，稍后再读一次状态。
     void loadFriendRequest({ silent: true });
     setTimeout(() => {
@@ -1811,11 +2476,21 @@ async function onUnbindSteam() {
     state.ordersLoaded = false;
     state.giftEligibility = null;
     state.giftEligibilityLoaded = false;
+    state.awardsOffer = null;
+    state.awardsOfferLoaded = false;
+    state.awardSelected = new Set();
+    state.awardProviderId = null;
+    state.awardOrders = [];
+    state.awardOrdersLoaded = false;
     els.friendOptions.replaceChildren();
     els.giftOptions.replaceChildren();
     els.giftForm.reset();
     els.gameList.replaceChildren();
     els.ordersList.replaceChildren();
+    els.awardList.replaceChildren();
+    els.awardsProviders.replaceChildren();
+    els.awardOrdersList.replaceChildren();
+    els.awardsOffer.classList.add("hidden");
     els.gamePager.classList.add("hidden");
     renderSteam();
     showMessage("已解绑 Steam 账号。", "success");
@@ -1919,6 +2594,10 @@ function bindEvents() {
       page: state.gamesPage + 1,
     });
   });
+  els.awardsRefreshBtn.addEventListener("click", () => loadAwardsOffer());
+  els.awardsOrderBtn.addEventListener("click", onCreateAwardOrder);
+  els.awardsAdminLoadBtn.addEventListener("click", loadAwardPricingFromAdmin);
+  els.awardsAdminSaveBtn.addEventListener("click", saveAwardPricing);
   els.logoutBtn.addEventListener("click", onLogout);
 }
 

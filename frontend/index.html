@@ -226,6 +226,64 @@
         </div>
       </div>
 
+      <!-- 社区奖励：由服务账号用 Steam 点数赠送到当前绑定账号 -->
+      <div id="awards-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark award-mark" aria-hidden="true">AW</span>
+          <div class="user-meta">
+            <strong>Steam 社区奖励</strong>
+            <small id="awards-status">查询当前绑定账号仍可获得的个人资料奖励，由服务账号赠送到该账号。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <div class="friend-request-actions">
+            <button id="awards-refresh-btn" class="btn steam" type="button">查询可赠送奖励</button>
+          </div>
+          <div id="awards-offer" class="hidden">
+            <p id="awards-target" class="hint"></p>
+            <ul id="award-list" class="award-list" aria-live="polite"></ul>
+            <p id="awards-summary" class="hint"></p>
+            <p class="hint">社区奖励由 Steam 点数兑换且不可撤销；部分失败时可重试，但不会自动退款。</p>
+            <p id="awards-providers-status" class="hint"></p>
+            <ul id="awards-providers" class="award-providers" aria-live="polite"></ul>
+            <button id="awards-order-btn" class="btn steam" type="button" disabled>创建奖励订单</button>
+          </div>
+          <p id="award-orders-status" class="hint">我的奖励订单：尚未加载。</p>
+          <ul id="award-orders-list" class="gifts-list" aria-live="polite"></ul>
+        </div>
+      </div>
+
+      <!-- 社区奖励定价管理：独立 X-Admin-Token，token 只存 sessionStorage -->
+      <div id="awards-admin-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark admin-mark" aria-hidden="true">AD</span>
+          <div class="user-meta">
+            <strong>社区奖励定价管理</strong>
+            <small id="awards-admin-status">读取或保存免费开关与每 1000 点价格。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <label class="field" for="awards-admin-token">
+            <span>管理 token（X-Admin-Token）</span>
+            <input id="awards-admin-token" type="password" autocomplete="off"
+                   placeholder="服务器的 STEAM_ADMIN_TOKEN">
+          </label>
+          <div class="friend-request-actions">
+            <button id="awards-admin-load-btn" class="btn ghost" type="button">读取定价</button>
+            <button id="awards-admin-save-btn" class="btn steam" type="button">保存定价</button>
+          </div>
+          <label class="checkbox-field" for="awards-free-mode">
+            <input id="awards-free-mode" type="checkbox" checked>
+            <span>免费模式（测试期免单，订单实收 0 元）</span>
+          </label>
+          <label class="field" for="awards-price">
+            <span>每 1000 点价格（分）</span>
+            <input id="awards-price" type="number" min="0" step="1" value="100">
+          </label>
+          <p class="hint">管理 token 只保存在当前浏览器 sessionStorage，不会写入服务器；改价只影响新订单。</p>
+        </div>
+      </div>
+
       <button id="logout-btn" class="btn danger" type="button">退出登录</button>
     </section>
 

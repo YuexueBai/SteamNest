@@ -289,3 +289,167 @@ class PaymentCallbackIn(BaseModel):
     payment_reference: Annotated[
         str, StringConstraints(strip_whitespace=True, min_length=1, max_length=128)
     ]
+
+
+# --- Steam 社区奖励（需求 10） ---
+
+AwardReactionId = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=1,
+        max_length=32,
+        pattern=r"^\d+$",
+    ),
+]
+
+
+class AwardPricingOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    product_key: str
+    free_mode: bool
+    currency: str
+    price_cents_per_1000_points: int
+    updated_at: datetime
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class AwardPricingUpdate(BaseModel):
+    free_mode: bool | None = None
+    price_cents_per_1000_points: int | None = Field(default=None, ge=0)
+    currency: Literal["CNY"] | None = None
+
+
+class AwardProviderOut(BaseModel):
+    steam_id: str
+    nickname: str | None = None
+    # Cookie 失效或查询失败时点数相关字段为空。
+    points: int | None = None
+    reserved_points: int
+    available_points: int | None = None
+    selectable: bool
+    reason: Literal[
+        "ok",
+        "insufficient_points",
+        "target_is_provider",
+        "cookie_expired",
+        "points_unavailable",
+    ]
+
+
+class AwardOut(BaseModel):
+    reactionid: str
+    title: str | None = None
+    points_cost: int
+
+
+class AwardTargetOut(BaseModel):
+    steam_id: str
+    personaname: str | None = None
+    profile_public: bool
+
+
+class AwardOfferOut(BaseModel):
+    product_key: str
+    target: AwardTargetOut
+    obtained_reactionids: list[str]
+    awards: list[AwardOut]
+    total_points: int
+    # 兼容管理端定价结构；同时保留扁平字段方便前端直接使用。
+    pricing: AwardPricingOut
+    free_mode: bool
+    currency: str
+    price_cents_per_1000_points: int
+    list_price_cents: int
+    price_cents: int
+    price_formatted: str
+    list_price_formatted: str
+    providers: list[AwardProviderOut]
+
+
+class AwardOrderCreate(BaseModel):
+    provider_steam_id: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            min_length=17,
+            max_length=17,
+            pattern=r"^\d{17}$",
+        ),
+    ]
+    reactionids: list[AwardReactionId] = Field(min_length=1)
+
+
+class AwardOrderItemOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    reactionid: str
+    title: str | None = None
+    points_cost: int
+    status: Literal["pending", "sent", "failed"]
+    error: str | None = None
+    attempted_at: datetime | None = None
+    sent_at: datetime | None = None
+
+    @field_validator("attempted_at", "sent_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class AwardOrderOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    provider_steam_id: str
+    provider_nickname: str | None = None
+    target_steam_id: str
+    target_personaname: str | None = None
+    currency: str
+    price_cents: int
+    list_price_cents: int
+    price_formatted: str | None = None
+    required_points: int
+    free_mode: bool
+    status: Literal[
+        "pending_payment",
+        "paid",
+        "delivered",
+        "partially_delivered",
+        "failed",
+        "cancelled",
+    ]
+    points_before: int | None = None
+    points_after: int | None = None
+    payment_reference: str | None = None
+    error: str | None = None
+    created_at: datetime
+    updated_at: datetime
+    paid_at: datetime | None = None
+    delivered_at: datetime | None = None
+    expires_at: datetime | None = None
+    items: list[AwardOrderItemOut] = Field(default_factory=list)
+
+    @field_validator(
+        "created_at",
+        "updated_at",
+        "paid_at",
+        "delivered_at",
+        "expires_at",
+        mode="before",
+    )
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
