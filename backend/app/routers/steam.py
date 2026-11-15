@@ -21,7 +21,11 @@ import app.game_orders as game_orders
 import app.gift_eligibility as gift_eligibility
 import app.service_friends as service_friends
 import app.steam_service as steam_service
-from app.config import STEAM_PAYMENT_CALLBACK_SECRET, STEAM_PAYMENT_MODE
+from app.config import (
+    STEAM_COMMUNITY_BASE,
+    STEAM_PAYMENT_CALLBACK_SECRET,
+    STEAM_PAYMENT_MODE,
+)
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.features import require_feature
@@ -41,6 +45,7 @@ from app.schemas import (
     ServiceFriendOut,
     ServiceFriendRequestOut,
     SteamAccountOut,
+    SteamBindPreviewOut,
     SteamBindRequest,
     SteamBindingOut,
     SteamFriendOut,
@@ -54,6 +59,7 @@ from app.schemas import (
     SteamGiftInventoryItemOut,
     SteamGiftInventoryOut,
     SteamGiftOut,
+    SteamIdInput,
     SteamServiceFriendsOut,
 )
 from app.security import utc_now
@@ -93,6 +99,26 @@ def normalize_steam_id(raw: str) -> str:
 def _get_binding(db: Session, user_id: int) -> SteamAccount | None:
     # user_id 是主键，直接按主键取即可。
     return db.get(SteamAccount, user_id)
+
+
+def _safe_http_url(value: object) -> str | None:
+    """只接受 http(s) URL：昵称/头像/资料链接来自 Steam，仍按不可信输入处理。"""
+
+    if not isinstance(value, str):
+        return None
+    url = value.strip()
+    if url.startswith(("http://", "https://")):
+        return url
+    return None
+
+
+def _first_http_url(*values: object) -> str | None:
+    """按优先级返回第一个合法的 http(s) URL。"""
+
+    for value in values:
+        if (url := _safe_http_url(value)) is not None:
+            return url
+    return None
 
 
 def _require_binding(db: Session, user_id: int) -> SteamAccount:
@@ -256,6 +282,82 @@ def get_binding(
     return SteamBindingOut(
         bound=binding is not None,
         steam_account=SteamAccountOut.model_validate(binding) if binding is not None else None,
+    )
+
+
+@router.get("/binding/preview", response_model=SteamBindPreviewOut)
+def preview_steam_binding(
+    steam_id: SteamIdInput,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> SteamBindPreviewOut:
+    """绑定前的只读预览：读取 Steam 公开昵称与头像，供用户确认。
+
+    只调用 ISteamUser/GetPlayerSummaries/v2；不写库、不触发好友请求，
+    实际绑定仍由 POST /steam/binding 完成。
+    """
+
+    normalized = normalize_steam_id(steam_id)
+
+    if _get_binding(db, current_user.id) is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This account already has a bound Steam account",
+        )
+
+    owner = db.scalar(select(SteamAccount).where(SteamAccount.steam_id == normalized))
+    if owner is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="This Steam account is already bound to another account",
+        )
+
+    if not steam_service.steam_api_configured():
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Steam Web API is not configured; cannot verify the Steam account",
+        )
+
+    try:
+        summaries = steam_service.fetch_player_summaries([normalized])
+    except SteamServiceError as exc:
+        if exc.upstream_status in (401, 403):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Steam Web API rejected the account lookup; check STEAM_API_KEY",
+            ) from exc
+        if exc.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
+            raise HTTPException(
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+                detail="Unable to verify the Steam account with Steam right now; try again later",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="Unable to verify the Steam account with Steam right now; try again later",
+        ) from exc
+
+    player = summaries.get(normalized)
+    if not player:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Steam profile was not found",
+        )
+
+    avatar_url = _first_http_url(
+        player.get("avatarfull"),
+        player.get("avatarmedium"),
+        player.get("avatar"),
+    )
+    profile_url = _safe_http_url(player.get("profileurl")) or (
+        f"{STEAM_COMMUNITY_BASE}/profiles/{normalized}"
+    )
+    personaname = player.get("personaname")
+
+    return SteamBindPreviewOut(
+        steam_id=normalized,
+        personaname=str(personaname) if personaname else None,
+        avatar_url=avatar_url,
+        profile_url=profile_url,
     )
 
 
