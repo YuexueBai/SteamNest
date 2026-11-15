@@ -1,0 +1,241 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="SteamNest 账号注册、登录、Steam 绑定、好友与游戏赠送">
+  <title>SteamNest · 账号中心</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2224%22 fill=%22%2338bdf8%22/><text x=%2250%22 y=%2270%22 font-size=%2256%22 font-family=%22Arial%22 font-weight=%22bold%22 text-anchor=%22middle%22 fill=%22%230b1220%22>S</text></svg>">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="card">
+    <header class="brand">
+      <div class="logo" aria-hidden="true">SN</div>
+      <div>
+        <h1>SteamNest</h1>
+        <p class="subtitle">账号 · Steam 绑定 · 好友 · 游戏赠送</p>
+      </div>
+    </header>
+
+    <!-- 未登录：登录 / 注册 -->
+    <section id="guest-view">
+      <div class="tabs" role="tablist" aria-label="账号操作">
+        <button class="tab active" type="button" role="tab" id="login-tab" data-tab="login"
+                aria-selected="true" aria-controls="login-form">登录</button>
+        <button class="tab" type="button" role="tab" id="register-tab" data-tab="register"
+                aria-selected="false" aria-controls="register-form">注册</button>
+      </div>
+
+      <form id="login-form" class="panel" role="tabpanel" aria-labelledby="login-tab">
+        <label class="field" for="login-username">
+          <span>用户名</span>
+          <input id="login-username" name="username" type="text" autocomplete="username"
+                 minlength="3" maxlength="32" placeholder="请输入用户名" required>
+        </label>
+        <label class="field" for="login-password">
+          <span>密码</span>
+          <input id="login-password" name="password" type="password" autocomplete="current-password"
+                 minlength="8" maxlength="128" placeholder="请输入密码" required>
+        </label>
+        <button class="btn primary" type="submit">登 录</button>
+      </form>
+
+      <form id="register-form" class="panel hidden" role="tabpanel" aria-labelledby="register-tab">
+        <label class="field" for="register-username">
+          <span>用户名</span>
+          <input id="register-username" name="username" type="text" autocomplete="username"
+                 minlength="3" maxlength="32" pattern="[A-Za-z0-9_.\-]+"
+                 placeholder="3-32 位字母、数字、_ . -" required>
+        </label>
+        <label class="field" for="register-password">
+          <span>密码</span>
+          <input id="register-password" name="password" type="password" autocomplete="new-password"
+                 minlength="8" maxlength="128" placeholder="至少 8 位" required>
+        </label>
+        <label class="field" for="register-confirm">
+          <span>确认密码</span>
+          <input id="register-confirm" name="confirm" type="password" autocomplete="new-password"
+                 minlength="8" maxlength="128" placeholder="请再次输入密码" required>
+        </label>
+        <p class="hint">用户名 3-32 位，仅限字母、数字、下划线、点和短横线；密码至少 8 位。</p>
+        <button class="btn primary" type="submit">注 册</button>
+      </form>
+    </section>
+
+    <!-- 已登录：当前账号 / 退出 -->
+    <section id="user-view" class="hidden">
+      <p class="eyebrow">已登录</p>
+      <div class="user-badge">
+        <span id="user-avatar" class="avatar" aria-hidden="true">?</span>
+        <div class="user-meta">
+          <strong id="user-name">—</strong>
+          <small id="token-expiry">登录状态有效</small>
+        </div>
+      </div>
+
+      <!-- 每个账号最多绑定一个 Steam 账号 -->
+      <div class="steam-section">
+        <div class="steam-header">
+          <span class="steam-mark" aria-hidden="true">S</span>
+          <div class="user-meta">
+            <strong>Steam 账号</strong>
+            <small id="steam-status">正在检查绑定状态…</small>
+          </div>
+        </div>
+
+        <form id="steam-form" class="steam-body hidden">
+          <label class="field" for="steam-input">
+            <span>SteamID64 / 个人资料链接</span>
+            <input id="steam-input" name="steam_id" type="text" autocomplete="off"
+                   placeholder="例如 76561198000000000" required>
+          </label>
+          <p class="hint">支持 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式；每个账号仅可绑定一个 Steam 账号。</p>
+          <button id="steam-bind-btn" class="btn steam" type="submit">绑定 Steam 账号</button>
+        </form>
+
+        <div id="steam-bound" class="steam-body hidden">
+          <p class="steam-id">SteamID64：<code id="steam-id-value">—</code></p>
+          <p id="steam-bound-at" class="hint"></p>
+          <button id="steam-unbind-btn" class="btn danger" type="button">解绑 Steam 账号</button>
+        </div>
+      </div>
+
+      <!-- 服务账号好友请求：绑定后由服务账号主动发起，5 分钟未处理自动取消 -->
+      <div id="friend-request-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark request-mark" aria-hidden="true">RQ</span>
+          <div class="user-meta">
+            <strong>服务账号好友请求</strong>
+            <small id="friend-request-status">正在读取好友请求状态…</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <p id="friend-request-detail" class="hint"></p>
+          <div class="friend-request-actions">
+            <button id="friend-request-btn" class="btn steam" type="button">发起好友请求</button>
+            <button id="friend-request-refresh-btn" class="btn ghost hidden" type="button">刷新状态</button>
+            <button id="friend-request-cancel-btn" class="btn ghost hidden" type="button">取消请求</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 服务账号好友：读取长期缓存，并匹配已绑定的站点账号 -->
+      <div id="service-friends-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark service-mark" aria-hidden="true">SV</span>
+          <div class="user-meta">
+            <strong>服务账号好友</strong>
+            <small id="service-friends-status">读取服务账号好友长期缓存，并匹配已绑定的站点账号。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <ul id="service-friends-list" class="friends-list" aria-live="polite"></ul>
+          <button id="service-friends-load-btn" class="btn ghost" type="button">刷新服务账号好友</button>
+        </div>
+      </div>
+
+      <!-- Steam 好友：实时同步或读取本地缓存 -->
+      <div id="friends-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark friend-mark" aria-hidden="true">F</span>
+          <div class="user-meta">
+            <strong>Steam 好友</strong>
+            <small id="friends-status">尚未同步好友列表。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <ul id="friends-list" class="friends-list" aria-live="polite"></ul>
+          <button id="friends-refresh-btn" class="btn ghost" type="button">刷新好友列表</button>
+        </div>
+      </div>
+
+      <!-- 游戏赠送：从库存礼物副本中选择并发送给好友 -->
+      <div id="gifts-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark gift-mark" aria-hidden="true">G</span>
+          <div class="user-meta">
+            <strong>游戏赠送</strong>
+            <small id="gifts-status">把库存中的礼物副本发送给 Steam 好友。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <button id="gift-inventory-btn" class="btn ghost" type="button">加载礼物库存</button>
+          <form id="gift-form" class="gift-form">
+            <label class="field" for="gift-id">
+              <span>礼物 ID</span>
+              <input id="gift-id" name="gift_id" type="text" list="gift-options" autocomplete="off"
+                     placeholder="从库存选择，或填写 sendgift 链接中的数字" required>
+            </label>
+            <datalist id="gift-options"></datalist>
+            <label class="field" for="gift-recipient">
+              <span>收礼好友 SteamID64</span>
+              <input id="gift-recipient" name="recipient_steam_id" type="text" list="friend-options"
+                     autocomplete="off" placeholder="选择好友或输入 SteamID64" required>
+            </label>
+            <datalist id="friend-options"></datalist>
+            <label class="field" for="gift-message">
+              <span>礼物留言（可选）</span>
+              <input id="gift-message" name="message" type="text" maxlength="512"
+                     autocomplete="off" placeholder="祝对方游戏愉快">
+            </label>
+            <p class="hint">赠送需要服务器配置 Steam 商店会话；收礼人必须是绑定账号的 Steam 好友。</p>
+            <button id="gift-send-btn" class="btn steam" type="submit">赠送游戏</button>
+          </form>
+          <ul id="gifts-list" class="gifts-list" aria-live="polite"></ul>
+        </div>
+      </div>
+
+      <!-- 游戏商店：选择 Steam 游戏，支付后由已加好友的服务账号赠送 -->
+      <div id="shop-section" class="steam-section hidden">
+        <div class="steam-header">
+          <span class="steam-mark shop-mark" aria-hidden="true">ST</span>
+          <div class="user-meta">
+            <strong>游戏商店</strong>
+            <small id="shop-status">搜索 Steam 游戏或浏览游戏大全，支付后由服务账号赠送。</small>
+          </div>
+        </div>
+        <div class="steam-body">
+          <p id="gift-eligibility" class="hint gift-eligibility">赠送资格：正在检查…</p>
+          <form id="game-search-form" class="gift-form">
+            <label class="field" for="game-query">
+              <span>搜索游戏</span>
+              <input id="game-query" type="text" autocomplete="off"
+                     placeholder="输入游戏名称；留空则浏览 Steam 游戏大全">
+            </label>
+            <div class="friend-request-actions">
+              <button id="game-search-btn" class="btn steam" type="submit">搜索游戏</button>
+              <button id="game-featured-btn" class="btn ghost" type="button">推荐游戏</button>
+              <button id="game-catalog-btn" class="btn ghost" type="button">游戏大全</button>
+            </div>
+          </form>
+          <div id="game-pager" class="shop-pager hidden">
+            <button id="game-prev-btn" class="btn ghost" type="button">上一页</button>
+            <span id="game-page-label"></span>
+            <button id="game-next-btn" class="btn ghost" type="button">下一页</button>
+          </div>
+          <ul id="game-list" class="game-list" aria-live="polite"></ul>
+          <label class="field" for="order-message">
+            <span>赠送留言（可选）</span>
+            <input id="order-message" type="text" maxlength="512" autocomplete="off"
+                   placeholder="下单后随礼物一起发送">
+          </label>
+          <p class="hint">下单前会校验服务账号已与当前 Steam 账号成为好友并满足赠送资格（默认成为好友满 30 天），并锁定一份礼物库存；支付成功后由服务账号直接赠送。</p>
+          <p id="orders-status" class="hint">我的订单：尚未加载。</p>
+          <ul id="orders-list" class="gifts-list" aria-live="polite"></ul>
+        </div>
+      </div>
+
+      <button id="logout-btn" class="btn danger" type="button">退出登录</button>
+    </section>
+
+    <p id="message" class="message" role="status" aria-live="polite"></p>
+  </main>
+
+  <noscript>
+    <p class="noscript">该验收页面需要启用 JavaScript。</p>
+  </noscript>
+
+  <script src="app.js"></script>
+</body>
+</html>
