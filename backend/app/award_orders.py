@@ -7,7 +7,8 @@
 
 import logging
 import threading
-import time
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import timedelta
 
 from sqlalchemy import func, select
@@ -17,7 +18,8 @@ from sqlalchemy.orm import Session
 import app.award_service as award_service
 import app.steam_service as steam_service
 from app.config import (
-    STEAM_AWARD_DELIVERY_INTERVAL_SECONDS,
+    STEAM_AWARD_DELIVERY_CONCURRENCY,
+    STEAM_AWARD_DELIVERY_RETRIES,
     STEAM_AWARD_ORDER_HOLD_SECONDS,
 )
 from app.models import AwardOrder, AwardOrderItem, AwardPricing, SteamAccount
@@ -486,8 +488,74 @@ def _delivery_provider(order: AwardOrder) -> award_service.AwardProvider:
     return account
 
 
+def _delivery_attempt_limit() -> int:
+    return 1 + max(0, STEAM_AWARD_DELIVERY_RETRIES)
+
+
+def _run_delivery_pool(
+    account: "award_service.AwardProvider",
+    target_steam_id: str,
+    items: list[AwardOrderItem],
+    now,
+) -> tuple[int, int]:
+    """并发交付：最多 N 个 AddReaction 在飞，有空位就补下一个，失败项重试。
+
+    只有网络调用放在子线程，条目状态留在调用线程更新，避免 SQLAlchemy Session
+    跨线程使用。返回 (实际调用次数, 最终失败项数)。
+    """
+
+    if not items:
+        return 0, 0
+
+    limit = _delivery_attempt_limit()
+    workers = max(1, STEAM_AWARD_DELIVERY_CONCURRENCY)
+    attempts: dict[int, int] = {id(item): 0 for item in items}
+    pending = deque(items)
+    inflight: dict = {}
+    calls = 0
+
+    def _call(item: AwardOrderItem) -> str | None:
+        try:
+            award_service.add_reaction(account, target_steam_id, item.reactionid)
+            return None
+        except SteamServiceError as exc:
+            return exc.detail[:400]
+        except Exception as exc:  # noqa: BLE001 - 子线程异常也要落成失败项
+            return (str(exc)[:400] or "AddReaction failed")
+
+    with ThreadPoolExecutor(
+        max_workers=workers, thread_name_prefix="award-delivery"
+    ) as pool:
+        while pending or inflight:
+            while pending and len(inflight) < workers:
+                item = pending.popleft()
+                attempts[id(item)] += 1
+                calls += 1
+                item.attempted_at = now
+                inflight[pool.submit(_call, item)] = item
+
+            done, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
+            for future in done:
+                item = inflight.pop(future)
+                error = future.result()
+                if error is None:
+                    item.status = ITEM_PENDING
+                    item.error = None
+                    continue
+                if attempts[id(item)] < limit:
+                    pending.append(item)
+                    continue
+                item.status = ITEM_FAILED
+                item.error = (
+                    f"{error} (failed after {attempts[id(item)]} attempts)"
+                )[:500]
+
+    failed = sum(1 for item in items if item.status == ITEM_FAILED)
+    return calls, failed
+
+
 def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
-    """对账后逐项赠送，最后回查确认；交付失败记录在订单与条目上，不自动退款。"""
+    """对账后并发交付（默认 2 个在飞），失败项按配置重试；最终失败信息留在条目上。"""
 
     with _lock:
         if order.status == DELIVERED:
@@ -530,8 +598,10 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
                 item.sent_at = item.sent_at or now
         db.commit()
 
+        # 先按条目顺序预留点数：点数不够的项不发请求。并发下失败的尝试不消耗点数，
+        # 这里按预留保守计算，避免超卖。
         remaining_points = points_before
-        attempted_any = False
+        deliverable: list[AwardOrderItem] = []
         for item in order.items:
             if item.status == ITEM_SENT:
                 continue
@@ -540,21 +610,20 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
                 item.error = "The service account does not have enough Steam points"
                 item.attempted_at = now
                 continue
-            if attempted_any:
-                time.sleep(STEAM_AWARD_DELIVERY_INTERVAL_SECONDS)
-            attempted_any = True
-            item.attempted_at = now
-            try:
-                award_service.add_reaction(
-                    account, order.target_steam_id, item.reactionid
-                )
-                item.status = ITEM_PENDING
-                item.error = None
-                if remaining_points is not None:
-                    remaining_points -= item.points_cost
-            except SteamServiceError as exc:
-                item.status = ITEM_FAILED
-                item.error = exc.detail[:500]
+            deliverable.append(item)
+            if remaining_points is not None:
+                remaining_points -= item.points_cost
+
+        calls, failed = _run_delivery_pool(
+            account, order.target_steam_id, deliverable, now
+        )
+        logger.info(
+            "Award delivery order %s: %d items, %d AddReaction calls, %d failed",
+            order.id,
+            len(deliverable),
+            calls,
+            failed,
+        )
 
         # 交付后回查：只有确认出现的 reactionid 才标记 sent。
         try:
@@ -600,10 +669,17 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             order.error = None
         elif sent_count:
             order.status = PARTIALLY_DELIVERED
-            order.error = "Some community awards could not be delivered; retry to finish"
+            order.error = (
+                f"{item_count - sent_count} of {item_count} community awards could not "
+                f"be delivered (up to {_delivery_attempt_limit()} attempts each); "
+                "retry to resend or refund them"
+            )
         else:
             order.status = FAILED
-            order.error = order.error or "No community awards could be delivered"
+            order.error = (
+                f"All {item_count} community awards failed after up to "
+                f"{_delivery_attempt_limit()} attempts; retry to resend or refund them"
+            )
 
         db.commit()
         db.refresh(order)

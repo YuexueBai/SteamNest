@@ -224,9 +224,17 @@ price_cents = ceil(所选奖励总点数 × 每 1000 点价格（分）÷ 1000)
   通过 `X-Payment-Secret` 校验 `STEAM_PAYMENT_CALLBACK_SECRET`。
 
 订单状态：`pending_payment → paid → delivered / partially_delivered / failed`，
-`pending_payment → cancelled`。交付逐个调用 Steam Loyalty API 的 `AddReaction`，
-默认间隔 1.5 秒；交付前回查 `GetReactions` 对账，交付后再次回查，只有确认出现的
-`reactionid` 才标记 `sent`。`AddReaction` 不可撤销，失败不自动退款。
+`pending_payment → cancelled`。交付调用 Steam Loyalty API 的 `AddReaction`：
+
+- 并发 `STEAM_AWARD_DELIVERY_CONCURRENCY`（默认 2）个请求在飞，有空位立即补下一个，
+  不再按固定间隔 sleep；
+- 单项失败自动重试 `STEAM_AWARD_DELIVERY_RETRIES`（默认 3）次，错误信息带尝试次数；
+- 交付前回查 `GetReactions` 对账，交付后再次回查，只有确认出现的 `reactionid` 才标记
+  `sent`；
+- 最终未成功的条目保留 `failed` 状态、错误信息与尝试时间，用于后续补发
+  （`POST /steam/awards/orders/{id}/retry`）或按 `points_cost` 退费。
+
+`AddReaction` 不可撤销，失败不自动退款。
 
 服务账号配置（Cookie 只放服务器文件，禁止提交到仓库或写日志）：
 
@@ -238,8 +246,10 @@ STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
 # 可选；未配置账号文件时回退到 STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE
 STEAM_AWARD_POINTS_CACHE_TTL_SECONDS=60
 STEAM_AWARD_ORDER_HOLD_SECONDS=900
-STEAM_AWARD_DELIVERY_INTERVAL_SECONDS=1.5
+STEAM_AWARD_DELIVERY_CONCURRENCY=2
+STEAM_AWARD_DELIVERY_RETRIES=3
 STEAM_AWARD_REQUEST_TIMEOUT_SECONDS=30
+STEAM_AWARD_DELIVERY_INTERVAL_SECONDS=1.5   # 已弃用，仅为兼容旧配置保留
 ```
 
 定价管理（独立 `X-Admin-Token`，前端 token 只存 sessionStorage）：
