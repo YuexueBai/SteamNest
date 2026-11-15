@@ -33,6 +33,47 @@ class TokenOut(BaseModel):
     expires_at: datetime
 
 
+# --- 管理后台与功能开关（需求 9） ---
+
+
+class AdminOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    username: str
+
+
+class FeatureOut(BaseModel):
+    key: str
+    name: str
+    description: str
+    enabled: bool
+    updated_at: datetime | None = None
+    updated_by: str | None = None
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class FeatureListOut(BaseModel):
+    features: list[FeatureOut]
+
+
+class FeatureStatesOut(BaseModel):
+    """公开只读接口：key 到是否启用的映射。"""
+
+    features: dict[str, bool]
+
+
+class FeatureUpdateIn(BaseModel):
+    enabled: bool
+
+
 SteamIdInput = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
 
 

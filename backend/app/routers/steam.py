@@ -24,6 +24,7 @@ import app.steam_service as steam_service
 from app.config import STEAM_PAYMENT_CALLBACK_SECRET, STEAM_PAYMENT_MODE
 from app.database import get_db
 from app.dependencies import get_current_user
+from app.features import require_feature
 from app.models import (
     GameOrder,
     ServiceFriendRequest,
@@ -615,6 +616,7 @@ def create_steam_gift(
 @router.get("/games/featured", response_model=SteamGameListOut)
 def list_featured_games(
     current_user: User = Depends(get_current_user),
+    _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
     """Steam 商店热销/新品/特惠，作为游戏选择页的默认推荐。"""
@@ -643,6 +645,7 @@ def list_featured_games(
 @router.post("/games/sync", response_model=SteamGameCatalogSyncOut)
 def sync_game_catalog(
     current_user: User = Depends(get_current_user),
+    _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> SteamGameCatalogSyncOut:
     """强制把 Steam 全量应用目录同步到本地（游戏大全的数据来源）。"""
@@ -660,6 +663,7 @@ def list_games(
     page: int = 1,
     page_size: int = 20,
     current_user: User = Depends(get_current_user),
+    _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
     """选择游戏：带关键词时实时搜索商店；留空时分页浏览本地游戏大全。"""
@@ -735,6 +739,7 @@ def list_games(
 def get_game_detail(
     app_id: int,
     current_user: User = Depends(get_current_user),
+    _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> SteamGameDetailOut:
     """读取单个游戏的详情与实时价格，并缓存到本地目录。"""
@@ -768,6 +773,7 @@ def list_game_orders(
 def create_game_order(
     payload: GameOrderCreate,
     current_user: User = Depends(get_current_user),
+    _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> GameOrder:
     """选择游戏并创建待支付订单，同时锁定一份服务账号礼物副本。"""

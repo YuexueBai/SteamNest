@@ -24,6 +24,7 @@ const ERROR_MESSAGES = {
   "Username already exists": "用户名已存在，请更换一个。",
   "Incorrect username or password": "用户名或密码错误。",
   "Invalid or expired authentication token": "登录状态已失效，请重新登录。",
+  "Feature is disabled: game_shop": "游戏出售服务暂未开放。",
   "Invalid SteamID64": "SteamID64 无效：请输入 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式。",
   "This account already has a bound Steam account": "当前账号已绑定 Steam 账号，请先解绑。",
   "This Steam account is already bound to another account": "该 Steam 账号已被其他账号绑定。",
@@ -184,6 +185,7 @@ const els = {
   giftOptions: document.getElementById("gift-options"),
   friendOptions: document.getElementById("friend-options"),
   shopSection: document.getElementById("shop-section"),
+  shopSelling: document.getElementById("shop-selling"),
   shopStatus: document.getElementById("shop-status"),
   giftEligibility: document.getElementById("gift-eligibility"),
   gameSearchForm: document.getElementById("game-search-form"),
@@ -287,10 +289,17 @@ const CURRENCY_SYMBOLS = {
 
 const GAME_PAGE_SIZE = 20;
 
+// 付费服务开关的本地默认值；无法从 /features 确认时按关闭处理更安全。
+const FEATURE_DEFAULTS = {
+  game_shop: false,
+  community_rewards: false,
+};
+
 const state = {
   token: localStorage.getItem(STORAGE_KEYS.token),
   username: localStorage.getItem(STORAGE_KEYS.username) || "",
   expiresAt: localStorage.getItem(STORAGE_KEYS.expiresAt) || "",
+  features: { ...FEATURE_DEFAULTS },
   steamAccount: null,
   steamLoaded: false,
   friendRequest: null,
@@ -331,6 +340,30 @@ class ApiError extends Error {
     super(message);
     this.name = "ApiError";
     this.status = status;
+  }
+}
+
+function featureEnabled(key) {
+  const value = state.features[key];
+  return typeof value === "boolean" ? value : Boolean(FEATURE_DEFAULTS[key]);
+}
+
+async function loadFeatures() {
+  try {
+    const data = await request("/features");
+    const features =
+      data && typeof data.features === "object" && data.features !== null
+        ? data.features
+        : {};
+    state.features = { ...FEATURE_DEFAULTS };
+    for (const key of Object.keys(FEATURE_DEFAULTS)) {
+      if (typeof features[key] === "boolean") {
+        state.features[key] = features[key];
+      }
+    }
+  } catch {
+    // 无法确认开关时关闭付费服务是更安全的方向。
+    state.features = { ...FEATURE_DEFAULTS };
   }
 }
 
@@ -908,6 +941,17 @@ function renderGiftEligibility() {
 }
 
 function renderShop() {
+  // 游戏出售关闭时隐藏整个售卖区，但保留「我的订单」的查看与履约操作。
+  if (!featureEnabled("game_shop")) {
+    state.games = [];
+    els.shopSelling.classList.add("hidden");
+    els.gameList.replaceChildren();
+    els.gamePager.classList.add("hidden");
+    els.shopStatus.textContent = "游戏出售服务暂未开放。";
+    return;
+  }
+
+  els.shopSelling.classList.remove("hidden");
   els.gameList.replaceChildren();
 
   if (!state.gamesLoaded) {
@@ -1638,6 +1682,12 @@ function setGameButtonsBusy(busy) {
 
 async function loadGames({ mode = state.gamesMode, query = "", page = 1, silent = false } = {}) {
   if (!state.token || !state.steamAccount) {
+    return;
+  }
+
+  // 功能关闭时服务端会返回 403；前端直接短路，避免无意义请求与错误提示。
+  if (!featureEnabled("game_shop")) {
+    renderShop();
     return;
   }
 
@@ -2603,6 +2653,8 @@ function bindEvents() {
 
 async function init() {
   bindEvents();
+  // 功能开关决定是否渲染付费售卖界面，必须在首次渲染前读取。
+  await loadFeatures();
   render();
 
   if (state.token) {

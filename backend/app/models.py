@@ -313,6 +313,63 @@ class SteamGift(Base):
     user: Mapped[User] = relationship(back_populates="steam_gifts")
 
 
+class AdminUser(Base):
+    """管理后台账号（需求 9）；与站点 users 表完全独立，不提供注册入口。"""
+
+    __tablename__ = "admin_users"
+    __table_args__ = (UniqueConstraint("username", name="uq_admin_users_username"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    username: Mapped[str] = mapped_column(String(32), nullable=False)
+    password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+    token: Mapped["AdminToken | None"] = relationship(
+        back_populates="admin",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        uselist=False,
+    )
+
+
+class AdminToken(Base):
+    __tablename__ = "admin_tokens"
+
+    # admin_id 同时是主键和外键：一个管理员最多只有一个有效 Token。
+    admin_id: Mapped[int] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.current_timestamp(),
+    )
+
+    admin: Mapped[AdminUser] = relationship(back_populates="token")
+
+
+class FeatureFlag(Base):
+    """付费服务的上线开关（需求 9）；key 由代码中的 FEATURE_DEFINITIONS 固定。"""
+
+    __tablename__ = "feature_flags"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_by_admin_id: Mapped[int | None] = mapped_column(
+        ForeignKey("admin_users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
 class AwardPricing(Base):
     """社区奖励商品定价；固定只有一行（product_key=community_award_set）。"""
 
