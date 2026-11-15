@@ -79,10 +79,16 @@ STEAM_AWARD_POINTS_CACHE_TTL_SECONDS = float(
 )
 # 未支付奖励订单占用点数的保留时间。
 STEAM_AWARD_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_AWARD_ORDER_HOLD_SECONDS", "900"))
-# 逐项 AddReaction 之间的间隔，避免触发 Steam 风控。
+# 已弃用：并发交付不再按固定间隔 sleep，仅为兼容旧配置保留（正数校验仍在）。
 STEAM_AWARD_DELIVERY_INTERVAL_SECONDS = float(
     os.getenv("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS", "1.5")
 )
+# 交付并发：同时在进行的 AddReaction 数量，有空位就补下一个。
+STEAM_AWARD_DELIVERY_CONCURRENCY = int(
+    os.getenv("STEAM_AWARD_DELIVERY_CONCURRENCY", "2")
+)
+# 单项交付失败后的重试次数（不含首次尝试）。
+STEAM_AWARD_DELIVERY_RETRIES = int(os.getenv("STEAM_AWARD_DELIVERY_RETRIES", "3"))
 # Steam Loyalty 内部接口的单次请求超时。
 STEAM_AWARD_REQUEST_TIMEOUT_SECONDS = float(
     os.getenv("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS", "30")
@@ -126,6 +132,10 @@ if STEAM_AWARD_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_ORDER_HOLD_SECONDS must be greater than zero")
 if STEAM_AWARD_DELIVERY_INTERVAL_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS must be greater than zero")
+if STEAM_AWARD_DELIVERY_CONCURRENCY < 1:
+    raise ValueError("STEAM_AWARD_DELIVERY_CONCURRENCY must be at least 1")
+if STEAM_AWARD_DELIVERY_RETRIES < 0:
+    raise ValueError("STEAM_AWARD_DELIVERY_RETRIES must be zero or greater")
 if STEAM_AWARD_REQUEST_TIMEOUT_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS must be greater than zero")
 if STEAM_PAYMENT_MODE not in ("mock", "callback"):
