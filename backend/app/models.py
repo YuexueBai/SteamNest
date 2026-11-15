@@ -311,3 +311,91 @@ class SteamGift(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     user: Mapped[User] = relationship(back_populates="steam_gifts")
+
+
+class AwardPricing(Base):
+    """社区奖励商品定价；固定只有一行（product_key=community_award_set）。"""
+
+    __tablename__ = "award_pricing"
+
+    product_key: Mapped[str] = mapped_column(String(32), primary_key=True)
+    # 测试期默认免费：订单实收 0 元，但保留按定价计算的原价快照。
+    free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="CNY")
+    # 每 1000 Steam 点数对应的价格（分）；默认 100 分即 1 元。
+    price_cents_per_1000_points: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=100
+    )
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class AwardOrder(Base):
+    """Steam 社区奖励订单：按所选奖励点数计价，由服务账号逐项 AddReaction 交付。"""
+
+    __tablename__ = "award_orders"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    provider_steam_id: Mapped[str] = mapped_column(String(17), nullable=False, index=True)
+    provider_nickname: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 收礼人固定为下单时的绑定 SteamID 快照。
+    target_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
+    target_personaname: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="CNY")
+    # 实收金额与按定价计算的原价快照；改价不影响老订单。
+    price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    list_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    required_points: Mapped[int] = mapped_column(Integer, nullable=False)
+    free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+    # pending_payment / paid / delivered / partially_delivered / failed / cancelled
+    status: Mapped[str] = mapped_column(
+        String(24), nullable=False, default="pending_payment", index=True
+    )
+    points_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    points_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    delivered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    items: Mapped[list["AwardOrderItem"]] = relationship(
+        back_populates="order",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="AwardOrderItem.id",
+        lazy="selectin",
+    )
+
+
+class AwardOrderItem(Base):
+    """奖励订单中的单个社区奖励；只有回查确认出现后才标记 sent。"""
+
+    __tablename__ = "award_order_items"
+    __table_args__ = (
+        UniqueConstraint("order_id", "reactionid", name="uq_award_order_items_order_reaction"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_id: Mapped[int] = mapped_column(
+        ForeignKey("award_orders.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    )
+    reactionid: Mapped[str] = mapped_column(String(32), nullable=False)
+    title: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    points_cost: Mapped[int] = mapped_column(Integer, nullable=False)
+    # pending / sent / failed
+    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    order: Mapped[AwardOrder] = relationship(back_populates="items")

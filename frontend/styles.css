@@ -676,6 +676,114 @@ h1 {
   background: rgba(148, 163, 184, 0.15);
 }
 
+.status-pill.delivered {
+  color: var(--success);
+  background: rgba(74, 222, 128, 0.12);
+}
+
+.status-pill.partially_delivered {
+  color: #fbbf24;
+  background: rgba(251, 191, 36, 0.12);
+}
+
+.award-mark {
+  background: linear-gradient(135deg, #f59e0b, #ef4444);
+}
+
+.admin-mark {
+  background: linear-gradient(135deg, #94a3b8, #475569);
+}
+
+.award-list,
+.award-providers {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 260px;
+  margin: 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+
+.award-item,
+.award-provider {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(148, 163, 184, 0.07);
+}
+
+.award-provider.disabled {
+  opacity: 0.55;
+}
+
+.award-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  cursor: pointer;
+}
+
+.award-option input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
+.award-option > small {
+  flex: none;
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.award-title {
+  min-width: 0;
+  flex: 1;
+  overflow: hidden;
+  font-size: 0.82rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.award-provider-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.award-provider-meta strong {
+  overflow: hidden;
+  font-size: 0.84rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.award-provider-meta small {
+  font-size: 0.7rem;
+  color: var(--muted);
+}
+
+.award-order-item {
+  display: block;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-size: 0.82rem;
+  color: var(--muted);
+  cursor: pointer;
+}
+
+.checkbox-field input {
+  flex: none;
+  accent-color: var(--accent);
+}
+
 .message {
   min-height: 22px;
   margin: 18px 0 0;

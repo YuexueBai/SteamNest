@@ -1257,3 +1257,86 @@ def send_service_gift(
             "or STEAM_SERVICE_COOKIE"
         ),
     )
+
+
+# --- 社区奖励模块（需求 10）复用的公开助手 ---
+# 这些函数只是把已有的 urllib / Cookie 解析能力暴露给 award_service，
+# 不改变任何现有函数的行为。
+
+
+def browser_user_agent() -> str:
+    return _BROWSER_USER_AGENT
+
+
+def request_json_get(
+    url: str,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> object:
+    """公开的 JSON GET 助手；错误统一转换为 SteamServiceError。"""
+
+    return _get_json(url, params, headers=headers, timeout=timeout)
+
+
+def request_json_post(
+    url: str,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> object:
+    """公开的 JSON POST 助手：空 body + query 参数（Steam Loyalty 接口的调用方式）。"""
+
+    request_headers = {"Accept": "application/json", "User-Agent": _BROWSER_USER_AGENT}
+    if headers:
+        request_headers.update(headers)
+    request = Request(
+        _build_url(url, params),
+        data=b"",
+        headers=request_headers,
+        method="POST",
+    )
+    body, _ = _request(request, timeout=timeout)
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SteamServiceError("Steam returned an invalid JSON response", status_code=502) from exc
+
+
+def request_text_get(
+    url: str,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[str, str]:
+    """公开的文本 GET 助手，返回 (body, final_url)；用于解析商店 HTML。"""
+
+    request_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/json",
+        "User-Agent": _BROWSER_USER_AGENT,
+    }
+    if headers:
+        request_headers.update(headers)
+    request = Request(_build_url(url, params), headers=request_headers, method="GET")
+    body, final_url = _request(request, timeout=timeout)
+    return body.decode("utf-8", errors="replace"), final_url
+
+
+def normalize_cookie_text(raw: str) -> str:
+    """把原始 Cookie 串 / JSON / Netscape 文件统一成请求头。"""
+
+    return _normalize_cookie_text(raw)
+
+
+def parse_cookie_header(header: str) -> dict[str, str]:
+    return _parse_cookie_header(header)
+
+
+def read_cookie_file(path: str) -> str:
+    return _read_service_cookie_file(path)
+
+
+def service_cookie_header() -> str:
+    """现有服务账号 Cookie 请求头（未配置时抛出 503）。"""
+
+    return _service_cookie_header()
