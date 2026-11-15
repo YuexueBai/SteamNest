@@ -90,7 +90,7 @@
             <input id="steam-input" name="steam_id" type="text" autocomplete="off"
                    placeholder="例如 76561198000000000" required>
           </label>
-          <p class="hint">支持 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式；每个账号仅可绑定一个 Steam 账号。</p>
+          <p class="hint">支持 17 位 SteamID64、/profiles/ 个人资料链接或 STEAM_0 格式；绑定前会先展示该账号的 Steam 昵称与头像，确认后才会写入绑定。每个账号仅可绑定一个 Steam 账号。</p>
           <button id="steam-bind-btn" class="btn steam" type="submit">绑定 Steam 账号</button>
         </form>
 
@@ -98,6 +98,30 @@
           <p class="steam-id">SteamID64：<code id="steam-id-value">—</code></p>
           <p id="steam-bound-at" class="hint"></p>
           <button id="steam-unbind-btn" class="btn danger" type="button">解绑 Steam 账号</button>
+        </div>
+      </div>
+
+      <!-- 绑定前确认：展示 Steam 公开昵称与头像，确认后才调用 POST /steam/binding -->
+      <div id="steam-preview-modal" class="modal-overlay hidden" role="dialog" aria-modal="true"
+           aria-labelledby="steam-preview-title">
+        <div class="modal-card">
+          <button id="steam-preview-close" class="modal-close" type="button" aria-label="关闭">×</button>
+          <h2 id="steam-preview-title" class="modal-title">确认要绑定的 Steam 账号</h2>
+          <div class="modal-profile">
+            <span id="steam-preview-avatar" class="friend-avatar modal-avatar" aria-hidden="true">?</span>
+            <div class="modal-profile-meta">
+              <strong id="steam-preview-name">—</strong>
+              <small id="steam-preview-id"></small>
+            </div>
+          </div>
+          <a id="steam-preview-link" class="modal-profile-link" target="_blank"
+             rel="noopener noreferrer">在 Steam 中打开个人资料</a>
+          <p class="hint">请确认昵称与头像属于你的 Steam 账号；确认后才会写入绑定。</p>
+          <p id="steam-preview-error" class="hint modal-error" role="alert"></p>
+          <div class="modal-actions">
+            <button id="steam-preview-cancel" class="btn ghost" type="button">取消</button>
+            <button id="steam-preview-confirm" class="btn steam" type="button">确认绑定</button>
+          </div>
         </div>
       </div>
 

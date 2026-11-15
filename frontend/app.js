@@ -29,6 +29,12 @@ const ERROR_MESSAGES = {
   "This account already has a bound Steam account": "当前账号已绑定 Steam 账号，请先解绑。",
   "This Steam account is already bound to another account": "该 Steam 账号已被其他账号绑定。",
   "Steam account binding conflict": "绑定发生冲突，请刷新页面后重试。",
+  "Steam Web API is not configured; cannot verify the Steam account":
+    "服务器未配置 Steam Web API Key，暂时无法校验该 Steam 账号。",
+  "Steam Web API rejected the account lookup; check STEAM_API_KEY":
+    "Steam 拒绝了账号查询，请检查服务器上的 STEAM_API_KEY 是否有效。",
+  "Unable to verify the Steam account with Steam right now; try again later":
+    "暂时无法向 Steam 校验该账号，请稍后重试。",
   "Bind a Steam account first": "请先绑定 Steam 账号。",
   "STEAM_API_KEY is not configured": "服务器未配置 Steam Web API Key，暂时无法获取好友列表。",
   "Steam friend list is not accessible; check STEAM_API_KEY or make the profile and friend list public":
@@ -160,6 +166,15 @@ const els = {
   steamIdValue: document.getElementById("steam-id-value"),
   steamBoundAt: document.getElementById("steam-bound-at"),
   steamUnbindBtn: document.getElementById("steam-unbind-btn"),
+  steamPreviewModal: document.getElementById("steam-preview-modal"),
+  steamPreviewClose: document.getElementById("steam-preview-close"),
+  steamPreviewAvatar: document.getElementById("steam-preview-avatar"),
+  steamPreviewName: document.getElementById("steam-preview-name"),
+  steamPreviewId: document.getElementById("steam-preview-id"),
+  steamPreviewLink: document.getElementById("steam-preview-link"),
+  steamPreviewError: document.getElementById("steam-preview-error"),
+  steamPreviewCancel: document.getElementById("steam-preview-cancel"),
+  steamPreviewConfirm: document.getElementById("steam-preview-confirm"),
   friendRequestSection: document.getElementById("friend-request-section"),
   friendRequestStatus: document.getElementById("friend-request-status"),
   friendRequestDetail: document.getElementById("friend-request-detail"),
@@ -302,6 +317,7 @@ const state = {
   features: { ...FEATURE_DEFAULTS },
   steamAccount: null,
   steamLoaded: false,
+  steamPreview: null,
   friendRequest: null,
   friendRequestLoaded: false,
   serviceFriends: [],
@@ -537,6 +553,8 @@ function render() {
 }
 
 function renderSteam() {
+  // 确认弹窗只服务于一次绑定操作；状态刷新时关闭，避免展示过期资料。
+  closeSteamPreview();
   if (!state.steamLoaded) {
     els.steamStatus.textContent = "正在检查绑定状态…";
     els.steamForm.classList.add("hidden");
@@ -2017,6 +2035,7 @@ function clearSession() {
   els.shopStatus.textContent = "搜索 Steam 游戏或浏览游戏大全，支付后由服务账号赠送。";
   els.giftForm.reset();
   els.gameSearchForm.reset();
+  closeSteamPreview();
   Object.values(STORAGE_KEYS).forEach((key) => localStorage.removeItem(key));
 }
 
@@ -2448,6 +2467,54 @@ async function onLogout() {
   }
 }
 
+function isHttpUrl(value) {
+  return typeof value === "string" && /^https?:\/\//i.test(value);
+}
+
+function closeSteamPreview() {
+  state.steamPreview = null;
+  els.steamPreviewModal.classList.add("hidden");
+  els.steamPreviewError.textContent = "";
+}
+
+function dismissSteamPreview() {
+  // 绑定请求进行中时忽略取消/关闭：请求已经发出，用户此时关闭会产生误导。
+  if (els.steamPreviewConfirm.disabled) {
+    return;
+  }
+  closeSteamPreview();
+}
+
+function openSteamPreview(preview) {
+  state.steamPreview = preview;
+  els.steamPreviewError.textContent = "";
+
+  const name = preview.personaname || preview.steam_id;
+  // 昵称来自 Steam 用户，属于不可信输入：只通过 textContent 写入。
+  els.steamPreviewName.textContent = name;
+  els.steamPreviewId.textContent = `SteamID64：${preview.steam_id}`;
+
+  els.steamPreviewAvatar.replaceChildren();
+  if (isHttpUrl(preview.avatar_url)) {
+    const image = document.createElement("img");
+    image.src = preview.avatar_url.replace(/^http:/, "https:");
+    image.alt = "";
+    els.steamPreviewAvatar.appendChild(image);
+  } else {
+    // 头像缺失时用昵称或 SteamID 首字母占位，不阻断确认。
+    els.steamPreviewAvatar.textContent = name.slice(0, 1).toUpperCase();
+  }
+
+  if (isHttpUrl(preview.profile_url)) {
+    els.steamPreviewLink.href = preview.profile_url;
+  } else {
+    els.steamPreviewLink.removeAttribute("href");
+  }
+
+  els.steamPreviewModal.classList.remove("hidden");
+  els.steamPreviewConfirm.focus();
+}
+
 async function onBindSteam(event) {
   event.preventDefault();
   clearMessage();
@@ -2458,12 +2525,47 @@ async function onBindSteam(event) {
     return;
   }
 
-  setFormBusy(els.steamForm, true, "绑定中…");
+  // 第一步只做只读预览；拿到 Steam 昵称与头像后由用户确认，确认前不写库。
+  setFormBusy(els.steamForm, true, "查询中…");
+  try {
+    const preview = await request(
+      `/steam/binding/preview?steam_id=${encodeURIComponent(steamId)}`,
+      { token: state.token },
+    );
+    openSteamPreview(preview);
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+    } else {
+      // 400/404/409/5xx 都不弹窗、不写库，可直接修改输入后重试。
+      showMessage(error.message, "error");
+    }
+  } finally {
+    setFormBusy(els.steamForm, false);
+  }
+}
+
+async function onConfirmSteamBinding() {
+  const preview = state.steamPreview;
+  if (!preview) {
+    closeSteamPreview();
+    return;
+  }
+
+  clearMessage();
+  els.steamPreviewError.textContent = "";
+  setButtonBusy(els.steamPreviewConfirm, true, "绑定中…");
+  els.steamPreviewCancel.disabled = true;
+  els.steamPreviewClose.disabled = true;
+
   try {
     const account = await request("/steam/binding", {
       method: "POST",
       token: state.token,
-      body: { steam_id: steamId },
+      // 提交预览返回的归一化 SteamID64，保证展示与写库的是同一个账号。
+      body: { steam_id: preview.steam_id },
     });
     state.steamAccount = account;
     state.steamLoaded = true;
@@ -2472,6 +2574,7 @@ async function onBindSteam(event) {
     state.giftEligibility = null;
     state.giftEligibilityLoaded = false;
     els.steamInput.value = "";
+    closeSteamPreview();
     renderSteam();
     showMessage("Steam 账号绑定成功。", "success");
     // 好友同步可能较慢，不阻塞绑定按钮恢复。
@@ -2491,14 +2594,23 @@ async function onBindSteam(event) {
     }, 2000);
   } catch (error) {
     if (error.status === 401) {
+      closeSteamPreview();
       clearSession();
       render();
       showMessage("登录状态已失效，请重新登录。", "error");
-    } else {
+    } else if (error.status === 409) {
+      // 预览与确认之间绑定状态可能已变化：关闭弹窗并刷新真实绑定状态。
+      closeSteamPreview();
       showMessage(error.message, "error");
+      await loadSteamBinding();
+    } else {
+      // 其它失败留在弹窗内提示，用户可取消后修改输入或重试。
+      els.steamPreviewError.textContent = error.message;
     }
   } finally {
-    setFormBusy(els.steamForm, false);
+    setButtonBusy(els.steamPreviewConfirm, false);
+    els.steamPreviewCancel.disabled = false;
+    els.steamPreviewClose.disabled = false;
   }
 }
 
@@ -2613,6 +2725,20 @@ function bindEvents() {
   els.registerForm.addEventListener("submit", onRegister);
   els.steamForm.addEventListener("submit", onBindSteam);
   els.steamUnbindBtn.addEventListener("click", onUnbindSteam);
+  els.steamPreviewCancel.addEventListener("click", dismissSteamPreview);
+  els.steamPreviewClose.addEventListener("click", dismissSteamPreview);
+  els.steamPreviewConfirm.addEventListener("click", onConfirmSteamBinding);
+  // 点击遮罩只关闭弹窗；点击卡片内部不触发。
+  els.steamPreviewModal.addEventListener("click", (event) => {
+    if (event.target === els.steamPreviewModal) {
+      dismissSteamPreview();
+    }
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && !els.steamPreviewModal.classList.contains("hidden")) {
+      dismissSteamPreview();
+    }
+  });
   els.friendRequestBtn.addEventListener("click", onRequestFriend);
   els.friendRequestRefreshBtn.addEventListener("click", onRefreshFriendRequest);
   els.friendRequestCancelBtn.addEventListener("click", onCancelFriendRequest);

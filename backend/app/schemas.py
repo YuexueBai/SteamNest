@@ -93,6 +93,15 @@ class SteamBindingOut(BaseModel):
     steam_account: SteamAccountOut | None = None
 
 
+class SteamBindPreviewOut(BaseModel):
+    """绑定前的 Steam 公开资料预览；只用于前端确认，不落库。"""
+
+    steam_id: str
+    personaname: str | None = None
+    avatar_url: str | None = None
+    profile_url: str | None = None
+
+
 class SteamFriendOut(BaseModel):
     steam_id: str
     relationship: str = "friend"

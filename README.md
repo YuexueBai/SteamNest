@@ -10,8 +10,27 @@
 登录后可在账号中心绑定一个 Steam 账号（`/steam/binding`）：
 
 - `GET /steam/binding`：查询当前账号的绑定状态。
+- `GET /steam/binding/preview?steam_id=...`：绑定前的只读预览。需登录，参数与绑定接口相同，返回归一化后的 SteamID64 与 Steam 公开资料：`steam_id`（17 位 SteamID64）、`personaname`（昵称）、`avatar_url`（头像）、`profile_url`（资料页链接）。该接口不写库、不触发好友请求。
 - `POST /steam/binding`：绑定 Steam 账号，请求体为 `{"steam_id": "..."}`；支持 17 位 SteamID64、`steamcommunity.com/profiles/<SteamID64>` 个人资料链接、STEAM_0 或 `[U:1:...]` 格式。
 - `DELETE /steam/binding`：解绑当前账号的 Steam 账号。
+
+绑定流程为「预览 → 用户确认 → 写库」：前端先用 `GET /steam/binding/preview`
+读取该 SteamID 的公开昵称与头像，在弹窗中展示头像、昵称、完整 SteamID64 与资料链接；
+用户确认后才调用 `POST /steam/binding`（请求体使用预览返回的归一化 SteamID64）写入绑定，
+并继续执行原有的好友请求与各模块加载。取消、关闭弹窗不会产生任何写入。
+
+预览接口只调用 `ISteamUser/GetPlayerSummaries/v2`，需要服务端配置 `STEAM_API_KEY`，
+错误码如下：
+
+- `400`：SteamID 格式不正确（`Invalid SteamID64`）。
+- `404`：Steam 上不存在该账号（`Steam profile was not found`）。
+- `409`：当前账号已绑定，或该 Steam 账号已被其他账号绑定（文案与绑定接口一致）。
+- `502`：Steam 拒绝账号查询（检查 `STEAM_API_KEY`）或暂时无法校验（可重试）。
+- `503`：服务器未配置 `STEAM_API_KEY`，无法校验账号。
+- `504`：请求 Steam 超时（可重试）。
+
+预览阶段同样会提前做唯一性检查，抢在用户确认前返回 `409`；实际绑定仍由
+`POST /steam/binding` 与数据库唯一约束兜底。
 
 每个站点账号最多绑定一个 Steam 账号，同一个 Steam 账号也不能被多个站点账号绑定。
 
