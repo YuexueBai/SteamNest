@@ -1,0 +1,62 @@
+/* SteamNest 设计变量 —— 石墨冷黑 + 纸白按钮 + 余烬橙
+   层次全部靠明度阶，界面里不画 1px 边框。 */
+
+:root {
+  color-scheme: dark;
+
+  /* 石墨中性阶（来自 unslop Graphite ramp，按页面需要补了两档） */
+  --bg: #141415;
+  --band: #171718;
+  --surface: #19191b;
+  --surface-top: #1c1c1e;
+  --step-1: #0f0f10;   /* 下沉：输入框、荣誉格 */
+  --step-2: #232325;   /* 抬起：选中、次级按钮 */
+  --step-3: #2a2a2d;   /* 控件：复选框、头像底 */
+  --step-4: #333336;   /* 悬停 */
+
+  /* 文字三档 */
+  --text: #ededed;
+  --text-2: #a1a1a6;
+  --text-3: #85858b;
+
+  /* 主按钮：纸白 */
+  --paper: #ededed;
+  --paper-hover: #f7f7f7;
+  --paper-ink: #101011;
+
+  /* 唯一强调色：余烬橙 */
+  --accent: #e2603c;
+  --accent-ink: #1b1009;
+  --accent-soft: rgba(226, 96, 60, 0.14);
+
+  /* 语义色（降饱和，融进石墨） */
+  --danger: #e5484d;
+  --danger-text: #f0a3a6;
+  --danger-soft: rgba(229, 72, 77, 0.13);
+  --success: #4cc38a;
+  --success-soft: rgba(76, 195, 138, 0.12);
+  --warn: #c9a227;
+  --warn-soft: rgba(201, 162, 39, 0.14);
+
+  /* 形状 */
+  --r-card: 14px;
+  --r-ctl: 9px;
+  --r-tile: 10px;
+  --r-pill: 999px;
+
+  /* 动效：吸附过阻尼，点赞欠阻尼 */
+  --ease: cubic-bezier(0.2, 0.7, 0.2, 1);
+  --ease-like: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --t-fast: 140ms;
+  --t-base: 160ms;
+
+  /* 暗色字重整体 -40 */
+  --w-body: 380;
+  --w-medium: 460;
+  --w-strong: 520;
+
+  --font: "Inter", "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+    "HarmonyOS Sans SC", "Microsoft YaHei", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", "Cascadia Mono", "Roboto Mono", Consolas,
+    monospace;
+}
