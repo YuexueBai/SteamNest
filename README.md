@@ -4,6 +4,124 @@
 
 启动 FastAPI 后访问 <http://127.0.0.1:8000/>，即可在页面上完成账号注册、登录和退出验收。
 前端文件位于 `frontend/`（`index.html`、`app.js`、`styles.css`、`tokens.css`），由后端同源托管。
+使用 Docker Compose 部署时入口是 Nginx 的 <http://localhost:8080/>，详见下一节。
+
+## 容器化部署（Nginx / Redis / Kafka）
+
+仓库根目录提供 `docker-compose.yml`，一条命令启动完整栈：
+
+| 服务 | 镜像/构建 | 作用 |
+| --- | --- | --- |
+| `nginx` | `nginx:1.27-alpine` | 托管 `frontend/` 静态页面，反向代理 `/auth`、`/steam`、`/admin`、`/system`、`/docs` 到后端；宿主机默认 `http://localhost:8080` |
+| `backend` | `backend/Dockerfile` | FastAPI + uvicorn，仅内网 `8000`，不直接暴露 |
+| `worker` | 复用 backend 镜像 | Kafka 消费者，把事件汇总到 Redis |
+| `redis` | `redis:7.4-alpine` | Steam 外部接口短期缓存、Kafka 事件计数/去重/最近事件 |
+| `kafka` | `apache/kafka:3.9.1`（KRaft 单节点） | 领域事件总线 `steamnest.events`，失败消息 `steamnest.events.dlq` |
+| `kafka-init` | 复用 kafka 镜像 | 一次性创建 topic（3 分区 / DLQ 1 分区） |
+
+### 启动
+
+```bash
+cp .env.example .env    # 按需填写 Steam 密钥；不填也能启动，只是对应功能不可用
+docker compose up -d --build
+docker compose ps
+curl http://localhost:8080/health
+```
+
+访问入口：
+
+- 用户端：<http://localhost:8080/>
+- 管理后台：<http://localhost:8080/admin.html>
+- 基础设施状态：<http://localhost:8080/system/status>
+- API 文档：<http://localhost:8080/docs>
+
+端口被占用时在 `.env` 修改 `STEAMNEST_HTTP_PORT`（容器内仍是 80）。
+SQLite 数据位于 `steamnest-data` 卷（容器内 `/data/app.db`）；Redis / Kafka 分别使用
+`redis-data`、`kafka-data` 卷。
+
+### 常用运维命令
+
+```bash
+docker compose logs -f backend worker nginx
+docker compose exec backend python -m app.admin_cli create-admin admin
+docker compose restart nginx
+```
+
+Kafka：
+
+```bash
+docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic steamnest.events --from-beginning
+docker compose exec kafka /opt/kafka/bin/kafka-console-consumer.sh \
+  --bootstrap-server localhost:9092 --topic steamnest.events.dlq --from-beginning
+```
+
+Redis：
+
+```bash
+docker compose exec redis redis-cli HGETALL steamnest:events:counts
+docker compose exec redis redis-cli LRANGE steamnest:events:recent 0 4
+```
+
+管理员事件查询（先登录拿 Token）：
+
+```bash
+curl -s -X POST http://localhost:8080/admin/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"你的密码"}'
+curl -s "http://localhost:8080/admin/events?limit=20" \
+  -H "Authorization: Bearer <access_token>"
+```
+
+### 清理
+
+```bash
+docker compose down            # 停止并删除容器/网络，保留数据卷
+docker compose down -v         # 同时删除 SQLite / Redis / Kafka 数据卷
+docker compose down --rmi local
+```
+
+### Redis 与 Kafka 的用途
+
+- Redis：
+  - 缓存 Steam 商店推荐、关键词搜索与游戏详情（默认 60 秒，`REDIS_CACHE_TTL_SECONDS`）；
+    Redis 不可用时自动直连 Steam，接口行为不变。
+  - worker 用 Redis 做事件去重（`steamnest:events:seen:*`）、事件计数
+    （`steamnest:events:counts`）和最近事件列表（`steamnest:events:recent`）。
+- Kafka：API 写库成功后发布领域事件；Kafka 不可用时只写库，不影响接口返回。
+  - `user.registered` / `user.logged_in` / `user.logged_out`
+  - `steam.bound` / `steam.unbound`
+  - `friend_request.updated`
+  - `steam_gift.sent` / `steam_gift.failed`
+  - `game_order.created|paid|gifted|failed|cancelled`
+  - `award_order.created|paid|delivered|partially_delivered|failed|cancelled`
+  - `feature.updated`
+
+  worker 消费后写入 Redis；无法解析或处理失败的消息转发到 DLQ。
+
+事件信封：
+
+```json
+{"event_id":"...","event_type":"game_order.paid","version":1,
+ "occurred_at":"2026-11-21T08:00:00+00:00","source":"steamnest-api","payload":{...}}
+```
+
+### 不启动容器的本地开发
+
+不设置 `REDIS_URL` / `KAFKA_BOOTSTRAP_SERVERS` 时，Redis 缓存与 Kafka 事件发布自动关闭，
+仍可按原方式运行：
+
+```bash
+cd backend
+uvicorn app.main:app --reload
+```
+
+后端直接托管 `frontend/`，访问 <http://127.0.0.1:8000/>。
+
+> 说明：Compose 默认只暴露 Nginx 的 `8080`，backend / redis / kafka 不对宿主机开放。
+> 需要在宿主机调试 Kafka 时，可自行在 `docker-compose.yml` 增加 EXTERNAL listener 与
+> `ports` 映射，或直接使用上面的 `docker compose exec` 命令。
 
 ## Steam 账号绑定
 
@@ -232,15 +350,34 @@ price_cents = ceil(所选奖励总点数 × 每 1000 点价格（分）÷ 1000)
 
 - `GET /steam/awards/offer`：读取目标资料公开状态、已获得/剩余奖励、剩余总点数、
   定价以及每个启用服务账号的实时点数、已占用点数、可用点数、`selectable` 与 `reason`。
+  `awards` 只包含仍可赠送的奖励；`award_catalog` 返回完整个人资料奖励目录并带
+  `obtained` 标记，供前端奖励卡片灰显已获得的奖励。`target.avatar_url` 与
+  `providers[].avatar_url` 是 Steam 公开头像（未配置 Web API Key 或读取失败时为空）。
 - `POST /steam/awards/orders`：请求体为
   `{"provider_steam_id": "...", "reactionids": ["..."]}`；下单前复核绑定、服务账号、
   目标公开、奖励可用性、可用点数与未完成订单，返回 409 时不写订单。
+  服务账号的 `selectable` 按「全部剩余奖励」计算；只勾选部分奖励时，下单会按实际
+  所选点数再次校验，可用点数足够覆盖子集的账号仍可下单。
 - `GET /steam/awards/orders`：当前账号的奖励订单（最新在前）。
 - `POST /steam/awards/orders/{id}/pay`：`mock` 支付模式下确认付款。
 - `POST /steam/awards/orders/{id}/retry`：先对账并只重试 `pending` / `failed` 项。
 - `POST /steam/awards/orders/{id}/cancel`：取消未支付订单并释放点数占用。
 - `POST /steam/awards/orders/payment-callback`：`callback` 模式下的外部支付回调，
   通过 `X-Payment-Secret` 校验 `STEAM_PAYMENT_CALLBACK_SECRET`。
+
+### 赠送奖励卡片
+
+用户端「Steam 社区奖励」区域提供与 Steam 个人资料「送出奖励」弹窗一致的奖励卡片：
+
+- 卡片上方是服务账号选择，使用 Steam 原生圆形头像展示；头像不可用时回退为首字母，
+  并显示每个账号的可用点数，点数不足或 Cookie 失效的账号会给出原因。
+- 12 个社区奖励以 4 列卡片展示，包含官方奖励图标、名称与点数；hover 时尝试切换
+  Steam 的动态图标，已获得的奖励会灰显并打勾，不可再次选择。
+- 点击卡片可逐项选择/取消；默认全选仍可赠送的奖励。底部实时显示所选数量、所需点数、
+  价格与所选服务账号的可用点数，点数不足时会阻止继续。
+- 点击「继续」进入确认页，核对奖励、点数、价格与服务账号后点击「送出奖励」创建订单；
+  免费模式下立即交付并展示成功卡片，收费模式下订单进入待支付状态。
+
 
 订单状态：`pending_payment → paid → delivered / partially_delivered / failed`，
 `pending_payment → cancelled`。交付调用 Steam Loyalty API 的 `AddReaction`：
@@ -257,9 +394,14 @@ price_cents = ceil(所选奖励总点数 × 每 1000 点价格（分）÷ 1000)
 
 服务账号配置（Cookie 只放服务器文件，禁止提交到仓库或写日志）：
 
+本地直接 `uvicorn` 启动时，后端会自动读取仓库根目录的 `.env`（docker 部署走 compose 的
+`env_file`）。把 `backend/config_sample/ServiceAccount.json` 复制为仓库根目录的
+`serviceAccounts.json`（已被 `.gitignore` 忽略，只放本地）并填入账号，再在 `.env` 里指向它：
+
 ```bash
-# 参考脚本格式：[{nickname, steamid, cookie: [...]}] 或 AutoTrade 的 {steamid: [cookie...]}
-STEAM_AWARD_ACCOUNT_CONFIG=E:\secrets\award_accounts.json
+# 浏览器导出的 Cookie 数组：[{name, value, domain, ...}, ...]，也支持
+# [{nickname, steamid, cookie: [...]}] 或 AutoTrade 的 {steamid: [cookie...]}
+STEAM_AWARD_ACCOUNT_CONFIG=E:\projects2\SteamNest\serviceAccounts.json
 # 只启用指定 SteamID64（逗号分隔）；留空时启用配置文件中的全部账号
 STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
 # 可选；未配置账号文件时回退到 STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE
