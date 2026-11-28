@@ -220,11 +220,31 @@ const els = {
   awardsStatus: document.getElementById("awards-status"),
   awardsRefreshBtn: document.getElementById("awards-refresh-btn"),
   awardsOffer: document.getElementById("awards-offer"),
+  awardsEmpty: document.getElementById("awards-empty"),
+  awardProviderPicker: document.getElementById("award-provider-picker"),
   awardsTarget: document.getElementById("awards-target"),
-  awardList: document.getElementById("award-list"),
+  awardModal: document.getElementById("award-modal"),
+  awardModalClose: document.getElementById("award-modal-close"),
+  awardTargetLine: document.getElementById("award-target-line"),
+  awardModalError: document.getElementById("award-modal-error"),
+  awardCard: document.getElementById("award-card"),
+  awardCardGrid: document.getElementById("award-card-grid"),
+  awardProviderList: document.getElementById("award-provider-list"),
+  awardProviderHint: document.getElementById("award-provider-hint"),
+  awardBalanceValue: document.getElementById("award-balance-value"),
+  awardConfirmBalanceValue: document.getElementById("award-confirm-balance-value"),
+  awardConfirmPanel: document.getElementById("award-confirm-panel"),
+  awardConfirmArt: document.getElementById("award-confirm-art"),
+  awardConfirmText: document.getElementById("award-confirm-text"),
+  awardConfirmPrice: document.getElementById("award-confirm-price"),
+  awardConfirmError: document.getElementById("award-confirm-error"),
+  awardConfirmBack: document.getElementById("award-confirm-back"),
+  awardSubmitBtn: document.getElementById("award-submit-btn"),
+  awardSuccessPanel: document.getElementById("award-success-panel"),
+  awardSuccessArt: document.getElementById("award-success-art"),
+  awardSuccessDetail: document.getElementById("award-success-detail"),
+  awardSuccessClose: document.getElementById("award-success-close"),
   awardsSummary: document.getElementById("awards-summary"),
-  awardsProvidersStatus: document.getElementById("awards-providers-status"),
-  awardsProviders: document.getElementById("awards-providers"),
   awardsOrderBtn: document.getElementById("awards-order-btn"),
   awardOrdersStatus: document.getElementById("award-orders-status"),
   awardOrdersList: document.getElementById("award-orders-list"),
@@ -292,6 +312,22 @@ const AWARD_PROVIDER_REASON_LABELS = {
   points_unavailable: "无法读取服务账号点数",
 };
 
+// Steam 个人资料社区奖励的官方图标；hover 时尝试切换 animated 版本（与 Steam 弹窗一致）。
+const AWARD_IMAGE_BASE =
+  "https://store.steampowered.com/public/images/loyalty/reactions";
+const AWARD_IMAGE_FALLBACK =
+  "data:image/svg+xml," +
+  encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">' +
+      '<circle cx="40" cy="40" r="34" fill="#66c0f4" opacity=".25"/>' +
+      '<circle cx="40" cy="40" r="24" fill="#66c0f4" opacity=".35"/>' +
+      "</svg>",
+  );
+
+function awardImageUrl(reactionid, animated = false) {
+  return `${AWARD_IMAGE_BASE}/${animated ? "animated" : "still"}/${reactionid}.png`;
+}
+
 const ADMIN_TOKEN_STORAGE_KEY = "steamnest.adminToken";
 
 const CURRENCY_SYMBOLS = {
@@ -343,8 +379,10 @@ const state = {
   giftEligibilityLoaded: false,
   awardsOffer: null,
   awardsOfferLoaded: false,
+  awardsError: null,
   awardSelected: new Set(),
   awardProviderId: null,
+  awardStep: "select",
   awardOrders: [],
   awardOrdersLoaded: false,
   awardsBusy: false,
@@ -575,9 +613,16 @@ function renderSteam() {
   els.friendsSection.classList.toggle("hidden", !account);
   els.giftsSection.classList.toggle("hidden", !account);
   els.shopSection.classList.toggle("hidden", !account);
-  els.awardsSection.classList.toggle("hidden", !account);
+  // 荣誉页登录后即可查看；未绑定 Steam 时只禁用最终付费。
+  els.awardsSection.classList.remove("hidden");
 
   if (!account) {
+    state.awardsOffer = null;
+    state.awardsOfferLoaded = false;
+    state.awardSelected = new Set();
+    state.awardProviderId = null;
+    closeAwardModal();
+    updateAwardOrderButton();
     return;
   }
 
@@ -1163,27 +1208,108 @@ function formatCents(cents, currency) {
   return `${symbol}${((Number(cents) || 0) / 100).toFixed(2)}`;
 }
 
-function selectedAwards() {
+function awardCatalog() {
   const offer = state.awardsOffer;
   if (!offer) {
     return [];
   }
-  return offer.awards.filter((award) => state.awardSelected.has(award.reactionid));
+  // 新接口返回包含已获得奖励的完整目录；旧数据只返回仍可赠送的 awards。
+  if (Array.isArray(offer.award_catalog) && offer.award_catalog.length) {
+    return offer.award_catalog.map((award) => ({
+      ...award,
+      obtained: Boolean(award.obtained),
+    }));
+  }
+  return (offer.awards || []).map((award) => ({ ...award, obtained: false }));
+}
+
+function availableAwards() {
+  return awardCatalog().filter((award) => !award.obtained);
+}
+
+function selectedAwards() {
+  return availableAwards().filter((award) => state.awardSelected.has(award.reactionid));
+}
+
+function selectedAwardPoints() {
+  return selectedAwards().reduce((total, award) => total + (award.points_cost || 0), 0);
+}
+
+function currentAwardProvider() {
+  const offer = state.awardsOffer;
+  if (!offer) {
+    return null;
+  }
+  return offer.providers.find((item) => item.steam_id === state.awardProviderId) || null;
+}
+
+function awardProviderBlockReason(provider) {
+  if (!provider) {
+    return "请选择服务账号";
+  }
+  if (provider.points === null || provider.available_points === null) {
+    return AWARD_PROVIDER_REASON_LABELS[provider.reason] || "无法读取服务账号点数";
+  }
+  if (
+    provider.reason === "target_is_provider" ||
+    provider.reason === "cookie_expired" ||
+    provider.reason === "points_unavailable"
+  ) {
+    return AWARD_PROVIDER_REASON_LABELS[provider.reason] || provider.reason;
+  }
+  return null;
+}
+
+function awardProviderHardBlocked(provider) {
+  return Boolean(
+    provider
+      && (
+        provider.points === null
+        || provider.available_points === null
+        || provider.reason === "target_is_provider"
+        || provider.reason === "cookie_expired"
+        || provider.reason === "points_unavailable"
+      ),
+  );
+}
+
+function awardProviderAvailable(provider) {
+  return provider && provider.available_points !== null
+    ? Number(provider.available_points) || 0
+    : 0;
+}
+
+function awardPriceText(points, offer = state.awardsOffer) {
+  if (!offer) {
+    return "";
+  }
+  const listPrice = points > 0
+    ? Math.ceil((points * offer.price_cents_per_1000_points) / 1000)
+    : 0;
+  const actualPrice = offer.free_mode ? 0 : listPrice;
+  return offer.free_mode
+    ? `测试期免费（原价 ${formatCents(listPrice, offer.currency)}）`
+    : `实付 ${formatCents(actualPrice, offer.currency)}（原价 ${formatCents(listPrice, offer.currency)}）`;
+}
+
+function targetAwardName(offer) {
+  if (!offer) {
+    return "";
+  }
+  return offer.target.personaname || offer.target.steam_id;
 }
 
 function updateAwardOrderButton() {
   const offer = state.awardsOffer;
-  const provider = offer
-    ? offer.providers.find((item) => item.steam_id === state.awardProviderId)
-    : null;
+  const provider = currentAwardProvider();
+  const points = selectedAwardPoints();
+  const blocked = awardProviderBlockReason(provider);
+  const enoughPoints = Boolean(provider) && !blocked && awardProviderAvailable(provider) >= points;
   const disabled = Boolean(
-    state.awardsBusy
-      || !offer
-      || !provider
-      || !provider.selectable
-      || selectedAwards().length === 0,
+    state.awardsBusy || !offer || blocked || !provider || points <= 0 || !enoughPoints,
   );
   els.awardsOrderBtn.disabled = disabled;
+  els.awardsOrderBtn.textContent = state.awardsBusy ? "处理中…" : "继续";
 }
 
 function updateAwardsSummary() {
@@ -1194,110 +1320,385 @@ function updateAwardsSummary() {
   }
 
   const selected = selectedAwards();
-  const points = selected.reduce((total, award) => total + award.points_cost, 0);
-  const listPrice = points > 0
-    ? Math.ceil((points * offer.price_cents_per_1000_points) / 1000)
-    : 0;
-  const actualPrice = offer.free_mode ? 0 : listPrice;
-  const priceText = offer.free_mode
-    ? `测试期免费（原价 ${formatCents(listPrice, offer.currency)}）`
-    : `实付 ${formatCents(actualPrice, offer.currency)}（原价 ${formatCents(listPrice, offer.currency)}）`;
-  els.awardsSummary.textContent =
-    `已选 ${selected.length}/${offer.awards.length} 个奖励 · 需要 ${points} 点 · ${priceText}`;
+  const available = availableAwards();
+  const points = selectedAwardPoints();
+  const provider = currentAwardProvider();
+  const blocked = awardProviderBlockReason(provider);
+  const availablePoints = awardProviderAvailable(provider);
+  let line = `已选 ${selected.length}/${available.length} 个奖励 · 需要 ${points} 点 · ${awardPriceText(points, offer)}`;
+  if (blocked) {
+    line += ` · ${blocked}`;
+  } else if (provider && availablePoints < points) {
+    line += ` · 可用点数不足（差 ${points - availablePoints} 点）`;
+  }
+  els.awardsSummary.textContent = line;
+
+  const balanceText = provider && provider.available_points !== null
+    ? `${availablePoints.toLocaleString("zh-CN")} 点`
+    : "—";
+  els.awardBalanceValue.textContent = balanceText;
+  els.awardConfirmBalanceValue.textContent = balanceText;
+  els.awardProviderHint.textContent = provider
+    ? `${provider.nickname || provider.steam_id} · ${blocked || `可用 ${balanceText}`}`
+    : "选择点数来源";
+  updateAwardOrderButton();
 }
 
-function renderAwards() {
-  els.awardList.replaceChildren();
-  els.awardsProviders.replaceChildren();
+function updateAwardProviderSelectionStyles() {
+  for (const button of els.awardProviderList.querySelectorAll(".award-provider-option")) {
+    const selected = button.dataset.providerId === state.awardProviderId;
+    button.classList.toggle("selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+}
 
-  if (!state.awardsOfferLoaded) {
-    els.awardsOffer.classList.add("hidden");
-    els.awardsStatus.textContent =
-      "点击「查询可赠送奖励」读取当前绑定账号仍可获得的社区奖励。";
+function renderAwardProviders() {
+  els.awardProviderList.replaceChildren();
+  const offer = state.awardsOffer;
+  if (!offer) {
     return;
   }
 
+  for (const provider of offer.providers) {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "award-provider-option";
+    button.dataset.providerId = provider.steam_id;
+
+    const blocked = awardProviderBlockReason(provider);
+    const hardBlocked = awardProviderHardBlocked(provider);
+    button.disabled = hardBlocked;
+
+    const avatar = document.createElement("span");
+    avatar.className = "award-provider-avatar";
+    if (provider.avatar_url) {
+      const image = document.createElement("img");
+      image.src = provider.avatar_url;
+      image.alt = "";
+      image.loading = "lazy";
+      image.addEventListener("error", () => {
+        image.remove();
+        avatar.textContent = (provider.nickname || provider.steam_id).slice(0, 1).toUpperCase();
+      });
+      avatar.appendChild(image);
+    } else {
+      avatar.textContent = (provider.nickname || provider.steam_id).slice(0, 1).toUpperCase();
+    }
+
+    const name = document.createElement("span");
+    name.className = "award-provider-name";
+    name.textContent = provider.nickname || provider.steam_id;
+
+    const points = document.createElement("span");
+    points.className = "award-provider-points";
+    points.textContent = provider.points === null
+      ? "点数不可用"
+      : `可用 ${awardProviderAvailable(provider).toLocaleString("zh-CN")} 点`;
+
+    button.append(avatar, name, points);
+    button.title = blocked
+      ? `${provider.nickname || provider.steam_id}：${blocked}`
+      : `${provider.nickname || provider.steam_id}：${points.textContent}（已占用 ${provider.reserved_points} 点）`;
+    button.addEventListener("click", () => {
+      if (button.disabled) {
+        return;
+      }
+      state.awardProviderId = provider.steam_id;
+      updateAwardProviderSelectionStyles();
+      updateAwardsSummary();
+    });
+
+    item.appendChild(button);
+    els.awardProviderList.appendChild(item);
+  }
+
+  updateAwardProviderSelectionStyles();
+}
+
+function awardCoinNode() {
+  const coin = document.createElement("span");
+  coin.className = "award-card-coin";
+  coin.setAttribute("aria-hidden", "true");
+  coin.innerHTML =
+    '<svg viewBox="0 0 32 32" fill="none">' +
+    '<circle cx="16" cy="16" r="15" fill="#BDCCDB"></circle>' +
+    '<circle cx="16" cy="16" r="13.4" fill="#98A8B7"></circle>' +
+    '<circle cx="16" cy="16" r="10.4" fill="#5792C8"></circle>' +
+    '<circle cx="20.6" cy="13.9" r="4" fill="#BDCCDB"></circle>' +
+    "</svg>";
+  return coin;
+}
+
+function renderAwardCards() {
+  els.awardCardGrid.replaceChildren();
+  const catalog = awardCatalog();
+  if (!catalog.length) {
+    const empty = document.createElement("p");
+    empty.className = "award-card-empty";
+    empty.textContent = "没有可赠送的社区奖励。";
+    els.awardCardGrid.appendChild(empty);
+    return;
+  }
+
+  for (const award of catalog) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "award-card-item";
+    button.dataset.reactionId = award.reactionid;
+    button.setAttribute("role", "option");
+    button.setAttribute(
+      "aria-selected",
+      String(!award.obtained && state.awardSelected.has(award.reactionid)),
+    );
+    button.disabled = award.obtained;
+    if (award.obtained) {
+      button.classList.add("obtained");
+    } else if (state.awardSelected.has(award.reactionid)) {
+      button.classList.add("selected");
+    }
+
+    const art = document.createElement("span");
+    art.className = "award-card-art";
+    const image = document.createElement("img");
+    const stillImage = awardImageUrl(award.reactionid);
+    const animatedImage = awardImageUrl(award.reactionid, true);
+    image.src = stillImage;
+    image.alt = "";
+    image.loading = "lazy";
+    image.addEventListener("error", () => {
+      if (image.dataset.animated === "1") {
+        // 并非所有奖励都有动态图标；失败时退回静态图标。
+        image.dataset.animated = "0";
+        image.src = stillImage;
+        return;
+      }
+      image.src = AWARD_IMAGE_FALLBACK;
+    });
+    if (!award.obtained) {
+      // 与 Steam 弹窗一致：hover 时使用动态图标。
+      button.addEventListener("mouseenter", () => {
+        image.dataset.animated = "1";
+        image.src = animatedImage;
+      });
+      button.addEventListener("mouseleave", () => {
+        image.dataset.animated = "0";
+        image.src = stillImage;
+      });
+    }
+    art.appendChild(image);
+
+    const title = document.createElement("span");
+    title.className = "award-card-title";
+    title.textContent = award.title || `社区奖励 ${award.reactionid}`;
+
+    const cost = document.createElement("span");
+    cost.className = "award-card-cost";
+    cost.append(awardCoinNode(), document.createTextNode(String(award.points_cost ?? 0)));
+
+    const awardTitle = award.title || `社区奖励 ${award.reactionid}`;
+    button.setAttribute(
+      "aria-label",
+      `${awardTitle}，${award.points_cost ?? 0} 点${award.obtained ? "，已获得" : ""}`,
+    );
+
+    button.append(art, title, cost);
+
+    if (award.obtained) {
+      const badge = document.createElement("span");
+      badge.className = "award-card-obtained-badge";
+      badge.textContent = "已获得";
+      const check = document.createElement("span");
+      check.className = "award-card-check";
+      check.setAttribute("aria-hidden", "true");
+      check.innerHTML =
+        '<svg viewBox="0 0 24 24" fill="none"><path fill="currentColor" fill-rule="evenodd" clip-rule="evenodd" d="M12 24C18.627 24 24 18.627 24 12S18.627 0 12 0 0 5.373 0 12s5.373 12 12 12Zm-1.042-6.746 7.846-7.216-2.031-2.208-6.702 6.164-2.36-2.754-2.278 1.952 3.37 3.934c.265.309.644.497 1.05.521a1.53 1.53 0 0 0 1.105-.393Z"></path></svg>';
+      button.append(check, badge);
+    }
+
+    button.addEventListener("click", () => {
+      if (award.obtained) {
+        return;
+      }
+      if (state.awardSelected.has(award.reactionid)) {
+        state.awardSelected.delete(award.reactionid);
+      } else {
+        state.awardSelected.add(award.reactionid);
+      }
+      const selected = state.awardSelected.has(award.reactionid);
+      button.classList.toggle("selected", selected);
+      button.setAttribute("aria-selected", String(selected));
+      updateAwardsSummary();
+    });
+
+    els.awardCardGrid.appendChild(button);
+  }
+}
+
+function renderAwards() {
   const offer = state.awardsOffer;
-  if (!offer) {
-    els.awardsOffer.classList.add("hidden");
+
+  // 荣誉页本身始终可用：没有数据时展示空状态，只禁用最终赠送。
+  if (!state.awardsOfferLoaded || !offer) {
+    els.awardsOffer.classList.remove("hidden");
+    els.awardProviderPicker.classList.add("hidden");
+    els.awardCardGrid.classList.add("hidden");
+    els.awardsEmpty.classList.remove("hidden");
+    if (state.awardsError) {
+      els.awardsEmpty.textContent = state.awardsError;
+    } else if (state.steamAccount) {
+      els.awardsEmpty.textContent = "点击「查询可赠送荣誉」，读取这个账号还能收到的荣誉。";
+    } else {
+      els.awardsEmpty.textContent = "绑定 Steam 账号后，这里会显示可赠送的荣誉";
+    }
+    closeAwardModal();
+    if (!state.awardsOfferLoaded) {
+      els.awardsStatus.textContent =
+        "点击「查询可赠送荣誉」读取当前绑定账号仍可获得的社区荣誉。";
+    }
     return;
   }
 
   els.awardsOffer.classList.remove("hidden");
+  els.awardsEmpty.classList.add("hidden");
+  els.awardProviderPicker.classList.remove("hidden");
+  els.awardCardGrid.classList.remove("hidden");
   const targetName = offer.target.personaname
     ? `${offer.target.personaname}（${offer.target.steam_id}）`
     : offer.target.steam_id;
   els.awardsStatus.textContent = offer.free_mode
     ? `收礼账号：${targetName} · 测试期免费`
     : `收礼账号：${targetName}`;
+  const remaining = availableAwards().length;
   els.awardsTarget.textContent =
-    `收礼 SteamID64：${offer.target.steam_id} · 资料公开 · 剩余可赠 ${offer.awards.length} 个奖励`;
+    `收礼 SteamID64：${offer.target.steam_id} · 资料公开 · 剩余可赠 ${remaining} 个奖励`;
+  els.awardTargetLine.textContent =
+    `赠送给 ${targetAwardName(offer)}（${offer.target.steam_id}）· 剩余可赠 ${remaining} 个奖励`;
 
-  for (const award of offer.awards) {
-    const item = document.createElement("li");
-    item.className = "award-item";
-    const label = document.createElement("label");
-    label.className = "award-option";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.value = award.reactionid;
-    checkbox.checked = state.awardSelected.has(award.reactionid);
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) {
-        state.awardSelected.add(award.reactionid);
-      } else {
-        state.awardSelected.delete(award.reactionid);
-      }
-      updateAwardsSummary();
-      updateAwardOrderButton();
-    });
-    const title = document.createElement("span");
-    title.className = "award-title";
-    title.textContent = award.title || `社区奖励 ${award.reactionid}`;
-    const cost = document.createElement("small");
-    cost.textContent = `${award.points_cost} 点`;
-    label.append(checkbox, title, cost);
-    item.appendChild(label);
-    els.awardList.appendChild(item);
+  // 绑定状态或刷新后，确保当前服务账号仍然存在且可读取点数。
+  // 注意：insufficient_points 只表示不足以覆盖「全部」剩余奖励，
+  // 用户只勾选部分奖励时仍可选择该账号，由底部汇总提示差额。
+  const provider = currentAwardProvider();
+  if (!provider || awardProviderHardBlocked(provider)) {
+    const fallback = offer.providers.find((item) => !awardProviderHardBlocked(item))
+      || offer.providers[0]
+      || null;
+    state.awardProviderId = fallback ? fallback.steam_id : null;
   }
 
-  els.awardsProvidersStatus.textContent =
-    `服务账号（实时 Steam 点数，已占用 = 未完成订单中待交付/失败项）`;
-  for (const provider of offer.providers) {
-    const item = document.createElement("li");
-    item.className = `award-provider${provider.selectable ? "" : " disabled"}`;
-    const label = document.createElement("label");
-    label.className = "award-option";
-    const radio = document.createElement("input");
-    radio.type = "radio";
-    radio.name = "award-provider";
-    radio.value = provider.steam_id;
-    radio.disabled = !provider.selectable;
-    radio.checked = state.awardProviderId === provider.steam_id;
-    radio.addEventListener("change", () => {
-      state.awardProviderId = provider.steam_id;
-      updateAwardOrderButton();
-    });
-    const meta = document.createElement("span");
-    meta.className = "award-provider-meta";
-    const name = document.createElement("strong");
-    name.textContent = provider.nickname || provider.steam_id;
-    const detail = document.createElement("small");
-    const pointsText = provider.points === null
-      ? "点数不可用"
-      : `点数 ${provider.points} · 已占用 ${provider.reserved_points} · 可用 ${provider.available_points}`;
-    const reasonText = provider.reason === "ok"
-      ? ""
-      : ` · ${AWARD_PROVIDER_REASON_LABELS[provider.reason] || provider.reason}`;
-    detail.textContent = `${pointsText}${reasonText}`;
-    meta.append(name, detail);
-    label.append(radio, meta);
-    item.appendChild(label);
-    els.awardsProviders.appendChild(item);
-  }
-
+  renderAwardProviders();
+  renderAwardCards();
   updateAwardsSummary();
-  updateAwardOrderButton();
+}
+
+// 台账常驻页面，只有「确认」和「结果」两步需要弹层。
+function showAwardStep(step) {
+  state.awardStep = step;
+  els.awardConfirmPanel.classList.toggle("hidden", step !== "confirm");
+  els.awardSuccessPanel.classList.toggle("hidden", step !== "success");
+  els.awardModalError.textContent = "";
+
+  if (step === "select") {
+    if (els.awardModal.open) {
+      els.awardModal.close();
+    }
+    document.body.classList.remove("award-modal-open");
+    return;
+  }
+
+  if (!els.awardModal.open) {
+    els.awardModal.showModal();
+  }
+  document.body.classList.add("award-modal-open");
+}
+
+// 查询成功后不再弹层：直接展示台账。
+function openAwardModal() {
+  if (!state.awardsOffer) {
+    return;
+  }
+  els.awardConfirmError.textContent = "";
+  showAwardStep("select");
+}
+
+function closeAwardModal() {
+  if (els.awardModal.open) {
+    els.awardModal.close();
+  }
+  document.body.classList.remove("award-modal-open");
+  els.awardConfirmError.textContent = "";
+  els.awardModalError.textContent = "";
+  els.awardConfirmPanel.classList.add("hidden");
+  els.awardSuccessPanel.classList.add("hidden");
+  state.awardStep = "select";
+}
+
+function renderAwardConfirm() {
+  const offer = state.awardsOffer;
+  const provider = currentAwardProvider();
+  const selected = selectedAwards();
+  const points = selectedAwardPoints();
+  if (!offer || !provider || !selected.length) {
+    return;
+  }
+
+  els.awardConfirmArt.replaceChildren();
+  els.awardConfirmArt.classList.toggle("many", selected.length > 1);
+  for (const award of selected) {
+    const figure = document.createElement("figure");
+    const image = document.createElement("img");
+    image.src = awardImageUrl(award.reactionid);
+    image.alt = "";
+    image.addEventListener("error", () => {
+      image.src = AWARD_IMAGE_FALLBACK;
+    });
+    const caption = document.createElement("figcaption");
+    caption.textContent = award.title || `社区奖励 ${award.reactionid}`;
+    figure.append(image, caption);
+    els.awardConfirmArt.appendChild(figure);
+  }
+
+  const targetName = targetAwardName(offer);
+  if (selected.length === 1) {
+    const title = selected[0].title || `社区奖励 ${selected[0].reactionid}`;
+    els.awardConfirmText.textContent =
+      `请确认您想使用 ${points} 点为 ${targetName} 送出「${title}」奖励。`;
+  } else {
+    const titles = selected
+      .map((award) => award.title || `社区奖励 ${award.reactionid}`)
+      .join("、");
+    els.awardConfirmText.textContent =
+      `请确认您想使用 ${points} 点为 ${targetName} 送出 ${selected.length} 个奖励：${titles}。`;
+  }
+  els.awardConfirmPrice.textContent =
+    `${awardPriceText(points, offer)} · 服务账号 ${provider.nickname || provider.steam_id}`;
+  els.awardConfirmError.textContent = "";
+  updateAwardsSummary();
+}
+
+function renderAwardSuccess(order) {
+  const offer = state.awardsOffer;
+  const selected = selectedAwards();
+  els.awardSuccessArt.replaceChildren();
+  for (const award of selected) {
+    const image = document.createElement("img");
+    image.src = awardImageUrl(award.reactionid);
+    image.alt = award.title || `社区奖励 ${award.reactionid}`;
+    image.title = award.title || `社区奖励 ${award.reactionid}`;
+    image.addEventListener("error", () => {
+      image.src = AWARD_IMAGE_FALLBACK;
+    });
+    els.awardSuccessArt.appendChild(image);
+  }
+
+  const status = AWARD_ORDER_STATUS_LABELS[order.status] || order.status;
+  const targetName = offer ? targetAwardName(offer) : order.target_steam_id;
+  els.awardSuccessDetail.textContent =
+    `${targetName} · ${order.required_points} 点 · ${status}` +
+    (order.provider_nickname || order.provider_steam_id
+      ? ` · 服务账号 ${order.provider_nickname || order.provider_steam_id}`
+      : "");
+  showAwardStep("success");
 }
 
 function replaceAwardOrder(updated) {
@@ -1402,7 +1803,14 @@ function renderAwardOrders() {
 }
 
 async function loadAwardsOffer({ silent = false } = {}) {
-  if (!state.token || !state.steamAccount) {
+  if (!state.token) {
+    return;
+  }
+  // 未绑定 Steam 时没有收礼账号，查询只给出提示；界面的最终付费保持禁用。
+  if (!state.steamAccount) {
+    if (!silent) {
+      showMessage("请先绑定 Steam 账号。", "error");
+    }
     return;
   }
 
@@ -1416,15 +1824,37 @@ async function loadAwardsOffer({ silent = false } = {}) {
     const data = await request("/steam/awards/offer", { token: state.token });
     state.awardsOffer = data;
     state.awardsOfferLoaded = true;
-    state.awardSelected = new Set((data.awards || []).map((award) => award.reactionid));
-    const firstSelectable = (data.providers || []).find((provider) => provider.selectable);
-    state.awardProviderId = firstSelectable ? firstSelectable.steam_id : null;
+    state.awardsError = null;
+
+    const remaining = (data.awards || []).map((award) => award.reactionid);
+    if (silent && state.awardSelected.size) {
+      const kept = [...state.awardSelected].filter((id) => remaining.includes(id));
+      state.awardSelected = new Set(kept);
+    } else {
+      state.awardSelected = new Set(remaining);
+    }
+    if (!state.awardSelected.size) {
+      state.awardSelected = new Set(remaining);
+    }
+
+    const previousProvider = (data.providers || []).find(
+      (provider) => provider.steam_id === state.awardProviderId,
+    );
+    const fallbackProvider =
+      (previousProvider && !awardProviderHardBlocked(previousProvider) ? previousProvider : null)
+      || (data.providers || []).find((provider) => provider.selectable)
+      || (data.providers || []).find((provider) => !awardProviderHardBlocked(provider))
+      || (data.providers || [])[0]
+      || null;
+    state.awardProviderId = fallbackProvider ? fallbackProvider.steam_id : null;
+
     renderAwards();
     if (!silent) {
       showMessage(
         `可赠送 ${data.awards.length} 个社区奖励，共需 ${data.total_points} 点。`,
         "success",
       );
+      openAwardModal();
     }
   } catch (error) {
     if (error.status === 401) {
@@ -1433,8 +1863,14 @@ async function loadAwardsOffer({ silent = false } = {}) {
       showMessage("登录状态已失效，请重新登录。", "error");
       return;
     }
+    // 赠送成功后再次查询可能返回「已无剩余奖励」；保留成功卡片让用户确认结果。
+    if (silent && state.awardStep === "success") {
+      els.awardsStatus.textContent = error.message;
+      return;
+    }
     state.awardsOffer = null;
     state.awardsOfferLoaded = true;
+    state.awardsError = error.message;
     state.awardSelected = new Set();
     state.awardProviderId = null;
     renderAwards();
@@ -1444,6 +1880,79 @@ async function loadAwardsOffer({ silent = false } = {}) {
     }
   } finally {
     setButtonBusy(els.awardsRefreshBtn, false);
+  }
+}
+
+function openAwardConfirm() {
+  const provider = currentAwardProvider();
+  const blocked = awardProviderBlockReason(provider);
+  const points = selectedAwardPoints();
+  if (!provider || blocked || !points) {
+    return;
+  }
+  if (awardProviderAvailable(provider) < points) {
+    els.awardConfirmError.textContent = "所选服务账号的可用点数不足以支付所选奖励。";
+    return;
+  }
+  renderAwardConfirm();
+  showAwardStep("confirm");
+}
+
+async function onCreateAwardOrder() {
+  const offer = state.awardsOffer;
+  const provider = currentAwardProvider();
+  if (!offer || !provider) {
+    return;
+  }
+
+  const reactionids = selectedAwards().map((award) => award.reactionid);
+  if (!reactionids.length) {
+    els.awardConfirmError.textContent = "请至少选择一个社区奖励。";
+    return;
+  }
+
+  clearMessage();
+  state.awardsBusy = true;
+  els.awardConfirmError.textContent = "";
+  els.awardModalError.textContent = "";
+  updateAwardOrderButton();
+  setButtonBusy(els.awardSubmitBtn, true, "赠送中…");
+
+  try {
+    const order = await request("/steam/awards/orders", {
+      method: "POST",
+      token: state.token,
+      body: {
+        provider_steam_id: state.awardProviderId,
+        reactionids,
+      },
+    });
+    replaceAwardOrder(order);
+    renderAwardSuccess(order);
+    if (order.status === "delivered") {
+      showMessage("社区奖励已全部赠送，可重新查询剩余奖励。", "success");
+    } else if (order.status === "pending_payment") {
+      showMessage("奖励订单已创建，请完成支付。", "success");
+    } else {
+      showMessage("订单已创建，但交付未完全成功，可在订单中重试。", "info");
+    }
+    await loadAwardsOffer({ silent: true });
+    await loadAwardOrders({ silent: true });
+  } catch (error) {
+    if (error.status === 401) {
+      clearSession();
+      render();
+      showMessage("登录状态已失效，请重新登录。", "error");
+      return;
+    }
+    els.awardConfirmError.textContent = error.message;
+    els.awardModalError.textContent = error.message;
+    showMessage(error.message, "error");
+    await loadAwardOrders({ silent: true });
+  } finally {
+    state.awardsBusy = false;
+    setButtonBusy(els.awardSubmitBtn, false);
+    updateAwardOrderButton();
   }
 }
 
@@ -1468,59 +1977,6 @@ async function loadAwardOrders({ silent = false } = {}) {
     if (!silent) {
       showMessage(error.message, "error");
     }
-  }
-}
-
-async function onCreateAwardOrder() {
-  const offer = state.awardsOffer;
-  if (!offer || !state.awardProviderId) {
-    return;
-  }
-
-  const reactionids = selectedAwards().map((award) => award.reactionid);
-  if (!reactionids.length) {
-    showMessage("请至少选择一个社区奖励。", "error");
-    return;
-  }
-
-  clearMessage();
-  state.awardsBusy = true;
-  updateAwardOrderButton();
-  setButtonBusy(els.awardsOrderBtn, true, "下单中…");
-
-  try {
-    const order = await request("/steam/awards/orders", {
-      method: "POST",
-      token: state.token,
-      body: {
-        provider_steam_id: state.awardProviderId,
-        reactionids,
-      },
-    });
-    replaceAwardOrder(order);
-    if (order.status === "delivered") {
-      showMessage("社区奖励已全部赠送，可重新查询剩余奖励。", "success");
-    } else if (order.status === "pending_payment") {
-      showMessage("奖励订单已创建，请完成支付。", "success");
-    } else {
-      showMessage("订单已创建，但交付未完全成功，可在订单中重试。", "info");
-    }
-    await loadAwardsOffer({ silent: true });
-    await loadAwardOrders({ silent: true });
-  } catch (error) {
-    if (error.status === 401) {
-      clearSession();
-      render();
-      showMessage("登录状态已失效，请重新登录。", "error");
-      return;
-    }
-    showMessage(error.message, "error");
-    await loadAwardOrders({ silent: true });
-    await loadAwardsOffer({ silent: true });
-  } finally {
-    state.awardsBusy = false;
-    setButtonBusy(els.awardsOrderBtn, false);
-    updateAwardOrderButton();
   }
 }
 
@@ -2023,9 +2479,11 @@ function clearSession() {
   els.giftsList.replaceChildren();
   els.gameList.replaceChildren();
   els.ordersList.replaceChildren();
-  els.awardList.replaceChildren();
-  els.awardsProviders.replaceChildren();
+  els.awardCardGrid.replaceChildren();
+  els.awardProviderList.replaceChildren();
   els.awardOrdersList.replaceChildren();
+  closeAwardModal();
+  state.awardStep = "select";
   els.awardsOffer.classList.add("hidden");
   els.gamePager.classList.add("hidden");
   els.ordersStatus.textContent = "我的订单：尚未加载。";
@@ -2649,9 +3107,11 @@ async function onUnbindSteam() {
     els.giftForm.reset();
     els.gameList.replaceChildren();
     els.ordersList.replaceChildren();
-    els.awardList.replaceChildren();
-    els.awardsProviders.replaceChildren();
+    els.awardCardGrid.replaceChildren();
+    els.awardProviderList.replaceChildren();
     els.awardOrdersList.replaceChildren();
+    closeAwardModal();
+    state.awardStep = "select";
     els.awardsOffer.classList.add("hidden");
     els.gamePager.classList.add("hidden");
     renderSteam();
@@ -2771,7 +3231,23 @@ function bindEvents() {
     });
   });
   els.awardsRefreshBtn.addEventListener("click", () => loadAwardsOffer());
-  els.awardsOrderBtn.addEventListener("click", onCreateAwardOrder);
+  els.awardModalClose.addEventListener("click", closeAwardModal);
+  els.awardModal.addEventListener("click", (event) => {
+    // 原生 dialog 的 ::backdrop 点击事件以 dialog 本身为目标。
+    if (event.target === els.awardModal) {
+      closeAwardModal();
+    }
+  });
+  els.awardModal.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    closeAwardModal();
+  });
+  els.awardsOrderBtn.addEventListener("click", openAwardConfirm);
+  els.awardSubmitBtn.addEventListener("click", onCreateAwardOrder);
+  els.awardConfirmBack.addEventListener("click", () => {
+    showAwardStep("select");
+  });
+  els.awardSuccessClose.addEventListener("click", closeAwardModal);
   els.awardsAdminLoadBtn.addEventListener("click", loadAwardPricingFromAdmin);
   els.awardsAdminSaveBtn.addEventListener("click", saveAwardPricing);
   els.logoutBtn.addEventListener("click", onLogout);
@@ -2791,3 +3267,30 @@ async function init() {
 }
 
 init();
+
+
+// ===== 页面视图路由：服务 / 社区荣誉 / 游戏 / 好友 / 账号 各自成页 =====
+const VIEW_NAMES = ["hub", "awards", "shop", "friends", "account"];
+
+function currentViewName() {
+  const raw = (window.location.hash || "").replace(/^#\/?/, "").trim();
+  return VIEW_NAMES.includes(raw) ? raw : "hub";
+}
+
+function applyView() {
+  const name = currentViewName();
+  for (const el of document.querySelectorAll("#user-view .view")) {
+    el.classList.toggle("is-active", el.dataset.view === name);
+  }
+  for (const link of document.querySelectorAll(".nav-link[data-nav]")) {
+    link.classList.toggle("is-active", link.dataset.nav === name);
+  }
+  const heading = document.querySelector(
+    '.view[data-view="' + name + '"] .view-head h2',
+  );
+  document.title = "SteamNest · " + (heading ? heading.textContent : "账号中心");
+  window.scrollTo(0, 0);
+}
+
+window.addEventListener("hashchange", applyView);
+applyView();

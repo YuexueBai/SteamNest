@@ -1,0 +1,614 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SteamNest 登录页 · 样式稿（夜航）</title>
+<style>
+  :root{
+    --zoom: 0.5;
+
+    /* 冷石墨中性阶 */
+    --bg-0:#0d1115;
+    --bg-1:#101419;
+    --bg-2:#14191f;
+    --surface:#171d24;
+    --surface-2:#1b222a;
+    --field:#141a21;
+    --line:rgba(231,234,238,.09);
+    --line-strong:rgba(231,234,238,.17);
+
+    /* 三个文字角色 */
+    --text:#e7eaee;
+    --text-2:#9aa3ae;
+    --text-3:#838d99;
+
+    /* 唯一强调色 */
+    --accent:#1a9fff;
+    --accent-hover:#37acff;
+    --accent-ink:#04121f;
+    --accent-deep:#0f6bab;
+
+    --danger:#d9776f;
+
+    /* 凭证纸 */
+    --paper:#f1ede4;
+    --paper-ink:#211e19;
+    --paper-2:#6d675d;
+    --paper-line:rgba(33,30,25,.16);
+
+    --r-card:14px;
+    --r-ctl:8px;
+    --ease:cubic-bezier(.2,.6,.2,1);
+
+    --font:"Inter","Segoe UI","PingFang SC","HarmonyOS Sans SC","Microsoft YaHei",system-ui,sans-serif;
+    --mono:ui-monospace,"SF Mono","Cascadia Mono","Roboto Mono",Consolas,monospace;
+  }
+
+  *{box-sizing:border-box}
+  html,body{margin:0}
+  body{
+    background:#f4f4f2;color:#111827;
+    font-family:var(--font);
+    -webkit-font-smoothing:antialiased;
+  }
+  code{font:12px/1.5 var(--mono);background:#ececea;padding:1px 5px;border-radius:4px}
+
+  .page{max-width:1240px;margin:0 auto;padding:0 28px 96px}
+
+  /* 文档外壳 */
+  .nav{position:sticky;top:0;z-index:20;background:rgba(244,244,242,.94);border-bottom:1px solid #e2e2df;backdrop-filter:blur(8px)}
+  .nav-in{max-width:1240px;margin:0 auto;padding:10px 28px;display:flex;align-items:center;gap:16px}
+  .nav-tag{font:600 12px/1 var(--mono);letter-spacing:.06em;color:#4b5563}
+  .nav .sp{flex:1}
+  .zoombar{display:flex;align-items:center;gap:8px;font-size:12px;color:#6b7280}
+  .zoombar button{font:inherit;font-size:12px;padding:5px 11px;border:1px solid #d4d4d0;background:#fff;border-radius:999px;color:#4b5563;cursor:pointer}
+  .zoombar button.on{background:#111827;border-color:#111827;color:#fff}
+
+  .head{padding:44px 0 6px}
+  .kicker{font:500 12px/1 var(--mono);letter-spacing:.14em;color:#8b929a;text-transform:uppercase;margin:0 0 14px}
+  h1.doc{font-size:30px;line-height:1.3;margin:0 0 14px;letter-spacing:-.01em;font-weight:600}
+  .lead{font-size:15px;line-height:1.85;color:#374151;max-width:84ch;margin:0 0 10px}
+
+  .dir{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:14px;margin-top:26px}
+  .dir-item{background:#fff;border:1px solid #e6e6e2;border-radius:10px;padding:14px 16px}
+  .dir-item dt{font:600 11px/1 var(--mono);letter-spacing:.1em;color:#8b929a;margin:0 0 8px}
+  .dir-item dd{margin:0;font-size:13.5px;line-height:1.7;color:#374151}
+  .dir-item b{color:#111827;font-weight:600}
+
+  h2.sec{font-size:20px;margin:56px 0 6px;letter-spacing:-.01em;font-weight:600}
+  .sec-sub{font-size:13.5px;color:#6b7280;margin:0 0 18px;line-height:1.7}
+
+  .frame-cap{font:12px/1.4 var(--mono);color:#6b7280;margin:0 0 8px;display:flex;gap:10px;align-items:center}
+  .frame-cap .dot{width:7px;height:7px;border-radius:50%;background:#c9c9c4;flex:none}
+
+  /* ===== 屏幕 ===== */
+  .screen{
+    position:relative;width:1440px;height:900px;overflow:hidden;
+    color:var(--text);font-family:var(--font);
+    background:linear-gradient(180deg,#12171d 0%,#101419 58%,#0d1115 100%);
+    zoom:var(--zoom);
+  }
+
+  /* 左栏 */
+  .hero{position:absolute;left:96px;top:50%;translate:0 -50%;width:520px;animation:enter .5s var(--ease) both}
+  .brand{display:flex;align-items:center;gap:10px;margin-bottom:40px}
+  .brand svg{display:block}
+  .brand span{font-size:14px;font-weight:600;letter-spacing:.01em;color:var(--text)}
+
+  .hero h1{
+    margin:0 0 18px;font-size:42px;line-height:1.24;font-weight:500;
+    letter-spacing:-.012em;color:var(--text);
+  }
+  .hero .sub{margin:0 0 36px;max-width:452px;font-size:15px;line-height:1.78;color:var(--text-2)}
+
+  /* 赠礼凭证：整屏唯一的亮点 */
+  .receipt{
+    position:relative;width:356px;padding:18px 20px 16px;
+    background:var(--paper);color:var(--paper-ink);border-radius:10px;
+    box-shadow:0 1px 0 rgba(255,255,255,.35) inset,0 16px 34px rgba(0,0,0,.42);
+  }
+  .r-head{display:flex;align-items:baseline;justify-content:space-between;font-family:var(--mono);font-size:10.5px;letter-spacing:.06em;color:var(--paper-2)}
+  .r-rule{height:1px;background:var(--paper-line);margin:12px 0 4px}
+  .r-row{display:flex;align-items:baseline;justify-content:space-between;gap:16px;padding:8px 0;border-bottom:1px dashed var(--paper-line)}
+  .r-row:last-of-type{border-bottom:0}
+  .r-k{font-size:12px;color:var(--paper-2)}
+  .r-v{font-size:12.5px;font-weight:500;color:var(--paper-ink);font-variant-numeric:tabular-nums}
+  .r-v.mono{font-family:var(--mono);font-size:11.5px;letter-spacing:.01em}
+  .r-foot{display:flex;align-items:center;gap:7px;margin-top:12px;font-size:11px;color:var(--paper-2)}
+  .r-foot .dot{width:6px;height:6px;border-radius:50%;background:var(--accent-deep);flex:none}
+  .r-state{margin-left:auto;font-size:11px;font-weight:500;color:var(--paper-ink)}
+  .stamp{
+    position:absolute;right:16px;bottom:52px;transform:rotate(-7deg);
+    font-size:10.5px;font-weight:600;letter-spacing:.14em;color:var(--accent-deep);
+    border:1.5px solid var(--accent-deep);border-radius:4px;padding:3px 7px;opacity:.82;
+  }
+
+  /* 账号卡 */
+  .card{
+    width:440px;padding:40px;border-radius:var(--r-card);
+    background:linear-gradient(180deg,#181e25 0%,#161c23 100%);
+    border:1px solid var(--line);
+    box-shadow:0 22px 56px rgba(0,0,0,.46);
+    animation:enter .5s var(--ease) .06s both;
+  }
+  .screen .card{position:absolute;left:880px;top:50%;translate:0 -50%}
+  .card h2{margin:0 0 6px;font-size:19px;line-height:1.35;font-weight:500;letter-spacing:-.005em;color:var(--text)}
+  .card .card-sub{margin:0 0 24px;font-size:12.5px;line-height:1.6;color:var(--text-3)}
+
+  .tabs{display:flex;border-bottom:1px solid var(--line);margin-bottom:24px}
+  .tab{
+    position:relative;flex:1;height:44px;padding:0;background:none;border:0;
+    font:inherit;font-size:14px;font-weight:500;color:var(--text-3);cursor:pointer;
+    transition:color 140ms var(--ease);
+  }
+  .tab:hover{color:var(--text-2)}
+  .tab.is-on{color:var(--text)}
+  .tab.is-on::after{content:"";position:absolute;left:0;right:0;bottom:-1px;height:2px;background:var(--accent);border-radius:1px}
+
+  .field{display:block;margin:0 0 18px}
+  .field .lbl{display:block;margin-bottom:8px;font-size:12px;font-weight:500;color:var(--text-2)}
+  .input-wrap{position:relative;display:block}
+  .input{
+    width:100%;height:44px;padding:0 12px;
+    background:var(--field);color:var(--text);
+    border:1px solid var(--line);border-radius:var(--r-ctl);
+    font:inherit;font-size:14px;
+    transition:border-color 140ms var(--ease),box-shadow 140ms var(--ease),background-color 140ms var(--ease);
+  }
+  .input::placeholder{color:var(--text-3)}
+  .input:hover{border-color:var(--line-strong)}
+  .input:focus{outline:none;border-color:var(--accent);background:#111820;box-shadow:0 0 0 3px rgba(26,159,255,.18)}
+  .input.has-pw{padding-right:44px}
+  .eye{
+    position:absolute;right:8px;top:50%;transform:translateY(-50%);
+    width:28px;height:28px;display:grid;place-items:center;
+    background:none;border:0;border-radius:6px;color:var(--text-3);cursor:pointer;
+    transition:color 140ms var(--ease),background-color 140ms var(--ease);
+  }
+  .eye:hover{color:var(--text-2);background:rgba(231,234,238,.05)}
+  .eye:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+  .check{display:flex;align-items:center;gap:9px;margin:-2px 0 18px;font-size:12.5px;color:var(--text-2);cursor:pointer;user-select:none}
+  .check input{
+    appearance:none;-webkit-appearance:none;margin:0;flex:none;
+    width:16px;height:16px;border:1px solid var(--line-strong);border-radius:4px;
+    position:relative;cursor:pointer;
+    transition:background-color 140ms var(--ease),border-color 140ms var(--ease);
+  }
+  .check input:hover{border-color:rgba(231,234,238,.3)}
+  .check input:checked{background:var(--accent);border-color:var(--accent)}
+  .check input:checked::after{
+    content:"";position:absolute;left:4.5px;top:1px;width:4px;height:8px;
+    border-right:2px solid var(--accent-ink);border-bottom:2px solid var(--accent-ink);
+    transform:rotate(42deg);
+  }
+  .check input:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+  /* 错误位：常驻 44，空时不可见，出错不撑高 */
+  .alert-slot{height:44px;margin-bottom:16px;display:flex;align-items:center;gap:8px;padding:0 12px;border-radius:var(--r-ctl);font-size:12px;line-height:1.4}
+  .alert-slot.is-empty{visibility:hidden}
+  .alert-slot.is-error{border:1px solid rgba(217,119,111,.42);background:rgba(217,119,111,.09);color:var(--danger)}
+  .alert-slot .mark{width:6px;height:6px;border-radius:50%;background:currentColor;flex:none}
+
+  .btn{
+    width:100%;height:48px;border:0;border-radius:var(--r-ctl);
+    background:var(--accent);color:var(--accent-ink);
+    font:inherit;font-size:15px;font-weight:500;letter-spacing:.02em;cursor:pointer;
+    transition:background-color 140ms var(--ease),transform 120ms var(--ease);
+  }
+  .btn:hover{background:var(--accent-hover)}
+  .btn:active{transform:translateY(1px)}
+  .btn:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+  .btn[disabled]{cursor:progress;background:#1c3a52;color:#9fc9e6}
+
+  .switch-line{margin:18px 0 0;text-align:center;font-size:12.5px;color:var(--text-3)}
+  .switch-line .link{
+    color:var(--text);text-decoration:none;border-bottom:1px solid var(--line-strong);
+    padding-bottom:1px;transition:border-color 140ms var(--ease),color 140ms var(--ease);
+  }
+  .switch-line .link:hover{color:#fff;border-color:var(--text-2)}
+  .legal{margin:14px 0 0;text-align:center;font-size:11px;line-height:1.6;color:var(--text-3)}
+  .hint-line{margin:-4px 0 14px;font-size:11px;line-height:1.55;color:var(--text-3)}
+
+  @keyframes enter{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+
+  /* ===== 状态细节 ===== */
+  .states{display:grid;gap:28px;margin-top:10px}
+  .state-item{display:grid;grid-template-columns:440px 1fr;gap:28px;align-items:start}
+  .state-note{font-size:13px;line-height:1.8;color:#4b5563;padding-top:8px}
+  .state-note b{display:block;font-size:13.5px;color:#111827;font-weight:600;margin-bottom:6px}
+  .state-item .card{animation:none;width:440px}
+
+  /* ===== 规格 ===== */
+  .tokens{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:18px;margin-top:10px}
+  .tok{background:#fff;border:1px solid #e6e6e2;border-radius:10px;padding:16px 18px}
+  .tok h3{font:600 11px/1 var(--mono);letter-spacing:.1em;color:#8b929a;margin:0 0 14px}
+  .sw{display:flex;align-items:center;gap:10px;margin-bottom:9px;font-size:12.5px;color:#374151}
+  .sw i{width:22px;height:22px;border-radius:5px;flex:none;border:1px solid rgba(0,0,0,.08)}
+  .sw code{margin-left:auto;font-size:11.5px;background:#f3f3f1;color:#6b7280}
+  .kv{width:100%;border-collapse:collapse;font-size:12.5px}
+  .kv td{padding:5px 0;border-bottom:1px dotted #ededea;vertical-align:top;line-height:1.6}
+  .kv tr:last-child td{border-bottom:0}
+  .kv td:first-child{color:#8b929a;white-space:nowrap;padding-right:14px;width:1%}
+
+  .passes{margin:10px 0 0;padding:0;list-style:none;display:grid;gap:9px}
+  .passes li{font-size:13.5px;line-height:1.7;color:#374151;display:grid;grid-template-columns:76px 1fr;gap:12px}
+  .passes b{font:600 11px/1.9 var(--mono);letter-spacing:.06em;color:#9aa0a6}
+  .passes b.on{color:#111827}
+</style>
+</head>
+<body>
+
+<div class="nav">
+  <div class="nav-in">
+    <span class="nav-tag">STEAMNEST / LOGIN · 样式稿 01</span>
+    <span class="sp"></span>
+    <span class="zoombar">
+      <span>缩放</span>
+      <button type="button" data-zoom="0.4">40%</button>
+      <button type="button" data-zoom="0.5" class="on">50%</button>
+      <button type="button" data-zoom="0.7">70%</button>
+      <button type="button" data-zoom="1">100%</button>
+    </span>
+  </div>
+</div>
+
+<div class="page">
+
+  <header class="head">
+    <p class="kicker">Unslop · Direction confirmed · Night watch</p>
+    <h1 class="doc">夜航：冷石墨 + 单一蒸汽蓝</h1>
+    <p class="lead">
+      按你选的方向做的静态样式稿，骨架还是定稿的 B 版（卡片 440 靠右、无顶栏页脚、错误位常驻 44、无忘记密码）。
+      整屏只有一个亮点——左边那张赠礼凭证；按钮、Tab、边框全部退到中性阶，强调色只出现在三处：选中的 Tab、主按钮、凭证上的印与状态点。
+    </p>
+
+    <dl class="dir">
+      <div class="dir-item"><dt>PRODUCT</dt><dd>给中文 Steam 玩家用的账号与赠礼工具：注册站点账号，绑定一个 Steam，再用 Steam 身份加好友、送礼。</dd></div>
+      <div class="dir-item"><dt>CHARACTER</dt><dd><b>冷、精确、夜里用</b>——不热闹，像开着游戏客户端后台处理事情的十分钟。</dd></div>
+      <div class="dir-item"><dt>WORLD</dt><dd>深夜的商店橱窗与交易回执：石墨色的屏幕，一张纸、一枚印。</dd></div>
+      <div class="dir-item"><dt>MOMENT</dt><dd>左栏那张赠礼凭证：纸面、等宽数字、蓝色印戳。全屏只有它带材质和暖度。</dd></div>
+      <div class="dir-item"><dt>SIGNATURE</dt><dd>凭证底部的服务账号在线点——一个 6px 的蓝点，全站只有"服务账号在场"时才出现。</dd></div>
+    </dl>
+  </header>
+
+  <h2 class="sec">登录</h2>
+  <p class="sec-sub">默认态。卡片与左栏都垂直居中，屏幕上下没有空带。</p>
+  <div class="frame-cap"><span class="dot"></span>1440 × 900 · 登录</div>
+
+  <div class="screen">
+    <div class="hero">
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="14" height="3.4" rx="1.7" fill="#1a9fff"/>
+          <rect x="4.6" y="8.4" width="10.8" height="3.4" rx="1.7" fill="#e7eaee" opacity=".55"/>
+          <rect x="6.2" y="13.8" width="7.6" height="3.4" rx="1.7" fill="#e7eaee" opacity=".28"/>
+        </svg>
+        <span>SteamNest</span>
+      </div>
+
+      <h1>绑定 Steam，<br>好友和礼物都在一处</h1>
+      <p class="sub">站点账号负责登录，Steam 负责好友与赠礼。一个账号只绑一个 Steam，随时可以解绑换号。</p>
+
+      <div class="receipt">
+        <div class="r-head"><span>赠礼凭证</span><span>SN-2411-0917</span></div>
+        <div class="r-rule"></div>
+        <div class="r-row"><span class="r-k">游戏</span><span class="r-v">Portal 2 · 标准版</span></div>
+        <div class="r-row"><span class="r-k">收礼好友</span><span class="r-v mono">7656119•••••421</span></div>
+        <div class="r-row"><span class="r-k">送出时间</span><span class="r-v mono">2026-11-22 22:41</span></div>
+        <div class="r-foot"><span class="dot"></span><span>服务账号在线</span><span class="r-state">已送达</span></div>
+        <span class="stamp">已赠送</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>登录</h2>
+      <p class="card-sub">管理 Steam 绑定、好友与赠礼</p>
+
+      <div class="tabs" role="tablist">
+        <button class="tab is-on" type="button" role="tab" aria-selected="true">登录</button>
+        <button class="tab" type="button" role="tab" aria-selected="false">注册</button>
+      </div>
+
+      <form>
+        <label class="field">
+          <span class="lbl">用户名</span>
+          <span class="input-wrap"><input class="input" type="text" placeholder="输入用户名" autocomplete="username"></span>
+        </label>
+
+        <label class="field">
+          <span class="lbl">密码</span>
+          <span class="input-wrap">
+            <input class="input has-pw" type="password" value="········" autocomplete="current-password">
+            <button class="eye" type="button" aria-label="显示密码">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1.5 9S4.2 4.2 9 4.2 16.5 9 16.5 9 13.8 13.8 9 13.8 1.5 9 1.5 9Z"/>
+                <circle cx="9" cy="9" r="2.1"/>
+              </svg>
+            </button>
+          </span>
+        </label>
+
+        <label class="check"><input type="checkbox" checked><span>记住我</span></label>
+
+        <div class="alert-slot is-empty" role="alert"></div>
+
+        <button class="btn" type="submit">登录</button>
+
+        <p class="switch-line">还没有账号？<a class="link" href="#">注册</a></p>
+        <p class="legal">登录即表示同意《用户协议》与《隐私政策》</p>
+      </form>
+    </div>
+  </div>
+
+  <h2 class="sec">注册</h2>
+  <p class="sec-sub">同一张卡，Tab 切换。多一行确认密码和一句规则说明，卡片变高，上下留白重新均分。</p>
+  <div class="frame-cap"><span class="dot"></span>1440 × 900 · 注册</div>
+
+  <div class="screen">
+    <div class="hero">
+      <div class="brand">
+        <svg width="20" height="20" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+          <rect x="3" y="3" width="14" height="3.4" rx="1.7" fill="#1a9fff"/>
+          <rect x="4.6" y="8.4" width="10.8" height="3.4" rx="1.7" fill="#e7eaee" opacity=".55"/>
+          <rect x="6.2" y="13.8" width="7.6" height="3.4" rx="1.7" fill="#e7eaee" opacity=".28"/>
+        </svg>
+        <span>SteamNest</span>
+      </div>
+
+      <h1>先开一个账号，<br>Steam 稍后再绑</h1>
+      <p class="sub">注册只需要用户名和密码。Steam 绑定是可选的，登录之后在账号页里做，随时可以解绑。</p>
+
+      <div class="receipt">
+        <div class="r-head"><span>账号凭条</span><span>SN-NEW</span></div>
+        <div class="r-rule"></div>
+        <div class="r-row"><span class="r-k">用户名</span><span class="r-v">3-32 位</span></div>
+        <div class="r-row"><span class="r-k">可用字符</span><span class="r-v mono">a-z 0-9 _ . -</span></div>
+        <div class="r-row"><span class="r-k">密码</span><span class="r-v">至少 8 位</span></div>
+        <div class="r-foot"><span class="dot"></span><span>服务账号在线</span><span class="r-state">可注册</span></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>注册</h2>
+      <p class="card-sub">创建站点账号，登录后再绑定 Steam</p>
+
+      <div class="tabs" role="tablist">
+        <button class="tab" type="button" role="tab" aria-selected="false">登录</button>
+        <button class="tab is-on" type="button" role="tab" aria-selected="true">注册</button>
+      </div>
+
+      <form>
+        <label class="field">
+          <span class="lbl">用户名</span>
+          <span class="input-wrap"><input class="input" type="text" placeholder="3-32 位字母、数字、_ . -" autocomplete="username"></span>
+        </label>
+
+        <label class="field">
+          <span class="lbl">密码</span>
+          <span class="input-wrap">
+            <input class="input has-pw" type="password" placeholder="至少 8 位" autocomplete="new-password">
+            <button class="eye" type="button" aria-label="显示密码">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1.5 9S4.2 4.2 9 4.2 16.5 9 16.5 9 13.8 13.8 9 13.8 1.5 9 1.5 9Z"/>
+                <circle cx="9" cy="9" r="2.1"/>
+              </svg>
+            </button>
+          </span>
+        </label>
+
+        <label class="field">
+          <span class="lbl">确认密码</span>
+          <span class="input-wrap">
+            <input class="input has-pw" type="password" placeholder="再输入一次" autocomplete="new-password">
+            <button class="eye" type="button" aria-label="显示密码">
+              <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M1.5 9S4.2 4.2 9 4.2 16.5 9 16.5 9 13.8 13.8 9 13.8 1.5 9 1.5 9Z"/>
+                <circle cx="9" cy="9" r="2.1"/>
+              </svg>
+            </button>
+          </span>
+        </label>
+
+        <p class="hint-line">用户名不支持中文和空格，注册后不可修改</p>
+
+        <div class="alert-slot is-empty" role="alert"></div>
+
+        <button class="btn" type="submit">注册</button>
+
+        <p class="switch-line">已有账号？<a class="link" href="#">登录</a></p>
+        <p class="legal">注册即表示同意《用户协议》与《隐私政策》</p>
+      </form>
+    </div>
+  </div>
+
+  <h2 class="sec">状态细节</h2>
+  <p class="sec-sub">1:1 局部，看交互态怎么落色。三张卡高度一致——错误位常驻，出错不推动布局。</p>
+
+  <div class="states">
+    <div class="state-item">
+      <div class="card">
+        <h2>登录</h2>
+        <p class="card-sub">管理 Steam 绑定、好友与赠礼</p>
+        <div class="tabs">
+          <button class="tab is-on" type="button">登录</button>
+          <button class="tab" type="button">注册</button>
+        </div>
+        <form>
+          <label class="field">
+            <span class="lbl">用户名</span>
+            <span class="input-wrap"><input class="input" type="text" value="nightowl" style="border-color:rgba(217,119,111,.55)"></span>
+          </label>
+          <label class="field">
+            <span class="lbl">密码</span>
+            <span class="input-wrap">
+              <input class="input has-pw" type="password" value="········">
+              <button class="eye" type="button" aria-label="显示密码">
+                <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1.5 9S4.2 4.2 9 4.2 16.5 9 16.5 9 13.8 13.8 9 13.8 1.5 9 1.5 9Z"/><circle cx="9" cy="9" r="2.1"/>
+                </svg>
+              </button>
+            </span>
+          </label>
+          <label class="check"><input type="checkbox" checked><span>记住我</span></label>
+          <div class="alert-slot is-error" role="alert"><span class="mark"></span>用户名与密码不匹配，请重试</div>
+          <button class="btn" type="submit">登录</button>
+          <p class="switch-line">还没有账号？<a class="link" href="#">注册</a></p>
+          <p class="legal">登录即表示同意《用户协议》与《隐私政策》</p>
+        </form>
+      </div>
+      <div class="state-note">
+        <b>错误态</b>
+        错误用降饱和的砖红，不铺满，只做 1px 边 + 8% 底。字段本身只换边框色，不放大、不抖动。错误位占的 44 一直在，所以卡片高度不变，主按钮不会跳。
+      </div>
+    </div>
+
+    <div class="state-item">
+      <div class="card">
+        <h2>登录</h2>
+        <p class="card-sub">管理 Steam 绑定、好友与赠礼</p>
+        <div class="tabs">
+          <button class="tab is-on" type="button">登录</button>
+          <button class="tab" type="button">注册</button>
+        </div>
+        <form>
+          <label class="field">
+            <span class="lbl">用户名</span>
+            <span class="input-wrap"><input class="input" type="text" value="nightowl" style="border-color:#1a9fff;box-shadow:0 0 0 3px rgba(26,159,255,.18)"></span>
+          </label>
+          <label class="field">
+            <span class="lbl">密码</span>
+            <span class="input-wrap">
+              <input class="input has-pw" type="password" value="········">
+              <button class="eye" type="button" aria-label="显示密码">
+                <svg width="18" height="18" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1.5 9S4.2 4.2 9 4.2 16.5 9 16.5 9 13.8 13.8 9 13.8 1.5 9 1.5 9Z"/><circle cx="9" cy="9" r="2.1"/>
+                </svg>
+              </button>
+            </span>
+          </label>
+          <label class="check"><input type="checkbox" checked><span>记住我</span></label>
+          <div class="alert-slot is-empty" role="alert"></div>
+          <button class="btn" type="submit">登录</button>
+          <p class="switch-line">还没有账号？<a class="link" href="#">注册</a></p>
+          <p class="legal">登录即表示同意《用户协议》与《隐私政策》</p>
+        </form>
+      </div>
+      <div class="state-note">
+        <b>焦点态</b>
+        键盘和鼠标共用一个焦点环：1px 强调色边框 + 3px 18% 光晕。不是发光，是让当前字段在石墨底上被一条蓝线勾出来。按钮的焦点环是 2px 外描，偏移 3。
+      </div>
+    </div>
+
+    <div class="state-item">
+      <div class="card">
+        <h2>登录</h2>
+        <p class="card-sub">管理 Steam 绑定、好友与赠礼</p>
+        <div class="tabs">
+          <button class="tab is-on" type="button">登录</button>
+          <button class="tab" type="button">注册</button>
+        </div>
+        <form>
+          <label class="field">
+            <span class="lbl">用户名</span>
+            <span class="input-wrap"><input class="input" type="text" value="nightowl" disabled style="opacity:.6"></span>
+          </label>
+          <label class="field">
+            <span class="lbl">密码</span>
+            <span class="input-wrap">
+              <input class="input has-pw" type="password" value="········" disabled style="opacity:.6">
+            </span>
+          </label>
+          <label class="check"><input type="checkbox" checked><span>记住我</span></label>
+          <div class="alert-slot is-empty" role="alert"></div>
+          <button class="btn" type="submit" disabled>
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" style="vertical-align:-2px;margin-right:8px" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.2" stroke="currentColor" stroke-opacity=".3" stroke-width="2"/>
+              <path d="M14.2 8a6.2 6.2 0 0 0-6.2-6.2" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+            </svg>登录中
+          </button>
+          <p class="switch-line">还没有账号？<a class="link" href="#">注册</a></p>
+          <p class="legal">登录即表示同意《用户协议》与《隐私政策》</p>
+        </form>
+      </div>
+      <div class="state-note">
+        <b>提交中</b>
+        按钮换成深一档的蓝底加浅蓝字，原地不动，不改宽度；字段降到 60% 不透明度。没有转圈动画以外的循环动效，也不会整块变灰。
+      </div>
+    </div>
+  </div>
+
+  <h2 class="sec">这套样式的规则</h2>
+  <p class="sec-sub">如果你想在后面自己微调，改这几个值就够了。</p>
+
+  <div class="tokens">
+    <div class="tok">
+      <h3>颜色</h3>
+      <div class="sw"><i style="background:#101419"></i>底色<span></span><code>#101419</code></div>
+      <div class="sw"><i style="background:#171d24"></i>卡片<span></span><code>#171d24</code></div>
+      <div class="sw"><i style="background:#141a21"></i>输入框<span></span><code>#141a21</code></div>
+      <div class="sw"><i style="background:#e7eaee"></i>主文字<span></span><code>#e7eaee</code></div>
+      <div class="sw"><i style="background:#9aa3ae"></i>次文字<span></span><code>#9aa3ae</code></div>
+      <div class="sw"><i style="background:#838d99"></i>弱文字<span></span><code>#838d99</code></div>
+      <div class="sw"><i style="background:#1a9fff"></i>强调<span></span><code>#1a9fff</code></div>
+      <div class="sw"><i style="background:#d9776f"></i>错误<span></span><code>#d9776f</code></div>
+      <div class="sw"><i style="background:#f1ede4"></i>凭证纸<span></span><code>#f1ede4</code></div>
+    </div>
+
+    <div class="tok">
+      <h3>字体与字号</h3>
+      <table class="kv">
+        <tr><td>界面</td><td>Inter 400 / 500（600 只给 Logo）</td></tr>
+        <tr><td>中文回退</td><td>PingFang SC / HarmonyOS Sans SC / 微软雅黑</td></tr>
+        <tr><td>数字</td><td>等宽字体 + tabular-nums</td></tr>
+        <tr><td>大标题</td><td>42 / 1.24 / 500 / -0.012em</td></tr>
+        <tr><td>卡片标题</td><td>19 / 1.35 / 500</td></tr>
+        <tr><td>正文</td><td>15 / 1.78 / 400</td></tr>
+        <tr><td>控件文字</td><td>14 / 400–500</td></tr>
+        <tr><td>辅助</td><td>12.5 / 12 / 11</td></tr>
+      </table>
+    </div>
+
+    <div class="tok">
+      <h3>形状与动效</h3>
+      <table class="kv">
+        <tr><td>圆角</td><td>卡片 14 · 控件 8 · 徽标 5 · 复选 4</td></tr>
+        <tr><td>描边</td><td>白发丝线 9%，悬停 17%</td></tr>
+        <tr><td>间距</td><td>4px 网格：8 / 12 / 16 / 18 / 24 / 40</td></tr>
+        <tr><td>缓动</td><td>一条曲线 cubic-bezier(.2,.6,.2,1)</td></tr>
+        <tr><td>时长</td><td>反馈 140ms · 入场 500ms</td></tr>
+        <tr><td>入场</td><td>只一次：淡入 + 上移 8px，卡片晚 60ms</td></tr>
+        <tr><td>投影</td><td>只用于卡片和凭证，中性黑，不带颜色</td></tr>
+      </table>
+    </div>
+  </div>
+
+  <h2 class="sec">九轮各改了什么</h2>
+  <ul class="passes">
+    <li><b>01 间距</b><span>全部落到 4px 网格；卡片内边距 40、字段间距 18、分组 24；取消原来 7px、11px 这类一次性数值。</span></li>
+    <li><b>02 颜色</b><span>删掉双层径向渐变和四套彩色渐变块，只留一条冷石墨中性阶 + 一个强调色；发丝线统一 9% 白，投影变中性。</span></li>
+    <li><b>03 图标</b><span>彩色渐变方块换成同一套 1.5 描边的线性图标（眼睛、勾选、Logo 三道横条）；图标只跟文字颜色。</span></li>
+    <li><b>04 文案</b><span>去掉感叹号和"欢迎回来"；标题改成"绑定 Steam，好友和礼物都在一处"，副文案说明一账号一绑定、可解绑。</span></li>
+    <li><b>05 字体</b><span>标题从 800 降到 500，层级改用字号和颜色区分；去掉全大写 + 1.5px 字距的 eyebrow；数字统一等宽。</span></li>
+    <li><b>06 布局</b><span>沿用定稿 B：左文案右卡片，两栏垂直居中；卡片 440 / 右 120，屏幕上下没有空带。</span></li>
+    <li><b>07 细节</b><span>圆角只有 14/8/5/4 四档，内层永远比外层小；Tab 用 2px 下划线而不是药丸；焦点环统一。</span></li>
+    <li><b>08 视觉</b><span>把左边原来没有内容的区域换成一张赠礼凭证——纸面、等宽单号、蓝色印戳，全屏唯一带材质的东西。</span></li>
+    <li><b>09 动效</b><span>删掉卡片常驻 rise 动画和 hover 位移；只保留一次入场淡入、按钮 140ms 颜色过渡，缓动统一一条曲线。</span></li>
+  </ul>
+
+</div>
+
+<script>
+  (function () {
+    var buttons = document.querySelectorAll('.zoombar button');
+    buttons.forEach(function (btn) {
+      btn.addEventListener('click', function () {
+        document.documentElement.style.setProperty('--zoom', btn.getAttribute('data-zoom'));
+        buttons.forEach(function (b) { b.classList.toggle('on', b === btn); });
+      });
+    });
+  })();
+</script>
+</body>
+</html>
