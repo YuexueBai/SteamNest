@@ -5,8 +5,10 @@
 重试前先对账，避免重复赠送。
 """
 
+import copy
 import logging
 import threading
+import time
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import timedelta
@@ -17,6 +19,7 @@ from sqlalchemy.orm import Session
 
 import app.award_service as award_service
 import app.steam_service as steam_service
+from app import events
 from app.config import (
     STEAM_AWARD_DELIVERY_CONCURRENCY,
     STEAM_AWARD_DELIVERY_RETRIES,
@@ -47,12 +50,84 @@ TERMINAL_STATUSES = (DELIVERED, CANCELLED)
 # 下单、交付与过期释放共享同一把进程内锁；当前按单进程部署。
 _lock = threading.RLock()
 
+
+def _publish_order_event(order: AwardOrder, event_type: str, **extra: object) -> None:
+    """发布奖励订单领域事件；Kafka 未配置/不可用时自动降级。"""
+
+    payload: dict[str, object] = {
+        "order_id": order.id,
+        "user_id": order.user_id,
+        "provider_steam_id": order.provider_steam_id,
+        "target_steam_id": order.target_steam_id,
+        "status": order.status,
+        "price_cents": order.price_cents,
+        "list_price_cents": order.list_price_cents,
+        "currency": order.currency,
+        "required_points": order.required_points,
+    }
+    payload.update(extra)
+    events.publish_event(event_type, payload, key=order.user_id)
+
+
+def _publish_delivery_event(order: AwardOrder, **extra: object) -> None:
+    """按最终状态选择 delivered / partially_delivered / failed 事件。"""
+
+    event_type = {
+        DELIVERED: events.AWARD_ORDER_DELIVERED,
+        PARTIALLY_DELIVERED: events.AWARD_ORDER_PARTIALLY_DELIVERED,
+        FAILED: events.AWARD_ORDER_FAILED,
+    }.get(order.status, events.AWARD_ORDER_FAILED)
+    _publish_order_event(order, event_type, **extra)
+
 _PROVIDER_REASON_MESSAGES = {
     "target_is_provider": "The target Steam account cannot be its own service account",
     "insufficient_points": "The selected service account does not have enough Steam points",
     "cookie_expired": "The service account cookie is invalid or expired",
     "points_unavailable": "Steam points are unavailable for the selected service account",
 }
+
+# 服务账号头像只用于前端选择器；Steam Web API 不可用时留空，页面回退到首字母头像。
+_AVATAR_CACHE_TTL_SECONDS = 3600
+_avatar_cache: dict[str, tuple[str | None, float]] = {}
+_avatar_lock = threading.Lock()
+
+
+def _provider_avatar_urls(steam_ids: list[str]) -> dict[str, str | None]:
+    now = time.monotonic()
+    result: dict[str, str | None] = {}
+    missing: list[str] = []
+
+    with _avatar_lock:
+        for steam_id in dict.fromkeys(steam_ids):
+            cached = _avatar_cache.get(steam_id)
+            if cached is not None and now - cached[1] < _AVATAR_CACHE_TTL_SECONDS:
+                result[steam_id] = cached[0]
+            else:
+                missing.append(steam_id)
+
+    if missing and steam_service.steam_api_configured():
+        try:
+            summaries = steam_service.fetch_player_summaries(missing)
+        except SteamServiceError as exc:
+            logger.info("Reading service account avatars failed: %s", exc.detail)
+            summaries = {}
+        with _avatar_lock:
+            for steam_id in missing:
+                summary = summaries.get(steam_id) or {}
+                avatar = (
+                    summary.get("avatarfull")
+                    or summary.get("avatarmedium")
+                    or summary.get("avatar")
+                )
+                url = str(avatar) if avatar else None
+                _avatar_cache[steam_id] = (url, now)
+                result[steam_id] = url
+
+    return result
+
+
+def _provider_avatar(avatar_urls: dict[str, str | None], steam_id: str) -> str | None:
+    return avatar_urls.get(steam_id)
 
 
 def _currency_symbol(currency: str) -> str:
@@ -240,6 +315,12 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
 
     total_points = sum(award["points_cost"] for award in remaining)
     pricing = ensure_pricing(db)
+    avatar_urls = _provider_avatar_urls([account.steam_id for account in accounts])
+    target_avatar = (
+        summary.get("avatarfull")
+        or summary.get("avatarmedium")
+        or summary.get("avatar")
+    )
 
     providers: list[dict] = []
     points_available = False
@@ -257,6 +338,7 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
                 {
                     "steam_id": account.steam_id,
                     "nickname": account.nickname,
+                    "avatar_url": _provider_avatar(avatar_urls, account.steam_id),
                     "points": None,
                     "reserved_points": reserved,
                     "available_points": None,
@@ -284,6 +366,7 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
             {
                 "steam_id": account.steam_id,
                 "nickname": account.nickname,
+                "avatar_url": _provider_avatar(avatar_urls, account.steam_id),
                 "points": points,
                 "reserved_points": reserved,
                 "available_points": available,
@@ -309,10 +392,17 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
         "target": {
             "steam_id": binding.steam_id,
             "personaname": summary.get("personaname") or None,
+            "avatar_url": str(target_avatar) if target_avatar else None,
             "profile_public": True,
         },
         "obtained_reactionids": sorted(obtained),
+        # awards 只包含仍可赠送的奖励；award_catalog 保留全部个人资料奖励，
+        # 让前端卡片可以像 Steam 一样把已获得的奖励灰显。
         "awards": remaining,
+        "award_catalog": [
+            {**award, "obtained": award["reactionid"] in obtained}
+            for award in awards
+        ],
         "total_points": total_points,
         "pricing": {
             "product_key": PRODUCT_KEY,
@@ -330,6 +420,190 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
         "list_price_formatted": format_price(list_price_cents, pricing.currency),
         "providers": providers,
     }
+
+
+# --- 公开目录 ---
+
+# 公开目录不按用户区分：HTTP 响应仍声明 max-age=30，
+# 但进程内快照保留 5 分钟；过期后先返回旧快照并在后台刷新，
+# 避免一次 30 秒级的 Steam 回源重建阻塞页面请求。
+SHOWCASE_CACHE_SECONDS = 300.0
+
+_showcase_cache: dict[str, tuple[dict, float]] = {}
+_showcase_last_good: dict[str, dict] = {}
+_showcase_lock = threading.Lock()
+_showcase_refresh_lock = threading.Lock()
+_showcase_refreshing = False
+
+
+def _refresh_showcase_async() -> None:
+    """后台重建公开目录；失败时保留旧快照并推迟下一次重试。"""
+
+    global _showcase_refreshing
+    with _showcase_refresh_lock:
+        if _showcase_refreshing:
+            return
+        _showcase_refreshing = True
+
+    def run() -> None:
+        global _showcase_refreshing
+        # 后台线程使用独立 Session，避免跨线程复用请求的 Session。
+        from app.database import SessionLocal
+
+        db = SessionLocal()
+        try:
+            payload = _build_showcase_uncached(db)
+            with _showcase_lock:
+                _showcase_last_good[PRODUCT_KEY] = payload
+                _showcase_cache[PRODUCT_KEY] = (payload, time.monotonic())
+        except SteamServiceError as exc:
+            logger.warning(
+                "Refreshing community award showcase failed: %s", exc.detail
+            )
+            with _showcase_lock:
+                cached = _showcase_cache.get(PRODUCT_KEY)
+                if cached is not None:
+                    # 保留旧快照，同时把时间戳推到当前，避免每个请求都回源。
+                    _showcase_cache[PRODUCT_KEY] = (cached[0], time.monotonic())
+        except Exception:  # noqa: BLE001 - 后台线程不能把异常抛到进程外
+            logger.exception("Refreshing community award showcase failed")
+        finally:
+            db.close()
+            with _showcase_refresh_lock:
+                _showcase_refreshing = False
+
+    threading.Thread(
+        target=run, name="award-showcase-refresh", daemon=True
+    ).start()
+
+
+def _build_showcase_uncached(db: Session) -> dict:
+    """读取定价、奖励目录与服务账号；单个账号点数失败只降级该账号。"""
+
+    pricing = ensure_pricing(db)
+    accounts = award_service.list_provider_accounts()
+
+    awards: list[dict] | None = None
+    last_error: SteamServiceError | None = None
+    for account in accounts:
+        try:
+            awards = award_service.fetch_awards(account)
+            break
+        except SteamServiceError as exc:
+            last_error = exc
+            logger.info(
+                "Reading community awards with service account %s failed: %s",
+                account.steam_id,
+                exc.detail,
+            )
+    if awards is None:
+        raise SteamServiceError(
+            "Unable to read community awards from the service accounts",
+            status_code=503,
+        ) from last_error
+
+    total_points = sum(award["points_cost"] for award in awards)
+    avatar_urls = _provider_avatar_urls([account.steam_id for account in accounts])
+
+    providers: list[dict] = []
+    for account in accounts:
+        # 已占用点数只参与 available_points 计算，公开目录不返回该字段。
+        reserved = reserved_points(db, account.steam_id)
+        base = {
+            "steam_id": account.steam_id,
+            "nickname": account.nickname,
+            "avatar_url": _provider_avatar(avatar_urls, account.steam_id),
+        }
+        try:
+            points = award_service.fetch_points(account)
+        except SteamServiceError as exc:
+            logger.info(
+                "Reading Steam points for service account %s failed: %s",
+                account.steam_id,
+                exc.detail,
+            )
+            providers.append(
+                {
+                    **base,
+                    "points": None,
+                    "available_points": None,
+                    "selectable": False,
+                    "reason": (
+                        "cookie_expired"
+                        if exc.code == "cookie_expired"
+                        else "points_unavailable"
+                    ),
+                }
+            )
+            continue
+
+        available = points - reserved
+        reason = "insufficient_points" if available < total_points else "ok"
+        providers.append(
+            {
+                **base,
+                "points": points,
+                "available_points": available,
+                "selectable": reason == "ok",
+                "reason": reason,
+            }
+        )
+
+    return {
+        "product_key": PRODUCT_KEY,
+        "pricing": {
+            "product_key": PRODUCT_KEY,
+            "free_mode": bool(pricing.free_mode),
+            "currency": pricing.currency,
+            "price_cents_per_1000_points": pricing.price_cents_per_1000_points,
+            "updated_at": pricing.updated_at,
+        },
+        "award_catalog": awards,
+        "providers": providers,
+        "updated_at": utc_now(),
+        "stale": False,
+    }
+
+
+def build_showcase(db: Session) -> dict:
+    """构建无需登录的公开目录；过期先返回旧快照并后台刷新。"""
+
+    cached = _showcase_cache.get(PRODUCT_KEY)
+    if cached is not None:
+        payload, built_at = cached
+        if time.monotonic() - built_at < SHOWCASE_CACHE_SECONDS:
+            return copy.deepcopy(payload)
+        _refresh_showcase_async()
+        return {**copy.deepcopy(payload), "stale": True}
+
+    with _showcase_lock:
+        # 等锁期间其它请求可能已经构建完成。
+        cached = _showcase_cache.get(PRODUCT_KEY)
+        if cached is not None:
+            payload, built_at = cached
+            if time.monotonic() - built_at < SHOWCASE_CACHE_SECONDS:
+                return copy.deepcopy(payload)
+            _refresh_showcase_async()
+            return {**copy.deepcopy(payload), "stale": True}
+
+        try:
+            payload = _build_showcase_uncached(db)
+        except SteamServiceError as exc:
+            snapshot = _showcase_last_good.get(PRODUCT_KEY)
+            if snapshot is None:
+                raise
+            logger.warning(
+                "Serving stale community award showcase after Steam error: %s",
+                exc.detail,
+            )
+            payload = {**snapshot, "stale": True}
+            # 快照也短暂缓存，避免失败期间反复回源 Steam。
+            _showcase_cache[PRODUCT_KEY] = (payload, time.monotonic())
+            return copy.deepcopy(payload)
+
+        _showcase_last_good[PRODUCT_KEY] = payload
+        _showcase_cache[PRODUCT_KEY] = (payload, time.monotonic())
+        return copy.deepcopy(payload)
 
 
 # --- 订单 ---
@@ -371,7 +645,9 @@ def create_order(
                 status_code=409,
                 code="provider_not_enabled",
             )
-        if not provider["selectable"]:
+        if not provider["selectable"] and provider["reason"] != "insufficient_points":
+            # selectable 是按「全部剩余奖励」计算的；用户只勾选部分奖励时，
+            # 点数不足的服务账号仍可能覆盖所选子集，交给下面的 required_points 校验。
             raise _provider_error(provider["reason"])
 
         selected = list(
@@ -459,6 +735,9 @@ def create_order(
 
         db.commit()
         db.refresh(order)
+        _publish_order_event(order, events.AWARD_ORDER_CREATED)
+        if order.free_mode:
+            _publish_order_event(order, events.AWARD_ORDER_PAID, reason="free_mode")
 
     if order.free_mode:
         return deliver_order(db, order)
@@ -574,6 +853,7 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             _set_error(order, exc.detail, now)
             db.commit()
             db.refresh(order)
+            _publish_delivery_event(order, error=exc.detail[:200])
             return order
 
         try:
@@ -585,6 +865,7 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             _set_error(order, exc.detail, now)
             db.commit()
             db.refresh(order)
+            _publish_delivery_event(order, error=exc.detail[:200])
             return order
 
         # 交付前对账：目标已经获得的奖励直接记为 sent，绝不重复赠送。
@@ -683,6 +964,7 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
 
         db.commit()
         db.refresh(order)
+        _publish_delivery_event(order, error=(order.error or "")[:200] or None)
         return order
 
 
@@ -716,6 +998,7 @@ def mark_paid(
             order.error = None
             db.commit()
             db.refresh(order)
+            _publish_order_event(order, events.AWARD_ORDER_PAID)
 
     return deliver_order(db, order)
 
@@ -759,6 +1042,7 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> AwardOrder:
         order.error = None
         db.commit()
         db.refresh(order)
+        _publish_order_event(order, events.AWARD_ORDER_CANCELLED)
         return order
 
 
@@ -785,4 +1069,8 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
             order.updated_at = now
             _set_error(order, "Order has expired", now)
         db.commit()
+        for order in expired:
+            _publish_order_event(
+                order, events.AWARD_ORDER_CANCELLED, reason="expired"
+            )
         return len(expired)

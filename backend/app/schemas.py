@@ -380,6 +380,8 @@ class AwardPricingUpdate(BaseModel):
 class AwardProviderOut(BaseModel):
     steam_id: str
     nickname: str | None = None
+    # Steam 公开头像；未配置 Web API Key 或读取失败时为空，前端回退到首字母头像。
+    avatar_url: str | None = None
     # Cookie 失效或查询失败时点数相关字段为空。
     points: int | None = None
     reserved_points: int
@@ -394,15 +396,57 @@ class AwardProviderOut(BaseModel):
     ]
 
 
+# 公开目录只描述服务账号的全局状态；target_is_provider 属于绑定后的个人化 offer。
+PublicAwardProviderReason = Literal[
+    "ok",
+    "insufficient_points",
+    "points_unavailable",
+    "cookie_expired",
+]
+
+
+class PublicAwardProviderOut(BaseModel):
+    steam_id: str
+    nickname: str | None = None
+    avatar_url: str | None = None
+    points: int | None = None
+    available_points: int | None = None
+    selectable: bool
+    reason: PublicAwardProviderReason
+
+
 class AwardOut(BaseModel):
     reactionid: str
     title: str | None = None
     points_cost: int
 
 
+class AwardShowcaseOut(BaseModel):
+    """无需登录的公开目录；不包含 target / obtained / orders / reserved_points。"""
+
+    product_key: str
+    pricing: AwardPricingOut
+    award_catalog: list[AwardOut]
+    providers: list[PublicAwardProviderOut]
+    updated_at: datetime
+    stale: bool = False
+
+    @field_validator("updated_at", mode="before")
+    @classmethod
+    def _assume_utc(cls, value: object) -> object:
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
+
+
+class AwardCatalogOut(AwardOut):
+    obtained: bool = False
+
+
 class AwardTargetOut(BaseModel):
     steam_id: str
     personaname: str | None = None
+    avatar_url: str | None = None
     profile_public: bool
 
 
@@ -411,6 +455,7 @@ class AwardOfferOut(BaseModel):
     target: AwardTargetOut
     obtained_reactionids: list[str]
     awards: list[AwardOut]
+    award_catalog: list[AwardCatalogOut]
     total_points: int
     # 兼容管理端定价结构；同时保留扁平字段方便前端直接使用。
     pricing: AwardPricingOut

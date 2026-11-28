@@ -7,7 +7,7 @@ STEAM_PAYMENT_MODE（mock / callback）。
 
 import secrets
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 import app.award_orders as award_orders
@@ -19,6 +19,7 @@ from app.schemas import (
     AwardOfferOut,
     AwardOrderCreate,
     AwardOrderOut,
+    AwardShowcaseOut,
     PaymentCallbackIn,
 )
 from app.steam_service import SteamServiceError
@@ -28,6 +29,21 @@ router = APIRouter(prefix="/steam/awards", tags=["awards"])
 
 def _http_error(exc: SteamServiceError) -> HTTPException:
     return HTTPException(status_code=exc.status_code, detail=exc.detail)
+
+
+@router.get("/catalog", response_model=AwardShowcaseOut)
+def get_award_catalog(
+    response: Response,
+    db: Session = Depends(get_db),
+) -> dict:
+    """公开目录：无需登录，返回定价、奖励目录与服务账号可购买状态。"""
+
+    # 与进程内 30 秒缓存一致；Steam 读取失败时由 build_showcase 回退最近快照。
+    response.headers["Cache-Control"] = "public, max-age=30"
+    try:
+        return award_orders.build_showcase(db)
+    except SteamServiceError as exc:
+        raise _http_error(exc) from exc
 
 
 @router.get("/offer", response_model=AwardOfferOut)

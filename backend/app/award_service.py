@@ -59,6 +59,23 @@ def _as_int(value: object) -> int | None:
         return None
 
 
+def _localized_text(value: object) -> str | None:
+    """Steam 有时返回字符串，有时返回 {语言: 文案} 的字典。"""
+
+    if isinstance(value, str):
+        text = value.strip()
+        return text or None
+    if isinstance(value, dict):
+        for key in ("schinese", "zh", "english", "en"):
+            text = value.get(key)
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+        for text in value.values():
+            if isinstance(text, str) and text.strip():
+                return text.strip()
+    return None
+
+
 def _now_timestamp() -> int:
     return int(datetime.now(tz=timezone.utc).timestamp())
 
@@ -95,16 +112,18 @@ def _cookie_header_from_payload(payload: object) -> str:
 
     if isinstance(payload, list):
         parts: list[str] = []
+        # 同一 Cookie 名可能在多个域名下重复（steamLoginSecure 等）。
+        # 先按域名优先级挑出唯一值，再和原始字符串 Cookie 合并。
+        pairs = _cookie_pairs_from_items(
+            [item for item in payload if isinstance(item, dict)]
+        )
+        parts.extend(f"{name}={value}" for name, value in pairs.items())
         for item in payload:
             if isinstance(item, str):
                 stripped = item.strip()
-                if not stripped:
-                    continue
-                # 完整 Cookie 串直接保留；单个 name=value 也直接保留。
-                parts.append(stripped)
-            elif isinstance(item, dict):
-                pairs = _cookie_pairs_from_items([item])
-                parts.extend(f"{name}={value}" for name, value in pairs.items())
+                if stripped:
+                    # 完整 Cookie 串直接保留；单个 name=value 也直接保留。
+                    parts.append(stripped)
             elif isinstance(item, list):
                 nested = _cookie_header_from_payload(item)
                 if nested:
@@ -118,14 +137,42 @@ def _cookie_header_from_payload(payload: object) -> str:
     return ""
 
 
+def _cookie_domain_priority(item: dict) -> int:
+    """为同名 Cookie 选择正确域名：商店 > 父域 > 登录域 > 社区 > 其它。
+
+    浏览器导出的 Cookie 会同时包含 store / community / checkout / help / steam.tv
+    等多份 steamLoginSecure，它们的 JWT 过期时间不同。压平成单个请求头时
+    必须优先使用 store.steampowered.com 的那一份，否则会把已过期的社区/电视
+    Token 发给商店页面。
+    """
+
+    domain = str(item.get("domain") or "").strip().lower().lstrip(".")
+    if domain == "store.steampowered.com":
+        return 0
+    if domain == "steampowered.com":
+        return 1
+    if domain == "login.steampowered.com":
+        return 2
+    if domain == "steamcommunity.com":
+        return 3
+    if domain.endswith(".steampowered.com"):
+        return 4
+    return 5
+
+
 def _cookie_pairs_from_items(items: list[dict]) -> dict[str, str]:
-    pairs: dict[str, str] = {}
-    for item in items:
+    chosen: dict[str, tuple[int, int, str]] = {}
+    for index, item in enumerate(items):
         name = str(item.get("name") or "").strip()
         value = item.get("value")
-        if name and value is not None:
-            pairs[name] = str(value)
-    return pairs
+        if not name or value is None:
+            continue
+        priority = _cookie_domain_priority(item)
+        current = chosen.get(name)
+        if current is None or priority < current[0]:
+            chosen[name] = (priority, index, str(value))
+    return {name: entry[2] for name, entry in chosen.items()}
+
 
 
 def _steam_id_from_cookie(header: str) -> str | None:
@@ -437,6 +484,11 @@ def fetch_points(account: AwardProvider, *, force: bool = False) -> int:
     response = payload.get("response")
     source = response if isinstance(response, dict) else payload
     points = _as_int(source.get("points"))
+    if points is None and isinstance(source, dict):
+        # 新版 ILoyaltyRewardsService/GetSummary 把点数放在 response.summary.points。
+        summary = source.get("summary")
+        if isinstance(summary, dict):
+            points = _as_int(summary.get("points"))
     if points is None or points < 0:
         raise SteamServiceError(
             "Steam points are unavailable for the service account",
@@ -497,10 +549,15 @@ def fetch_awards(account: AwardProvider) -> list[dict]:
             continue
 
         key = str(reactionid)
-        title = item.get("title") or item.get("name") or f"Award {key}"
+        title = (
+            _localized_text(item.get("localized_title"))
+            or _localized_text(item.get("title"))
+            or _localized_text(item.get("name"))
+            or f"Award {key}"
+        )
         result[key] = {
             "reactionid": key,
-            "title": str(title)[:256],
+            "title": title[:256],
             "points_cost": points_cost,
         }
 
