@@ -1,0 +1,24 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "steamnest",
+  "main": "edge/worker.js",
+  "compatibility_date": "2026-11-13",
+  "assets": {
+    "directory": "./frontend",
+    "binding": "ASSETS",
+    "run_worker_first": [
+      "/auth/*",
+      "/features",
+      "/steam/*",
+      "/admin/*",
+      "/system/*",
+      "/docs",
+      "/docs/*",
+      "/openapi.json",
+      "/health"
+    ]
+  },
+  "observability": {
+    "enabled": true
+  }
+}

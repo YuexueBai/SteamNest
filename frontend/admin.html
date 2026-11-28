@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="SteamNest 管理后台：管理付费服务的上线开关">
+  <title>SteamNest · 管理后台</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><rect width=%22100%22 height=%22100%22 rx=%2224%22 fill=%22%2338bdf8%22/><text x=%2250%22 y=%2270%22 font-size=%2256%22 font-family=%22Arial%22 font-weight=%22bold%22 text-anchor=%22middle%22 fill=%22%230b1220%22>S</text></svg>">
+  <link rel="stylesheet" href="tokens.css">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <main class="card admin">
+    <header class="brand">
+      <div class="logo" aria-hidden="true">AD</div>
+      <div>
+        <h1>SteamNest 管理后台</h1>
+        <p class="subtitle">付费服务上线开关 · 管理员账号独立登录</p>
+      </div>
+    </header>
+
+    <!-- 未登录：管理员登录（不提供注册入口） -->
+    <section id="admin-login-view">
+      <form id="admin-login-form" class="panel">
+        <label class="field" for="admin-username">
+          <span>管理员用户名</span>
+          <input id="admin-username" name="username" type="text" autocomplete="username"
+                 minlength="3" maxlength="32" placeholder="请输入管理员用户名" required>
+        </label>
+        <label class="field" for="admin-password">
+          <span>密码</span>
+          <input id="admin-password" name="password" type="password" autocomplete="current-password"
+                 minlength="8" maxlength="128" placeholder="请输入密码" required>
+        </label>
+        <button id="admin-login-btn" class="btn primary" type="submit">登 录</button>
+        <p class="hint">管理员账号由运维在服务器本地通过命令创建，管理后台不提供注册入口。</p>
+      </form>
+    </section>
+
+    <!-- 已登录：功能开关列表 -->
+    <section id="admin-view" class="hidden">
+      <div class="user-badge">
+        <span class="avatar" aria-hidden="true">A</span>
+        <div class="user-meta">
+          <strong id="admin-name">—</strong>
+          <small id="admin-token-expiry">管理员登录状态有效</small>
+        </div>
+      </div>
+
+      <p class="eyebrow">付费服务上线开关</p>
+      <p class="hint">
+        开关修改后立即生效并写入数据库，无需重启服务；关闭时服务端会拒绝新的售卖请求，
+        已有订单仍可查看、支付、取消与重试赠送。
+      </p>
+      <ul id="feature-list" class="feature-list" aria-live="polite"></ul>
+      <p id="features-status" class="hint">正在读取功能开关…</p>
+
+      <button id="admin-logout-btn" class="btn danger" type="button">退出管理后台</button>
+    </section>
+
+    <p id="admin-message" class="message" role="status" aria-live="polite"></p>
+  </main>
+
+  <noscript>
+    <p class="noscript">该页面需要启用 JavaScript。</p>
+  </noscript>
+
+  <script src="admin.js"></script>
+</body>
+</html>

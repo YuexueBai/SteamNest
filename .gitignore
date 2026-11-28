@@ -1,0 +1,12 @@
+.env
+.dev.vars
+.idea/
+.venv/
+.cloudflare/
+.wrangler/
+**/__pycache__/
+*.py[cod]
+backend/app.db
+serviceAccounts.json
+# 真实服务账号凭据（Cookie + API Key），只放本地，绝不提交
+backend/config/ServiceAccount.json
