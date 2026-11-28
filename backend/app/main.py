@@ -6,7 +6,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 
-from app import award_orders, features, friend_requests, models  # noqa: F401 - models register SQLAlchemy metadata
+from app import award_orders, cache, events, features, friend_requests, models  # noqa: F401 - models register SQLAlchemy metadata
 from app.database import Base, SessionLocal, engine
 from app.routers.admin import router as admin_router
 from app.routers.admin_console import router as admin_console_router
@@ -14,6 +14,7 @@ from app.routers.auth import router as auth_router
 from app.routers.awards import router as awards_router
 from app.routers.features import router as features_router
 from app.routers.steam import router as steam_router
+from app.routers.system import router as system_router
 
 
 @asynccontextmanager
@@ -36,6 +37,9 @@ async def lifespan(_app: FastAPI):
         maintenance.cancel()
         with suppress(asyncio.CancelledError):
             await maintenance
+        # 尽量把 Kafka 缓冲事件刷出去，并关闭 Redis 连接池。
+        events.close_producer()
+        cache.close()
 
 
 app = FastAPI(
@@ -57,7 +61,8 @@ app.include_router(steam_router)
 app.include_router(awards_router)
 app.include_router(admin_router)
 app.include_router(admin_console_router)
-# 公开只读功能开关必须在 StaticFiles 挂载之前注册。
+# 基础设施状态（Redis / Kafka）与公开只读功能开关。
+app.include_router(system_router)
 app.include_router(features_router)
 
 

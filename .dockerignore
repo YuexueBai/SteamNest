@@ -1,0 +1,13 @@
+.git
+.gitignore
+.idea
+.venv
+.reqbot-input
+docs
+**/__pycache__
+**/*.py[cod]
+.env
+backend/app.db
+README.md
+docker-compose.yml
+nginx

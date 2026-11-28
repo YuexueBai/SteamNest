@@ -1,3 +1,4 @@
+import hashlib
 import re
 import secrets
 from datetime import datetime
@@ -21,10 +22,13 @@ import app.game_orders as game_orders
 import app.gift_eligibility as gift_eligibility
 import app.service_friends as service_friends
 import app.steam_service as steam_service
+from app import cache, events
 from app.config import (
     STEAM_COMMUNITY_BASE,
     STEAM_PAYMENT_CALLBACK_SECRET,
     STEAM_PAYMENT_MODE,
+    STEAM_STORE_COUNTRY,
+    STEAM_STORE_LANGUAGE,
 )
 from app.database import get_db
 from app.dependencies import get_current_user
@@ -396,6 +400,11 @@ def bind_steam_account(
         ) from None
 
     db.refresh(binding)
+    events.publish_event(
+        events.STEAM_BOUND,
+        {"user_id": current_user.id, "steam_id": binding.steam_id},
+        key=current_user.id,
+    )
     # 服务账号主动向刚绑定的 Steam 账号发起好友请求；失败只记录状态，不影响绑定。
     background_tasks.add_task(friend_requests.auto_send_friend_request, current_user.id)
     return binding
@@ -408,6 +417,7 @@ def unbind_steam_account(
 ) -> Response:
     binding = _get_binding(db, current_user.id)
     if binding is not None:
+        steam_id = binding.steam_id
         # 解绑前撤回仍占用服务账号好友位的待处理请求，避免好友位泄漏。
         friend_requests.cancel_pending_for_user(db, current_user.id)
         # 未支付订单锁定的礼物副本也要释放，已支付订单保留等待人工处理。
@@ -416,6 +426,11 @@ def unbind_steam_account(
         db.execute(delete(SteamFriend).where(SteamFriend.user_id == current_user.id))
         db.delete(binding)
         db.commit()
+        events.publish_event(
+            events.STEAM_UNBOUND,
+            {"user_id": current_user.id, "steam_id": steam_id},
+            key=current_user.id,
+        )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 
@@ -705,6 +720,16 @@ def create_steam_gift(
         gift.error = exc.detail[:500]
         db.commit()
         db.refresh(gift)
+        events.publish_event(
+            events.STEAM_GIFT_FAILED,
+            {
+                "user_id": current_user.id,
+                "gift_id": gift.gift_id,
+                "recipient_steam_id": recipient_steam_id,
+                "error": exc.detail[:200],
+            },
+            key=current_user.id,
+        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     gift.status = "sent"
@@ -712,6 +737,15 @@ def create_steam_gift(
     gift.error = None
     db.commit()
     db.refresh(gift)
+    events.publish_event(
+        events.STEAM_GIFT_SENT,
+        {
+            "user_id": current_user.id,
+            "gift_id": gift.gift_id,
+            "recipient_steam_id": recipient_steam_id,
+        },
+        key=current_user.id,
+    )
     return gift
 
 
@@ -724,8 +758,14 @@ def list_featured_games(
     """Steam 商店热销/新品/特惠，作为游戏选择页的默认推荐。"""
 
     _refresh_service_gift_cache(db)
+    cache_key = (
+        f"steamnest:cache:steam:featured:"
+        f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}"
+    )
     try:
-        items = steam_service.fetch_featured_games()
+        items = cache.get_or_set_json(
+            cache_key, steam_service.fetch_featured_games
+        )
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -782,8 +822,16 @@ def list_games(
     term = query.strip()
 
     if term:
+        digest = hashlib.sha256(term.lower().encode("utf-8")).hexdigest()[:16]
+        search_key = (
+            f"steamnest:cache:steam:search:"
+            f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}:{digest}"
+        )
         try:
-            items = steam_service.fetch_store_search(term)
+            items = cache.get_or_set_json(
+                search_key,
+                lambda: steam_service.fetch_store_search(term),
+            )
         except SteamServiceError:
             # 商店搜索不可用时回退到本地全量目录，保证仍能选到游戏。
             items = None
@@ -849,8 +897,15 @@ def get_game_detail(
     if app_id <= 0:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid app_id")
 
+    detail_key = (
+        f"steamnest:cache:steam:app:{app_id}:"
+        f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}"
+    )
     try:
-        details = steam_service.fetch_game_details(app_id)
+        details = cache.get_or_set_json(
+            detail_key,
+            lambda: steam_service.fetch_game_details(app_id),
+        )
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 

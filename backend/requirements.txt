@@ -1,0 +1,10 @@
+fastapi==0.162.5
+uvicorn==0.54.0
+SQLAlchemy==2.1.8
+argon2-cffi==25.1.0
+pydantic==2.14.3
+
+# 基础设施客户端（Docker Compose 中的 redis / kafka）。
+# 未配置 REDIS_URL / KAFKA_BOOTSTRAP_SERVERS 时不会建立连接，本地直接 uvicorn 仍可运行。
+redis==5.2.1
+confluent-kafka==2.8.0

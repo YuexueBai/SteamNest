@@ -15,7 +15,7 @@ from sqlalchemy.orm import Session
 import app.award_orders as award_orders
 import app.game_orders as game_orders
 import app.steam_service as steam_service
-from app import service_friends
+from app import events, service_friends
 from app.config import (
     STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS,
     STEAM_MAINTENANCE_INTERVAL_SECONDS,
@@ -37,6 +37,27 @@ _SERVICE_STEAM_ID_ERROR = (
     "Steam service account SteamID64 is not configured; "
     "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
 )
+
+
+def _publish_status(
+    row: ServiceFriendRequest, previous_status: str | None
+) -> None:
+    """状态发生变化时发布 friend_request.updated；Kafka 未配置时自动降级。"""
+
+    if previous_status == row.status:
+        return
+    events.publish_event(
+        events.FRIEND_REQUEST_UPDATED,
+        {
+            "user_id": row.user_id,
+            "service_steam_id": row.service_steam_id,
+            "target_steam_id": row.target_steam_id,
+            "status": row.status,
+            "previous_status": previous_status,
+            "error": (row.error or "")[:200] or None,
+        },
+        key=row.user_id,
+    )
 
 
 def _require_binding(db: Session, user_id: int) -> SteamAccount:
@@ -128,6 +149,7 @@ def _save_status(
             db.rollback()
             continue
         db.refresh(row)
+        _publish_status(row, previous_status)
         return row
 
     raise SteamServiceError("Unable to save the friend request state", status_code=500)
@@ -150,6 +172,7 @@ def _expire_request(
 ) -> ServiceFriendRequest:
     """取消一条已超时的 pending 请求；若对方已接受则直接记为 accepted。"""
 
+    previous_status = row.status
     if friend_ids is None:
         friend_ids = _fetch_friend_ids()
 
@@ -164,6 +187,7 @@ def _expire_request(
         )
         db.commit()
         db.refresh(row)
+        _publish_status(row, previous_status)
         return row
 
     if friend_ids is None:
@@ -191,6 +215,7 @@ def _expire_request(
     row.updated_at = now
     db.commit()
     db.refresh(row)
+    _publish_status(row, previous_status)
     return row
 
 
@@ -302,6 +327,7 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
     if row is None or row.status != PENDING:
         raise SteamServiceError("No pending friend request", status_code=409)
 
+    previous_status = row.status
     now = utc_now()
     friend_ids = _fetch_friend_ids()
     if friend_ids is None:
@@ -322,6 +348,7 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
         )
         db.commit()
         db.refresh(row)
+        _publish_status(row, previous_status)
         return row
 
     try:
@@ -339,6 +366,7 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
     row.updated_at = now
     db.commit()
     db.refresh(row)
+    _publish_status(row, previous_status)
     return row
 
 

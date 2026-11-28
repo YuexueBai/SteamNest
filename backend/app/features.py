@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app import events
 from app.database import get_db
 from app.models import AdminUser, FeatureFlag
 from app.security import utc_now
@@ -143,6 +144,12 @@ def set_feature_enabled(db: Session, key: str, enabled: bool, admin_id: int) -> 
     row = db.get(FeatureFlag, key)
     if row is None:  # pragma: no cover - 正常 upsert 后必然存在
         raise RuntimeError(f"Feature flag was not persisted: {key}")
+
+    events.publish_event(
+        events.FEATURE_UPDATED,
+        {"key": key, "enabled": bool(row.enabled), "admin_id": admin_id},
+        key=key,
+    )
     return row
 
 

@@ -1,4 +1,37 @@
 import os
+from pathlib import Path
+
+
+def _load_dotenv() -> None:
+    """读取仓库根目录的 .env。
+
+    docker compose 用 env_file 传变量，但本地直接 uvicorn 启动时没人读 .env，
+    所以这里补一层：只填进程里还没有的键，不覆盖已显式设置的环境变量。
+    """
+
+    env_path = Path(__file__).resolve().parents[2] / ".env"
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8-sig").splitlines()
+    except OSError:
+        return
+
+    for line in lines:
+        text = line.strip()
+        if not text or text.startswith("#") or "=" not in text:
+            continue
+        key, _, value = text.partition("=")
+        key = key.strip()
+        if not key or key in os.environ:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            value = value[1:-1]
+        os.environ[key] = value
+
+
+_load_dotenv()
 
 # 初期项目默认使用当前目录下的 SQLite 文件；部署时可通过环境变量覆盖。
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")
@@ -142,3 +175,40 @@ if STEAM_PAYMENT_MODE not in ("mock", "callback"):
     raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:
     raise ValueError("STEAM_PAYMENT_CALLBACK_SECRET is required when STEAM_PAYMENT_MODE=callback")
+
+# --- 基础设施：Redis / Kafka（Docker Compose 提供）---
+# 两者均可选：留空时对应集成完全关闭，直接在本机运行 uvicorn 不受影响。
+# Redis 用于外部 Steam 接口的短期缓存，以及 Kafka worker 的事件统计/去重。
+REDIS_URL = os.getenv("REDIS_URL", "").strip()
+REDIS_SOCKET_TIMEOUT_SECONDS = float(
+    os.getenv("REDIS_SOCKET_TIMEOUT_SECONDS", "1.5")
+)
+# 商店搜索、推荐、游戏详情等外部接口结果的缓存周期。
+REDIS_CACHE_TTL_SECONDS = float(os.getenv("REDIS_CACHE_TTL_SECONDS", "60"))
+# worker 事件去重 key 的保留时间。
+REDIS_EVENT_DEDUPE_TTL_SECONDS = int(
+    os.getenv("REDIS_EVENT_DEDUPE_TTL_SECONDS", "86400")
+)
+
+# Kafka 领域事件总线。KAFKA_BOOTSTRAP_SERVERS 为空时不创建 producer，
+# 业务流程只写库，不发布事件。
+KAFKA_BOOTSTRAP_SERVERS = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "").strip()
+KAFKA_EVENTS_TOPIC = os.getenv("KAFKA_EVENTS_TOPIC", "steamnest.events").strip()
+KAFKA_DLQ_TOPIC = os.getenv("KAFKA_DLQ_TOPIC", "steamnest.events.dlq").strip()
+KAFKA_CONSUMER_GROUP = os.getenv("KAFKA_CONSUMER_GROUP", "steamnest-worker").strip()
+KAFKA_CLIENT_ID = os.getenv("KAFKA_CLIENT_ID", "steamnest-api").strip()
+
+if REDIS_SOCKET_TIMEOUT_SECONDS <= 0:
+    raise ValueError("REDIS_SOCKET_TIMEOUT_SECONDS must be greater than zero")
+if REDIS_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("REDIS_CACHE_TTL_SECONDS must be greater than zero")
+if REDIS_EVENT_DEDUPE_TTL_SECONDS <= 0:
+    raise ValueError("REDIS_EVENT_DEDUPE_TTL_SECONDS must be greater than zero")
+if not KAFKA_EVENTS_TOPIC:
+    raise ValueError("KAFKA_EVENTS_TOPIC must not be empty")
+if not KAFKA_DLQ_TOPIC:
+    raise ValueError("KAFKA_DLQ_TOPIC must not be empty")
+if not KAFKA_CONSUMER_GROUP:
+    raise ValueError("KAFKA_CONSUMER_GROUP must not be empty")
+if not KAFKA_CLIENT_ID:
+    raise ValueError("KAFKA_CLIENT_ID must not be empty")

@@ -6,6 +6,7 @@ from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app import events
 from app.config import ACCESS_TOKEN_EXPIRE_DAYS
 from app.database import get_db
 from app.dependencies import get_current_user
@@ -38,6 +39,7 @@ def register(payload: Credentials, db: Session = Depends(get_db)) -> User:
         ) from None
 
     db.refresh(user)
+    events.publish_event(events.USER_REGISTERED, {"user_id": user.id}, key=user.id)
     return user
 
 
@@ -74,6 +76,8 @@ def login(payload: Credentials, db: Session = Depends(get_db)) -> TokenOut:
     db.execute(statement)
     db.commit()
 
+    events.publish_event(events.USER_LOGGED_IN, {"user_id": user.id}, key=user.id)
+
     # Only the raw token is returned once; the database stores its SHA-256 digest.
     return TokenOut(access_token=raw_token, expires_at=expires_at)
 
@@ -87,6 +91,9 @@ def logout(
     if token_row is not None:
         db.delete(token_row)
         db.commit()
+    events.publish_event(
+        events.USER_LOGGED_OUT, {"user_id": current_user.id}, key=current_user.id
+    )
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
 

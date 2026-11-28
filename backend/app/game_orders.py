@@ -19,6 +19,7 @@ import app.game_catalog as game_catalog
 import app.gift_eligibility as gift_eligibility
 import app.service_friends as service_friends
 import app.steam_service as steam_service
+from app import events
 from app.config import STEAM_ORDER_HOLD_SECONDS, STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS
 from app.models import (
     GameOrder,
@@ -51,6 +52,21 @@ _SERVICE_STORE_SESSION_ERROR = (
     "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)"
 )
 _OUT_OF_STOCK_ERROR = "No gift copy of this game is available in the service account inventory"
+
+
+def _publish_order_event(order: GameOrder, event_type: str, **extra: object) -> None:
+    """发布订单领域事件；Kafka 未配置/不可用时 publish_event 自身降级。"""
+
+    payload: dict[str, object] = {
+        "order_id": order.id,
+        "user_id": order.user_id,
+        "app_id": order.app_id,
+        "status": order.status,
+        "price_cents": order.price_cents,
+        "currency": order.currency,
+    }
+    payload.update(extra)
+    events.publish_event(event_type, payload, key=order.user_id)
 
 
 def _require_binding(db: Session, user_id: int) -> SteamAccount:
@@ -335,6 +351,7 @@ def create_order(
     order.gift_id = gift.gift_id
     db.commit()
     db.refresh(order)
+    _publish_order_event(order, events.GAME_ORDER_CREATED)
     return order
 
 
@@ -392,6 +409,7 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
     if binding is None or binding.steam_id != order.recipient_steam_id:
         _set_error(order, "The bound Steam account changed; the gift cannot be delivered", now)
         db.commit()
+        _publish_order_event(order, events.GAME_ORDER_FAILED, error=order.error)
         raise SteamServiceError(
             "The bound Steam account changed; the gift cannot be delivered",
             status_code=409,
@@ -408,12 +426,14 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
         # 已支付订单保留 paid 状态，并把失败原因写回订单方便重试与排查。
         _set_error(order, exc.detail, now)
         db.commit()
+        _publish_order_event(order, events.GAME_ORDER_FAILED, error=exc.detail[:200])
         raise
 
     gift = _ensure_gift_for_delivery(db, order, service_steam_id)
     if gift is None:
         _set_error(order, _OUT_OF_STOCK_ERROR, now)
         db.commit()
+        _publish_order_event(order, events.GAME_ORDER_FAILED, error=_OUT_OF_STOCK_ERROR)
         raise SteamServiceError(
             _OUT_OF_STOCK_ERROR,
             status_code=409,
@@ -426,6 +446,7 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
         order.error = None
         db.commit()
         db.refresh(order)
+        _publish_order_event(order, events.GAME_ORDER_GIFTED)
         return order
 
     try:
@@ -443,6 +464,12 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
             detail = gift_eligibility.friendship_too_recent_detail()
             _set_error(order, detail, now)
             db.commit()
+            _publish_order_event(
+                order,
+                events.GAME_ORDER_FAILED,
+                error=detail,
+                code="friendship_too_recent",
+            )
             raise SteamServiceError(
                 detail,
                 status_code=409,
@@ -450,6 +477,7 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
             ) from exc
         _set_error(order, exc.detail, now)
         db.commit()
+        _publish_order_event(order, events.GAME_ORDER_FAILED, error=exc.detail[:200])
         raise
 
     gift.status = GIFT_SENT
@@ -460,6 +488,7 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
     order.error = None
     db.commit()
     db.refresh(order)
+    _publish_order_event(order, events.GAME_ORDER_GIFTED)
     return order
 
 
@@ -493,6 +522,7 @@ def mark_paid(
         order.error = None
         db.commit()
         db.refresh(order)
+        _publish_order_event(order, events.GAME_ORDER_PAID)
 
     # paid（包括之前赠送失败后重试）继续执行赠送。
     return deliver_order(db, order)
@@ -511,6 +541,7 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> GameOrder:
     order.error = None
     db.commit()
     db.refresh(order)
+    _publish_order_event(order, events.GAME_ORDER_CANCELLED)
     return order
 
 
@@ -544,6 +575,10 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
         order.updated_at = now
         _set_error(order, "Order has expired", now)
     db.commit()
+    for order in expired:
+        _publish_order_event(
+            order, events.GAME_ORDER_CANCELLED, reason="expired"
+        )
     return len(expired)
 
 
@@ -567,4 +602,8 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
         _set_error(order, "Steam account unbound", now)
     if orders:
         db.commit()
+        for order in orders:
+            _publish_order_event(
+                order, events.GAME_ORDER_CANCELLED, reason="steam_unbound"
+            )
     return len(orders)

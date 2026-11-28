@@ -9,11 +9,12 @@
 
 from datetime import timedelta
 
-from fastapi import APIRouter, Depends, HTTPException, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
+from app import cache
 from app.config import ACCESS_TOKEN_EXPIRE_DAYS
 from app.database import get_db
 from app.dependencies import get_current_admin
@@ -125,3 +126,19 @@ def admin_update_feature(
         updated_at=row.updated_at,
         updated_by=current_admin.username,
     )
+
+
+@router.get("/events")
+def admin_events(
+    limit: int = Query(default=20, ge=1, le=100),
+    _current_admin: AdminUser = Depends(get_current_admin),
+) -> dict[str, object]:
+    """Kafka worker 写入 Redis 的最近领域事件，用于基础设施联调与审计。"""
+
+    summary = cache.event_summary(limit=limit)
+    return {
+        "redis_configured": cache.configured(),
+        "counts": summary["counts"],
+        "last": summary["last"],
+        "recent": summary["recent"],
+    }
