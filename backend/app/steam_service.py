@@ -1,12 +1,14 @@
-"""Steam 集成逻辑：好友列表、礼物库存与游戏赠送。
+"""Steam 集成逻辑：好友列表、钱包余额与游戏购买赠送。
 
-Steam 官方只提供好友列表/玩家资料的 Web API；赠送游戏没有公开 API，
-需要复用已登录 Steam 商店的会话（sessionid + steamLoginSecure）调用商店的
-sendgift 表单。本模块把这些外部调用集中在一起，方便路由层做参数校验与持久化。
+Steam 官方只提供好友列表/玩家资料的 Web API；余额读取、自动购买与赠送游戏没有公开 API，
+需要复用服务账号已登录 Steam 商店的会话（sessionid + steamLoginSecure）。
+本模块把这些外部调用集中在一起，方便业务层做参数校验与持久化。
 """
 
+import gzip
 import json
 import re
+import time
 from datetime import datetime, timezone
 from html import unescape
 from http.cookiejar import Cookie, CookieJar
@@ -18,6 +20,7 @@ from urllib.request import HTTPCookieProcessor, Request, build_opener
 from app.config import (
     STEAM_API_KEY,
     STEAM_COMMUNITY_BASE,
+    STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS,
     STEAM_HTTP_TIMEOUT_SECONDS,
     STEAM_SERVICE_COOKIE,
     STEAM_SERVICE_COOKIE_FILE,
@@ -41,6 +44,8 @@ _FRIEND_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetFriendList/v1/"
 _PLAYER_SUMMARIES_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
 _INVENTORY_URL = f"{STEAM_COMMUNITY_BASE}/inventory/{{steam_id}}/753/1"
 _STORE_HOST = urlparse(STEAM_STORE_BASE).hostname or "store.steampowered.com"
+# 结账页面与商店页分开部署；自动购买同时兼容 checkout 与 store 两个入口。
+_STEAM_CHECKOUT_BASE = "https://checkout.steampowered.com"
 
 # 游戏目录与商店价格：GetAppList 无需 API Key；storesearch / featuredcategories /
 # appdetails 是商店页面自身使用的接口，返回当前地区的实时价格。
@@ -61,7 +66,8 @@ _FRIEND_PAGE_URL = f"{STEAM_COMMUNITY_BASE}/profiles/{{steam_id}}/friends/"
 _FRIEND_BLOCK_OPEN_RE = re.compile(r"<div\b[^>]*\bfriend_block_v2\b[^>]*>", re.IGNORECASE)
 _STEAM_ID_ATTR_RE = re.compile(r'data-steamid="(\d{17})"', re.IGNORECASE)
 _FRIEND_NAME_RE = re.compile(
-    r'<span[^>]*class="[^"]*friend_block_name[^"]*"[^>]*>(.*?)</span>',
+    r'(?:<span[^>]*class="[^"]*friend_block_name[^"]*"[^>]*>(.*?)</span>'
+    r'|<div[^>]*class="[^"]*friend_block_content[^"]*"[^>]*>(.*?)(?:<br\s*/?>|</div>))',
     re.IGNORECASE | re.DOTALL,
 )
 _FRIEND_PROFILE_HREF_RE = re.compile(
@@ -113,7 +119,11 @@ _GIFT_FRIEND_DURATION_MARKERS = (
 )
 
 
-class SteamServiceError(RuntimeError):
+from app.framework.contracts import AppError
+from app.framework.http_client import HttpTransportError, http_gateway
+
+
+class SteamServiceError(AppError):
     """可以直接转换为 HTTP 错误的 Steam 服务异常。"""
 
     def __init__(
@@ -122,30 +132,19 @@ class SteamServiceError(RuntimeError):
         status_code: int = 502,
         upstream_status: int | None = None,
         code: str | None = None,
+        params: dict[str, object] | None = None,
     ) -> None:
-        super().__init__(detail)
-        self.detail = detail
-        self.status_code = status_code
-        self.upstream_status = upstream_status
-        # 供业务层判断可恢复/可视为成功的具体原因，例如 already_friends。
-        self.code = code
+        super().__init__(
+            detail,
+            status_code=status_code,
+            upstream_status=upstream_status,
+            code=code,
+            params=params,
+        )
 
 
 def steam_api_configured() -> bool:
     return bool(STEAM_API_KEY)
-
-
-def store_session_configured() -> bool:
-    return bool(STEAM_STORE_SESSION_ID and STEAM_STORE_LOGIN_SECURE)
-
-
-def store_session_steam_id() -> str | None:
-    """从 steamLoginSecure（<SteamID64>||<token>）中解析会话所属账号。"""
-
-    steam_id = STEAM_STORE_LOGIN_SECURE.split("||", 1)[0].strip()
-    if len(steam_id) == 17 and steam_id.isdigit():
-        return steam_id
-    return None
 
 
 def _service_cookie_pairs() -> dict[str, str]:
@@ -191,25 +190,45 @@ def _build_url(url: str, params: dict[str, object] | None = None) -> str:
     return f"{url}?{query}" if query else url
 
 
-def _request(request: Request, timeout: float | None = None) -> tuple[bytes, str]:
-    """执行请求，把网络错误转换为统一的 SteamServiceError。"""
+def _extract_cookie_jar(opener: object) -> CookieJar | None:
+    handlers = getattr(opener, "handlers", None)
+    if not handlers:
+        return None
+    for handler in handlers:
+        jar = getattr(handler, "cookiejar", None)
+        if isinstance(jar, CookieJar):
+            return jar
+    return None
 
+
+def _request(
+    request: Request,
+    timeout: float | None = None,
+    opener=None,
+    *,
+    cookie_jar: CookieJar | None = None,
+) -> tuple[bytes, str]:
+    """执行请求（底层复用 Keep-Alive 长连接池），统一转换为 SteamServiceError。"""
+
+    jar = cookie_jar if cookie_jar is not None else _extract_cookie_jar(opener)
     try:
-        with build_opener().open(
-            request, timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS
-        ) as response:
-            return response.read(), response.geturl()
-    except HTTPError as exc:
-        exc.close()
+        return http_gateway.execute_urllib_request(
+            request,
+            timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS,
+            cookie_jar=jar,
+        )
+    except HttpTransportError as exc:
+        if exc.upstream_status is not None:
+            raise SteamServiceError(
+                f"Steam returned HTTP {exc.upstream_status}",
+                status_code=502,
+                upstream_status=exc.upstream_status,
+            ) from exc
+        if exc.status_code == 504:
+            raise SteamServiceError("Steam request timed out", status_code=504) from exc
         raise SteamServiceError(
-            f"Steam returned HTTP {exc.code}",
-            status_code=502,
-            upstream_status=exc.code,
+            f"Unable to reach Steam: {exc.message}", status_code=502
         ) from exc
-    except URLError as exc:
-        raise SteamServiceError(f"Unable to reach Steam: {exc.reason}", status_code=502) from exc
-    except TimeoutError as exc:
-        raise SteamServiceError("Steam request timed out", status_code=504) from exc
 
 
 def _get_json(
@@ -217,6 +236,8 @@ def _get_json(
     params: dict[str, object] | None = None,
     headers: dict[str, str] | None = None,
     timeout: float | None = None,
+    *,
+    cookie_jar: CookieJar | None = None,
 ) -> object:
     request_headers = {"Accept": "application/json", "User-Agent": _BROWSER_USER_AGENT}
     if headers:
@@ -226,7 +247,7 @@ def _get_json(
         headers=request_headers,
         method="GET",
     )
-    body, _ = _request(request, timeout=timeout)
+    body, _ = _request(request, timeout=timeout, cookie_jar=cookie_jar)
     try:
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -288,10 +309,16 @@ def fetch_friends(steam_id: str) -> list[dict]:
     return result
 
 
-def fetch_player_summaries(steam_ids: list[str]) -> dict[str, dict]:
+def fetch_player_summaries(
+    steam_ids: list[str],
+    *,
+    api_key: str | None = None,
+) -> dict[str, dict]:
     """批量读取玩家资料；Steam 单次最多接受 100 个 SteamID。"""
 
-    _require_api_key()
+    key = (api_key or "").strip() or STEAM_API_KEY
+    if not key:
+        raise SteamServiceError("STEAM_API_KEY is not configured", status_code=503)
     unique_ids = list(dict.fromkeys(steam_ids))
     result: dict[str, dict] = {}
 
@@ -299,7 +326,7 @@ def fetch_player_summaries(steam_ids: list[str]) -> dict[str, dict]:
         chunk = unique_ids[index : index + 100]
         payload = _get_json(
             _PLAYER_SUMMARIES_URL,
-            {"key": STEAM_API_KEY, "steamids": ",".join(chunk)},
+            {"key": key, "steamids": ",".join(chunk)},
         )
         if not isinstance(payload, dict):
             continue
@@ -532,6 +559,37 @@ def fetch_game_details(app_id: int) -> dict:
         )
 
     release_date = data.get("release_date") if isinstance(data.get("release_date"), dict) else {}
+    # 自动购买需要 package id（addtocart 用 subid）。保留目录里每个 sub 的价格，
+    # 便于下单后按订单价格挑选对应的 package，而不是盲买第一个。
+    currency = (price or {}).get("currency") if price else None
+    packages: list[dict] = []
+    seen_packages: set[int] = set()
+    for group in data.get("package_groups") or []:
+        if not isinstance(group, dict):
+            continue
+        for sub in group.get("subs") or []:
+            if not isinstance(sub, dict):
+                continue
+            package_id = _as_int(sub.get("packageid"))
+            if package_id is None or package_id in seen_packages:
+                continue
+            seen_packages.add(package_id)
+            packages.append(
+                {
+                    "package_id": package_id,
+                    "final_cents": _as_int(sub.get("price_in_cents_with_discount")),
+                    "currency": currency,
+                }
+            )
+    for value in data.get("packages") or []:
+        package_id = _as_int(value)
+        if package_id is None or package_id in seen_packages:
+            continue
+        seen_packages.add(package_id)
+        packages.append(
+            {"package_id": package_id, "final_cents": None, "currency": currency}
+        )
+
     return {
         "app_id": app_id,
         "name": str(data.get("name") or "").strip() or f"App {app_id}",
@@ -543,6 +601,7 @@ def fetch_game_details(app_id: int) -> dict:
         "publishers": ", ".join(str(item) for item in data.get("publishers") or []) or None,
         "release_date": release_date.get("date") or None,
         "price": price,
+        "packages": packages,
     }
 
 
@@ -573,7 +632,9 @@ def _read_service_cookie_file(path: str) -> str:
 def _json_cookie_pairs(payload: object) -> dict[str, str]:
     pairs: dict[str, str] = {}
     if isinstance(payload, dict):
-        cookies = payload.get("cookies")
+        # 包装键：{"cookies": [...]} 与奖励账号配置的 {"cookie": [...], "api-key": ""}。
+        # 两种写法都指向同一份浏览器导出的 Cookie 数组。
+        cookies = payload.get("cookies", payload.get("cookie"))
         if isinstance(cookies, (dict, list)):
             return _json_cookie_pairs(cookies)
         if "name" in payload and "value" in payload:
@@ -730,9 +791,13 @@ def _parse_service_friend_page(html: str, service_steam_id: str) -> list[dict]:
         if avatar_url and avatar_url.startswith("//"):
             avatar_url = f"https:{avatar_url}"
 
+        name_html = None
+        if name_match is not None:
+            name_html = name_match.group(1) or name_match.group(2)
+
         friends[steam_id] = {
             "steam_id": steam_id,
-            "personaname": _html_text(name_match.group(1)) if name_match else None,
+            "personaname": _html_text(name_html) if name_html else None,
             "profile_url": href_match.group(1) if href_match else f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}",
             "avatar_url": avatar_url,
         }
@@ -752,31 +817,65 @@ def _parse_service_friend_page(html: str, service_steam_id: str) -> list[dict]:
     return list(friends.values())
 
 
-def fetch_service_friends() -> list[dict]:
-    """使用从 AutoTrade 拷贝的服务账号 Cookie 读取目标服务账号的 Steam 好友。"""
+def fetch_service_friends(
+    steam_id: str | None = None, *, cookie_jar: CookieJar | None = None
+) -> list[dict]:
+    """读取服务账号的 Steam 好友。
+
+    ``cookie_jar`` 用于多账号场景：带域名作用域的 Cookie 才能跟随 Steam 的
+    jwt/refresh 流程；不传时沿用单账号的扁平 Cookie 头。
+    """
+
+    if cookie_jar is not None:
+        resolved = (steam_id or "").strip()
+        if not (len(resolved) == 17 and resolved.isdigit()):
+            raise SteamServiceError(
+                "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+                status_code=503,
+            )
+        request = Request(
+            _build_url(_FRIEND_PAGE_URL.format(steam_id=resolved), {"l": "english"}),
+            headers={
+                "Accept": "text/html,application/xhtml+xml",
+                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+                "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{resolved}/",
+                "User-Agent": _BROWSER_USER_AGENT,
+            },
+            method="GET",
+        )
+        body, final_url = _request(
+            request, opener=build_opener(HTTPCookieProcessor(cookie_jar))
+        )
+        return _parse_service_friends_page(body, final_url, resolved)
 
     cookie = _service_cookie_header()
-    steam_id = STEAM_SERVICE_STEAM_ID.strip()
-    if not (len(steam_id) == 17 and steam_id.isdigit()):
-        steam_id = _steam_id_from_cookie_header(cookie) or ""
-    if not steam_id:
+    legacy_steam_id = STEAM_SERVICE_STEAM_ID.strip()
+    if not (len(legacy_steam_id) == 17 and legacy_steam_id.isdigit()):
+        legacy_steam_id = _steam_id_from_cookie_header(cookie) or ""
+    if not legacy_steam_id:
         raise SteamServiceError(
             "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
             status_code=503,
         )
 
     request = Request(
-        _build_url(_FRIEND_PAGE_URL.format(steam_id=steam_id), {"l": "english"}),
+        _build_url(_FRIEND_PAGE_URL.format(steam_id=legacy_steam_id), {"l": "english"}),
         headers={
             "Accept": "text/html,application/xhtml+xml",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
             "Cookie": cookie,
-            "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}/",
+            "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{legacy_steam_id}/",
             "User-Agent": _BROWSER_USER_AGENT,
         },
         method="GET",
     )
     body, final_url = _request(request)
+    return _parse_service_friends_page(body, final_url, legacy_steam_id)
+
+
+def _parse_service_friends_page(
+    body: bytes, final_url: str, steam_id: str
+) -> list[dict]:
     html = body.decode("utf-8", errors="replace")
 
     lowered_url = final_url.lower()
@@ -847,28 +946,40 @@ def _friend_action_error(message: str) -> SteamServiceError:
     )
 
 
-def _post_community_action(url: str, form: dict[str, str], referer: str) -> None:
+def _post_community_action(
+    url: str,
+    form: dict[str, str],
+    referer: str,
+    *,
+    cookie_jar: CookieJar | None = None,
+) -> None:
     """调用 Steam 社区的好友 AJAX 动作；失败时抛出带 code 的异常。"""
 
-    cookie = _service_cookie_header()
+    headers = {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Origin": STEAM_COMMUNITY_BASE,
+        "Referer": referer,
+        "User-Agent": _BROWSER_USER_AGENT,
+        "X-Requested-With": "XMLHttpRequest",
+    }
+    if cookie_jar is None:
+        headers["Cookie"] = _service_cookie_header()
     request = Request(
         url,
         data=urlencode(form).encode("utf-8"),
-        headers={
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-            "Cookie": cookie,
-            "Origin": STEAM_COMMUNITY_BASE,
-            "Referer": referer,
-            "User-Agent": _BROWSER_USER_AGENT,
-            "X-Requested-With": "XMLHttpRequest",
-        },
+        headers=headers,
         method="POST",
     )
 
     try:
-        body, final_url = _request(request)
+        body, final_url = _request(
+            request,
+            opener=build_opener(HTTPCookieProcessor(cookie_jar))
+            if cookie_jar is not None
+            else None,
+        )
     except SteamServiceError as exc:
         if exc.upstream_status in (401, 403):
             raise SteamServiceError(
@@ -911,21 +1022,32 @@ def _post_community_action(url: str, form: dict[str, str], referer: str) -> None
     raise _friend_action_error(str(message or ""))
 
 
-def send_friend_request(target_steam_id: str) -> None:
+def send_friend_request(
+    target_steam_id: str,
+    *,
+    cookie_jar: CookieJar | None = None,
+    session_id: str | None = None,
+) -> None:
     """以服务账号身份向目标 Steam 账号发起好友请求。"""
 
     _post_community_action(
         _ADD_FRIEND_ACTION_URL,
         {
-            "sessionid": _service_session_id(),
+            "sessionid": session_id or _service_session_id(),
             "steamid": target_steam_id,
             "accept_invite": "0",
         },
         referer=f"{STEAM_COMMUNITY_BASE}/profiles/{target_steam_id}/",
+        cookie_jar=cookie_jar,
     )
 
 
-def cancel_sent_friend_request(target_steam_id: str) -> None:
+def cancel_sent_friend_request(
+    target_steam_id: str,
+    *,
+    cookie_jar: CookieJar | None = None,
+    session_id: str | None = None,
+) -> None:
     """取消服务账号发给目标账号、尚未被处理的好友请求。
 
     Steam 没有公开的取消邀请接口；社区页面用 RemoveFriendAjax 处理好友移除和
@@ -936,10 +1058,11 @@ def cancel_sent_friend_request(target_steam_id: str) -> None:
         _post_community_action(
             _REMOVE_FRIEND_ACTION_URL,
             {
-                "sessionid": _service_session_id(),
+                "sessionid": session_id or _service_session_id(),
                 "steamid": target_steam_id,
             },
             referer=f"{STEAM_COMMUNITY_BASE}/profiles/{target_steam_id}/",
+            cookie_jar=cookie_jar,
         )
     except SteamServiceError as exc:
         lowered = exc.detail.casefold()
@@ -1014,17 +1137,22 @@ def _normalize_inventory(payload: object) -> tuple[list[dict], list[dict], bool,
     return assets, descriptions, more_items, str(last_assetid) if last_assetid else None
 
 
-def fetch_gift_inventory(steam_id: str, *, service_account: bool = False) -> list[dict]:
+def fetch_gift_inventory(
+    steam_id: str,
+    *,
+    service_account: bool = False,
+    cookie_jar: CookieJar | None = None,
+) -> list[dict]:
     """读取 Steam 账号库存中未拆开的游戏礼物。
 
     ``service_account=True`` 时附带服务账号 Cookie，这样即使服务账号库存是私密的
-    也能读取；普通站点用户没有其 Steam 登录态，只能读取公开库存。
+    也能读取；``cookie_jar`` 用于多账号场景，按域名带上对应服务账号的会话。
     """
 
     url = _INVENTORY_URL.format(steam_id=steam_id)
     params: dict[str, object] = {"l": STEAM_STORE_LANGUAGE, "count": 2000}
     headers: dict[str, str] | None = None
-    if service_account:
+    if service_account and cookie_jar is None:
         try:
             headers = {"Cookie": _service_cookie_header()}
         except SteamServiceError:
@@ -1035,7 +1163,7 @@ def fetch_gift_inventory(steam_id: str, *, service_account: bool = False) -> lis
 
     for _ in range(_MAX_INVENTORY_PAGES):
         try:
-            payload = _get_json(url, params, headers=headers)
+            payload = _get_json(url, params, headers=headers, cookie_jar=cookie_jar)
         except SteamServiceError as exc:
             if exc.upstream_status in (401, 403):
                 raise SteamServiceError(
@@ -1082,6 +1210,117 @@ def fetch_gift_inventory(steam_id: str, *, service_account: bool = False) -> lis
     return gifts
 
 
+_STORE_CURRENCY_SYMBOLS = {
+    "¥": "CNY",
+    "￥": "CNY",
+    "$": "USD",
+    "€": "EUR",
+    "£": "GBP",
+    "₽": "RUB",
+    "₩": "KRW",
+    "₹": "INR",
+    "R$": "BRL",
+}
+_WALLET_BALANCE_RE = re.compile(
+    r'id="header_wallet_balance"[^>]*>([^<]*)<', re.IGNORECASE
+)
+_WALLET_AMOUNT_RE = re.compile(r"\d[\d,.\s]*")
+
+
+def _parse_wallet_amount(text: str) -> tuple[int | None, str | None]:
+    """把账户页的余额文案拆成最小货币单位与币种。
+
+    英文账户页使用 ``$1,234.56``；中文页可能是 ``¥ 1,234.56``。没有小数点时
+    按整数元处理。无法解析时返回 ``(None, symbol)``，由调用方决定是否降级。
+    """
+
+    cleaned = unescape(text).replace("\xa0", " ").strip()
+    match = _WALLET_AMOUNT_RE.search(cleaned)
+    if match is None:
+        return None, None
+
+    number = match.group(0).strip().rstrip(".,")
+    symbol = cleaned.replace(match.group(0), "").strip() or None
+    currency = _STORE_CURRENCY_SYMBOLS.get(symbol or "", symbol)
+
+    if "," in number and "." in number:
+        # 英文格式：逗号是千分位，点是小数点。
+        normalized = number.replace(",", "")
+    elif "," in number:
+        # 只有逗号：``1,50`` 视为小数，``1,234`` 视为千分位。
+        head, _, tail = number.rpartition(",")
+        normalized = f"{head}.{tail}" if len(tail) in (1, 2) else number.replace(",", "")
+    else:
+        normalized = number
+
+    try:
+        cents = round(float(normalized) * 100)
+    except ValueError:
+        return None, currency
+    return cents, currency
+
+
+def fetch_wallet_balance(
+    session_id: str,
+    login_secure: str,
+    *,
+    cookie_jar: CookieJar | None = None,
+    timeout: float | None = None,
+) -> dict:
+    """读取服务账号的 Steam 钱包余额。
+
+    Steam 没有公开的钱包余额 API，账户页顶部的 ``#header_wallet_balance`` 是
+    最直接的来源。``?l=english`` 让金额格式稳定为 ``1,234.56``；币种从符号
+    反推，未知符号原样返回。会话失效或页面没有余额时抛出 503，由路由降级为
+    ``balance_status=unknown``，不影响其它服务账号展示。
+    """
+
+    jar = cookie_jar if cookie_jar is not None else _store_cookie_jar(session_id, login_secure)
+    request = Request(
+        f"{STEAM_STORE_BASE}/account/?l=english",
+        headers={
+            "Accept": "text/html,application/xhtml+xml",
+            "Accept-Language": "en-US,en;q=0.9",
+            "User-Agent": _BROWSER_USER_AGENT,
+        },
+        method="GET",
+    )
+    opener = build_opener(HTTPCookieProcessor(jar))
+    body, final_url = _request(request, timeout=timeout, opener=opener)
+    text = body.decode("utf-8", errors="replace")
+
+    match = _WALLET_BALANCE_RE.search(text)
+    if match is None:
+        # 未登录时账户页会跳转登录；区分会话失效与页面结构变化，便于排查。
+        if "/login" in (final_url or ""):
+            raise SteamServiceError(
+                "Steam service store session is not signed in",
+                status_code=503,
+                code="service_session_invalid",
+            )
+        raise SteamServiceError(
+            "Steam account page did not expose a wallet balance",
+            status_code=503,
+            code="wallet_balance_unavailable",
+        )
+
+    formatted = unescape(match.group(1)).replace("\xa0", " ").strip()
+    if not formatted:
+        raise SteamServiceError(
+            "Steam account page returned an empty wallet balance",
+            status_code=503,
+            code="wallet_balance_unavailable",
+        )
+
+    cents, currency = _parse_wallet_amount(formatted)
+    return {
+        "balance_formatted": formatted,
+        "balance_cents": cents,
+        "balance_currency": currency,
+        "has_wallet": True,
+    }
+
+
 def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
     jar = CookieJar()
     for name, value in (
@@ -1121,6 +1360,7 @@ def _send_gift_with_session(
     session_id: str,
     login_secure: str,
     session_hint: str,
+    cookie_jar: CookieJar | None = None,
 ) -> None:
     form = {
         "GiftRecipient": recipient_steam_id,
@@ -1146,7 +1386,14 @@ def _send_gift_with_session(
     )
 
     try:
-        with build_opener(HTTPCookieProcessor(_store_cookie_jar(session_id, login_secure))).open(
+        opener = build_opener(
+            HTTPCookieProcessor(
+                cookie_jar
+                if cookie_jar is not None
+                else _store_cookie_jar(session_id, login_secure)
+            )
+        )
+        with opener.open(
             request,
             timeout=STEAM_HTTP_TIMEOUT_SECONDS,
         ) as response:
@@ -1197,45 +1444,42 @@ def _send_gift_with_session(
     raise SteamServiceError("Steam did not confirm the gift was sent", status_code=502)
 
 
-def send_gift(
-    gift_id: str,
-    recipient_steam_id: str,
-    recipient_name: str | None,
-    message: str | None,
-    signature: str | None,
-) -> None:
-    """以用户绑定账号的商店会话把库存礼物副本赠送给好友。
-
-    Steam 没有公开的赠送 API，这里走商店页面的 sendgift 表单：
-    POST {STEAM_STORE_BASE}/checkout/sendgift/{gift_id}
-    """
-
-    if not store_session_configured():
-        raise SteamServiceError(
-            "Steam store session is not configured (STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE)",
-            status_code=503,
-        )
-
-    _send_gift_with_session(
-        gift_id,
-        recipient_steam_id,
-        recipient_name,
-        message,
-        signature,
-        session_id=STEAM_STORE_SESSION_ID,
-        login_secure=STEAM_STORE_LOGIN_SECURE,
-        session_hint="STEAM_STORE_SESSION_ID / STEAM_STORE_LOGIN_SECURE",
-    )
-
-
 def send_service_gift(
     gift_id: str,
     recipient_steam_id: str,
     recipient_name: str | None,
     message: str | None,
     signature: str | None,
+    *,
+    cookie_jar: CookieJar | None = None,
+    session_id: str | None = None,
+    login_secure: str | None = None,
 ) -> None:
-    """以服务账号的商店会话赠送礼物副本；收礼人须已是服务账号好友。"""
+    """以服务账号的商店会话赠送礼物副本；收礼人须已是服务账号好友。
+
+    ``cookie_jar`` / ``session_id`` 由调用方按选中的服务账号传入；不传时沿用
+    环境变量里单账号的商店会话。
+    """
+
+    if cookie_jar is not None:
+        if not session_id:
+            raise SteamServiceError(
+                "Steam service store session is not configured "
+                "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)",
+                status_code=503,
+            )
+        _send_gift_with_session(
+            gift_id,
+            recipient_steam_id,
+            recipient_name,
+            message,
+            signature,
+            session_id=session_id,
+            login_secure=login_secure or "",
+            session_hint="the configured service account cookies",
+            cookie_jar=cookie_jar,
+        )
+        return
 
     if not service_store_session_configured():
         raise SteamServiceError(
@@ -1257,6 +1501,499 @@ def send_service_gift(
             "or STEAM_SERVICE_COOKIE"
         ),
     )
+
+
+# --- 自动购买（Steam 商店结账，内部接口） ---
+# Steam 没有公开的「购买游戏」Web API；以下复用商店网页自身的结账接口：
+#   POST /cart/addtocart           加购（isgift=1，购买成礼物副本）
+#   GET  /api/getcart/             读取账户购物车与 gid
+#   POST /checkout/inittransaction 用 Steam 钱包初始化交易，返回 transid
+#   GET  /checkout/getfinalprice/  获取最终价格与可支付状态
+#   POST /checkout/finalizetransaction 完成扣款
+#   GET  /api/gettransactionstatus/    校验交易状态
+# 这些接口不属于官方 API，Steam 页面结构或字段变化时可能随时失效；调用方必须把
+# 失败视为「未完成」，保留订单与预扣，不能重复扣款。
+
+
+class SteamPurchaseUnconfirmed(SteamServiceError):
+    """结账已提交但无法确认结果；调用方不得自动重试扣款。"""
+
+    def __init__(self, detail: str, transid: str | None = None) -> None:
+        super().__init__(detail, status_code=502, code="purchase_unconfirmed")
+        self.transid = transid
+
+
+def _success_flag(value: object) -> bool:
+    if isinstance(value, bool):
+        return value
+    try:
+        return int(value) == 1
+    except (TypeError, ValueError):
+        return False
+
+
+# Steam 结账返回的常见结果码；未收录的保留数字，便于人工对照。
+_PURCHASE_RESULT_MESSAGES = {
+    2: "Steam rejected the checkout because the account data is incomplete",
+    4: "The Steam store session has expired; update the service account cookies",
+    9: "A gift copy for this game already exists for the recipient",
+    10: "Steam does not allow this game to be purchased as a gift",
+    13: "The Steam wallet currency does not match the game price",
+    14: "The Steam wallet country does not support this purchase",
+    25: "Steam wallet country mismatch; the gift cannot be purchased in this region",
+    26: "The Steam wallet balance is not enough to complete the purchase",
+    73: "The Steam wallet currency does not match the game price",
+}
+
+
+def _purchase_detail(payload: dict, fallback: str) -> str:
+    text = payload.get("specificerrortext") or payload.get("error")
+    if isinstance(text, str) and text.strip():
+        return text.strip()
+    detail = _as_int(payload.get("purchaseresultdetail"))
+    if detail is not None and detail != 0:
+        return _PURCHASE_RESULT_MESSAGES.get(
+            detail, f"{fallback} (Steam result {detail})"
+        )
+    return fallback
+
+
+def _money_to_cents(value: object) -> int | None:
+    """Steam 结账金额是十进制字符串（如 ``"19.99"``），转换为最小货币单位。"""
+
+    if value in (None, "", 0, "0", False):
+        return 0
+    try:
+        return int(round(float(str(value).replace(",", "")) * 100))
+    except (TypeError, ValueError):
+        return None
+
+
+def _quoted_total_cents(payload: dict) -> int | None:
+    """base + tax + shipping + importfee − discount；无法解析时返回 None。"""
+
+    parts = [
+        _money_to_cents(payload.get(key))
+        for key in ("base", "tax", "shipping", "importfee")
+    ]
+    if any(part is None for part in parts):
+        return None
+    discount = _money_to_cents(payload.get("discount"))
+    if discount is None:
+        return None
+    return sum(parts) - discount
+
+
+def _purchase_request_json(
+    url: str,
+    *,
+    method: str = "POST",
+    form: dict[str, object] | None = None,
+    params: dict[str, object] | None = None,
+    jar: CookieJar,
+    timeout: float | None = None,
+) -> dict:
+    """带商店 CookieJar 的 JSON 请求；登录跳转与非 JSON 响应统一视为失败。"""
+
+    host = urlparse(url).hostname or _STORE_HOST
+    headers = {
+        "Accept": "application/json, text/javascript, */*; q=0.01",
+        "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
+        "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+        "Origin": f"https://{host}",
+        "Referer": f"{STEAM_STORE_BASE}/",
+        "X-Requested-With": "XMLHttpRequest",
+        "User-Agent": _BROWSER_USER_AGENT,
+    }
+    data = urlencode(form, encoding="utf-8").encode("utf-8") if form is not None else None
+    request = Request(
+        _build_url(url, params),
+        data=data,
+        headers=headers,
+        method=method,
+    )
+    body, final_url = _request(
+        request,
+        timeout=timeout,
+        cookie_jar=jar,
+    )
+    if "/login" in (final_url or "") or "login.steampowered.com" in (final_url or ""):
+        raise SteamServiceError(
+            "Steam store session is invalid or expired; update the service account cookies",
+            status_code=502,
+            code="service_session_invalid",
+        )
+    text = body.decode("utf-8", errors="replace")
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise SteamServiceError(
+            "Steam checkout returned a non-JSON response",
+            status_code=502,
+            code="checkout_invalid_response",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SteamServiceError(
+            "Steam checkout returned an unexpected response",
+            status_code=502,
+            code="checkout_invalid_response",
+        )
+    return payload
+
+
+def _get_checkout_cart(jar: CookieJar, country: str, language: str) -> dict:
+    payload = _purchase_request_json(
+        f"{STEAM_STORE_BASE}/api/getcart/",
+        method="GET",
+        params={"cc": country, "l": language},
+        jar=jar,
+    )
+    cart = payload.get("cart") if _success_flag(payload.get("success")) else None
+    return cart if isinstance(cart, dict) else {}
+
+
+def _remove_checkout_package(
+    jar: CookieJar, session_id: str, package_id: int | None = None, bundle_id: int | None = None
+) -> None:
+    form: dict[str, object] = {"sessionid": session_id}
+    if package_id is not None:
+        form["packageid"] = package_id
+    if bundle_id is not None:
+        form["bundleid"] = bundle_id
+    _purchase_request_json(
+        f"{STEAM_STORE_BASE}/api/removefromcart",
+        form=form,
+        jar=jar,
+    )
+
+
+def _clear_checkout_cart(jar: CookieJar, session_id: str, country: str, language: str) -> None:
+    """自动购买前清空账户购物车，避免把别人的商品一起结账。"""
+
+    cart = _get_checkout_cart(jar, country, language)
+    for item in cart.get("packages") or []:
+        package_id = _as_int(item.get("packageid")) if isinstance(item, dict) else None
+        if package_id is not None:
+            _remove_checkout_package(jar, session_id, package_id=package_id)
+    for item in cart.get("bundles") or []:
+        bundle_id = _as_int(item.get("bundleid")) if isinstance(item, dict) else None
+        if bundle_id is not None:
+            _remove_checkout_package(jar, session_id, bundle_id=bundle_id)
+    if cart.get("packages") or cart.get("bundles"):
+        cart = _get_checkout_cart(jar, country, language)
+        if cart.get("packages") or cart.get("bundles"):
+            raise SteamServiceError(
+                "The service account shopping cart is not empty; automatic purchase aborted",
+                status_code=409,
+                code="purchase_cart_not_empty",
+            )
+
+
+def purchase_gift_copy(
+    app_id: int,
+    package_id: int,
+    *,
+    session_id: str,
+    login_secure: str,
+    cookie_jar: CookieJar | None = None,
+    country: str = "CN",
+    language: str = "english",
+    expected_cents: int | None = None,
+    expected_currency: str | None = None,
+    dry_run: bool = False,
+    timeout: float | None = None,
+) -> dict:
+    """用服务账号 Steam 钱包购买一款游戏作为礼物副本。
+
+    返回 ``{"transid", "total_cents", "currency", "verified", "dry_run"}``。
+    ``dry_run=True`` 时只加购并核对价格，然后移除购物车商品，不创建交易、不扣款。
+    结账提交后无法确认结果时抛出 ``SteamPurchaseUnconfirmed``，调用方不得重试扣款。
+    """
+
+    jar = cookie_jar if cookie_jar is not None else _store_cookie_jar(session_id, login_secure)
+    if expected_cents is None:
+        raise SteamServiceError(
+            "Automatic purchase requires the order price",
+            status_code=409,
+            code="purchase_price_required",
+        )
+
+    # 整笔自动购买共享一个时间预算；超时前能安全退出的位置直接失败，已经提交结账
+    # 之后超时则按「未确认」处理，绝不自动再扣一次。
+    budget = timeout if timeout is not None else STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS
+    deadline = time.monotonic() + max(1.0, budget)
+
+    def remaining() -> float:
+        return max(0.5, deadline - time.monotonic())
+
+    def timeout_error(pending: bool = False) -> SteamServiceError:
+        detail = (
+            "Steam checkout timed out before payment; the pending transaction will be aborted on retry"
+            if pending
+            else "Steam checkout timed out; automatic purchase aborted"
+        )
+        return SteamServiceError(detail, status_code=504, code="purchase_timeout")
+
+    _clear_checkout_cart(jar, session_id, country, language)
+
+    added = _purchase_request_json(
+        f"{STEAM_STORE_BASE}/cart/addtocart",
+        form={
+            "action": "add_to_cart",
+            "subid": package_id,
+            "quantity": 1,
+            "isgift": 1,
+            "sessionid": session_id,
+        },
+        jar=jar,
+        timeout=remaining(),
+    )
+    if not _success_flag(added.get("success")):
+        raise SteamServiceError(
+            _purchase_detail(added, "Steam could not add the game to the cart"),
+            status_code=502,
+            code="purchase_add_failed",
+        )
+
+    cart = _get_checkout_cart(jar, country, language)
+    entry = next(
+        (
+            item
+            for item in cart.get("packages") or []
+            if isinstance(item, dict) and _as_int(item.get("packageid")) == package_id
+        ),
+        None,
+    )
+    if entry is None:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "Steam did not expose the game in the account cart",
+            status_code=502,
+            code="purchase_cart_unavailable",
+        )
+
+    price = entry.get("price") if isinstance(entry.get("price"), dict) else {}
+    total_cents = _as_int(price.get("final"))
+    currency = price.get("currency") or expected_currency
+    if total_cents is None or total_cents != expected_cents:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "The Steam cart price changed; automatic purchase aborted",
+            status_code=409,
+            code="purchase_price_changed",
+        )
+    if (
+        expected_currency
+        and isinstance(currency, str)
+        and currency.strip().upper() != expected_currency.strip().upper()
+    ):
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "The Steam cart currency does not match the order",
+            status_code=409,
+            code="purchase_currency_changed",
+        )
+
+    if dry_run:
+        _remove_checkout_package(jar, session_id, package_id)
+        return {
+            "transid": None,
+            "total_cents": total_cents,
+            "currency": currency,
+            "verified": False,
+            "dry_run": True,
+        }
+
+    cart_gid = cart.get("gid")
+    if not cart_gid:
+        raise SteamServiceError(
+            "Steam did not return a shopping cart id",
+            status_code=502,
+            code="purchase_cart_unavailable",
+        )
+    if remaining() <= 1.0:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise timeout_error()
+
+    init_form = {
+        "gidShoppingCart": cart_gid,
+        "gidReplayOfTransID": -1,
+        "bUseAccountCart": 1,
+        "PaymentMethod": "steamaccount",
+        "Country": country,
+        "bUseRemainingSteamAccount": 1,
+        "bIsGift": 1,
+        "abortPendingTransactions": 1,
+        "sessionid": session_id,
+    }
+    init_payload: dict | None = None
+    last_error: SteamServiceError | None = None
+    for base in (_STEAM_CHECKOUT_BASE, STEAM_STORE_BASE):
+        try:
+            init_payload = _purchase_request_json(
+                f"{base}/checkout/inittransaction",
+                form=init_form,
+                jar=jar,
+                timeout=remaining(),
+            )
+            break
+        except SteamServiceError as exc:
+            last_error = exc
+    if init_payload is None:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise last_error or SteamServiceError(
+            "Steam checkout could not be initialized",
+            status_code=502,
+            code="purchase_init_failed",
+        )
+
+    transid = str(init_payload.get("transid") or "").strip()
+    if not _success_flag(init_payload.get("success")) or not transid:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            _purchase_detail(init_payload, "Steam could not initialize the wallet transaction"),
+            status_code=502,
+            code="purchase_init_failed",
+        )
+
+    price_payload: dict | None = None
+    for base in (_STEAM_CHECKOUT_BASE, STEAM_STORE_BASE):
+        try:
+            price_payload = _purchase_request_json(
+                f"{base}/checkout/getfinalprice/",
+                method="GET",
+                params={
+                    "count": 1,
+                    "transid": transid,
+                    "purchasetype": "gift",
+                    "microtxnid": -1,
+                    "cart": cart_gid,
+                    "gidReplayOfTransID": -1,
+                },
+                jar=jar,
+                timeout=remaining(),
+            )
+            break
+        except SteamServiceError as exc:
+            last_error = exc
+    if price_payload is None:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise last_error or SteamServiceError(
+            "Steam checkout could not quote the final price",
+            status_code=502,
+            code="purchase_quote_failed",
+        )
+    if not _success_flag(price_payload.get("success")) or price_payload.get(
+        "purchaseresultdetail"
+    ) not in (0, "0", None):
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            _purchase_detail(price_payload, "Steam could not quote the final price"),
+            status_code=502,
+            code="purchase_quote_failed",
+        )
+
+    if _as_int(price_payload.get("requirecvv")) not in (None, 0):
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "Steam requires card verification; automatic wallet purchase is unavailable",
+            status_code=409,
+            code="purchase_payment_verification_required",
+        )
+    if price_payload.get("useexternalredirect") not in (None, 0, "0", False):
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "Steam requires an external payment provider; automatic wallet purchase is unavailable",
+            status_code=409,
+            code="purchase_external_payment_required",
+        )
+    if price_payload.get("hitminprovideramount") not in (None, 0, "0", False):
+        _remove_checkout_package(jar, session_id, package_id)
+        raise SteamServiceError(
+            "Steam requires another payment method to reach the minimum amount",
+            status_code=409,
+            code="purchase_minimum_payment_required",
+        )
+    quoted_total = _quoted_total_cents(price_payload)
+    if quoted_total is not None:
+        if quoted_total > expected_cents:
+            _remove_checkout_package(jar, session_id, package_id)
+            raise SteamServiceError(
+                "The Steam checkout total is higher than the order price; automatic purchase aborted",
+                status_code=409,
+                code="purchase_price_changed",
+            )
+        # 实扣金额含税/运费时，以结账总额为准记入 purchase_cents，便于日限额与对账。
+        total_cents = max(total_cents, quoted_total)
+    if remaining() <= 1.0:
+        _remove_checkout_package(jar, session_id, package_id)
+        raise timeout_error(pending=True)
+
+    finalize_form = {"sessionid": session_id, "transid": transid}
+    finalize_payload: dict | None = None
+    last_error: SteamServiceError | None = None
+    ambiguous_finalize = False
+    for base, path in (
+        (_STEAM_CHECKOUT_BASE, "/checkout/finalizetransaction"),
+        (STEAM_STORE_BASE, "/api/finalizetransaction"),
+    ):
+        try:
+            finalize_payload = _purchase_request_json(
+                f"{base}{path}",
+                form=finalize_form,
+                jar=jar,
+                timeout=remaining(),
+            )
+            break
+        except SteamServiceError as exc:
+            last_error = exc
+            # 401/403/404/405 说明这个入口没有受理交易，可以安全尝试下一个；
+            # 超时/5xx/网络错误时交易可能已经提交，必须按「未确认」处理。
+            if exc.upstream_status in (401, 403, 404, 405):
+                continue
+            ambiguous_finalize = True
+            break
+    if finalize_payload is None:
+        if ambiguous_finalize:
+            raise SteamPurchaseUnconfirmed(
+                "Steam checkout did not confirm the final transaction",
+                transid=transid,
+            )
+        raise SteamServiceError(
+            "Steam checkout could not complete the wallet transaction",
+            status_code=502,
+            code="purchase_finalize_failed",
+        ) from last_error
+    if not _success_flag(finalize_payload.get("success")):
+        raise SteamServiceError(
+            _purchase_detail(finalize_payload, "Steam rejected the wallet transaction"),
+            status_code=502,
+            code="purchase_finalize_failed",
+        )
+
+    verified = False
+    try:
+        status_payload = _purchase_request_json(
+            f"{STEAM_STORE_BASE}/api/gettransactionstatus/",
+            method="GET",
+            params={"cc": country, "l": language, "transid": transid},
+            jar=jar,
+            timeout=remaining(),
+        )
+        verified = _success_flag(status_payload.get("success")) and status_payload.get(
+            "purchaseresultdetail"
+        ) in (0, "0", None)
+    except SteamServiceError:
+        # 交易已完成，校验失败只影响审计，不影响「已扣款」的判断。
+        verified = False
+
+    return {
+        "transid": transid,
+        "total_cents": total_cents,
+        "currency": currency,
+        "verified": verified,
+        "dry_run": False,
+    }
 
 
 # --- 社区奖励模块（需求 10）复用的公开助手 ---
@@ -1319,6 +2056,36 @@ def request_text_get(
         request_headers.update(headers)
     request = Request(_build_url(url, params), headers=request_headers, method="GET")
     body, final_url = _request(request, timeout=timeout)
+    return body.decode("utf-8", errors="replace"), final_url
+
+
+def request_text_get_with_jar(
+    url: str,
+    jar: CookieJar,
+    params: dict[str, object] | None = None,
+    headers: dict[str, str] | None = None,
+    timeout: float | None = None,
+) -> tuple[str, str]:
+    """带 CookieJar 的文本 GET：跟随重定向并保存 Set-Cookie。
+
+    Steam 在 access token 需要刷新时会 ``302 -> login.steampowered.com/jwt/refresh
+    -> store.steampowered.com/login/settoken -> 原页面``；只有像浏览器一样保存
+    中间的 Set-Cookie，才能在跟随重定向后拿到已登录的页面。扁平的 ``Cookie``
+    请求头不保存新 Cookie，会在这里反复重定向。
+    """
+
+    request_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/json",
+        "User-Agent": _BROWSER_USER_AGENT,
+    }
+    if headers:
+        request_headers.update(headers)
+    request = Request(_build_url(url, params), headers=request_headers, method="GET")
+    body, final_url = _request(
+        request,
+        timeout=timeout,
+        cookie_jar=jar,
+    )
     return body.decode("utf-8", errors="replace"), final_url
 
 

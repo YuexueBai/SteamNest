@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import signal
@@ -21,17 +22,53 @@ import time
 from datetime import datetime, timezone
 from typing import Any
 
-from app import cache
+from app import avatar_store, award_orders, cache, events
 from app.config import (
     KAFKA_BOOTSTRAP_SERVERS,
     KAFKA_CONSUMER_GROUP,
     KAFKA_DLQ_TOPIC,
     KAFKA_EVENTS_TOPIC,
+    STEAM_AWARD_DELIVERY_WORKERS,
 )
+from app.framework.http_client import http_gateway
 
 logger = logging.getLogger("steamnest.worker")
 
 _stop = threading.Event()
+_executor_lock = threading.Lock()
+_delivery_pool: ThreadPoolExecutor | None = None
+
+
+def _get_delivery_pool() -> ThreadPoolExecutor:
+    global _delivery_pool
+    with _executor_lock:
+        if _delivery_pool is None:
+            _delivery_pool = ThreadPoolExecutor(
+                max_workers=max(1, STEAM_AWARD_DELIVERY_WORKERS),
+                thread_name_prefix="kafka-award-deliver",
+            )
+        return _delivery_pool
+
+
+def _shutdown_delivery_pool(*, wait: bool = True) -> None:
+    global _delivery_pool
+    with _executor_lock:
+        pool = _delivery_pool
+        _delivery_pool = None
+    if pool is not None:
+        pool.shutdown(wait=wait, cancel_futures=False)
+
+
+def _dispatch_event_action(event_type: str, payload: dict[str, Any]) -> None:
+    """按事件类型触发异步履约动作（在有界线程池内执行，避免阻塞 Kafka 消费心跳）。"""
+
+    if event_type == events.AWARD_ORDER_DELIVERY_REQUESTED:
+        raw_order_id = payload.get("order_id")
+        if raw_order_id is None:
+            raise ValueError("award_order.delivery_requested requires payload.order_id")
+        order_id = int(raw_order_id)
+        _get_delivery_pool().submit(award_orders.deliver_order_by_id, order_id)
+        logger.info("dispatched async award delivery for order_id=%s", order_id)
 
 
 def _handle_message(raw: str | bytes) -> str:
@@ -53,11 +90,15 @@ def _handle_message(raw: str | bytes) -> str:
         return "duplicate"
 
     cache.record_event(event_type, envelope)
+    payload = envelope.get("payload")
+    if isinstance(payload, dict):
+        _dispatch_event_action(event_type, payload)
+
     logger.info(
         "consumed event_id=%s event_type=%s payload_keys=%s",
         event_id,
         event_type,
-        sorted((envelope.get("payload") or {}).keys()),
+        sorted((payload or {}).keys()) if isinstance(payload, dict) else [],
     )
     return "ok"
 
@@ -168,11 +209,15 @@ def main() -> int:
                     logger.warning("Kafka commit failed: %s", exc)
     finally:
         consumer.close()
+        _shutdown_delivery_pool(wait=True)
         try:
             dlq_producer.flush(3)
         except Exception:  # noqa: BLE001
             pass
+        events.close_producer()
         cache.close()
+        avatar_store.shutdown()
+        http_gateway.close()
         logger.info("worker stopped")
 
     return 0

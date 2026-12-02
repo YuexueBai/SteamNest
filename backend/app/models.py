@@ -1,6 +1,16 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    UniqueConstraint,
+    func,
+    text,
+)
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
@@ -27,11 +37,6 @@ class User(Base):
         uselist=False,
     )
     steam_friends: Mapped[list["SteamFriend"]] = relationship(
-        back_populates="user",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
-    steam_gifts: Mapped[list["SteamGift"]] = relationship(
         back_populates="user",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -253,9 +258,20 @@ class ServiceGiftSync(Base):
 
 
 class GameOrder(Base):
-    """游戏购买订单：用户选择游戏并支付后，由服务账号赠送一份库存礼物副本。"""
+    """游戏购买订单：下单按服务账号钱包余额预扣，支付后由该账号采购并赠送。"""
 
     __tablename__ = "game_orders"
+    __table_args__ = (
+        # 同一服务账号同时只允许一个订单处于「扣款中」；跨进程并发时由数据库兜底，
+        # 避免两笔订单互相 abortPendingTransactions 或重复扣款。
+        Index(
+            "uq_game_orders_active_purchase",
+            "service_steam_id",
+            unique=True,
+            sqlite_where=text("purchase_status = 'purchasing'"),
+            postgresql_where=text("purchase_status = 'purchasing'"),
+        ),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
@@ -267,50 +283,48 @@ class GameOrder(Base):
     game_name: Mapped[str] = mapped_column(String(512), nullable=False)
     # 下单时绑定的 SteamID64 快照；赠送前会再次核对绑定关系。
     recipient_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
+    # 下单时选中的服务账号（SteamID64）；赠送时使用该账号的库存与会话。
+    # 旧订单为空时回落到配置里的默认服务账号。
+    service_steam_id: Mapped[str | None] = mapped_column(
+        String(17), nullable=True, index=True
+    )
     price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     currency: Mapped[str] = mapped_column(String(8), nullable=False)
     price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 下单时从该服务账号钱包预扣的金额与币种；非空且未释放才占用可用余额。
+    # 旧订单没有这份快照，reserved_cents 为 0，不参与余额计算。
+    reserved_cents: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    reserved_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    # 取消 / 超时 / 解绑 / 赠送成功时写入；非空表示预扣已释放。
+    reservation_released_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     # pending_payment / paid / gifted / cancelled
     status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_payment", index=True)
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     message: Mapped[str | None] = mapped_column(String(512), nullable=True)
     signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
     gift_id: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    # 自动购买流水：none / purchasing / purchased / failed / unconfirmed / dry_run。
+    # purchased / unconfirmed 表示不能再自动扣款一次，只能等副本或人工核对。
+    purchase_status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="none", index=True
+    )
+    purchase_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    purchase_reference: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    purchase_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    purchase_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    purchased_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    purchase_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    # 未支付订单的礼物锁定截止时间；支付或取消后清空。
+    # 未支付订单的余额预扣截止时间；支付或取消后清空。
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     gifted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class SteamGift(Base):
-    __tablename__ = "steam_gifts"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id", ondelete="CASCADE"),
-        nullable=False,
-        index=True,
-    )
-    # Steam 库存礼物副本的 ID（sendgift 链接里的数字）。
-    gift_id: Mapped[str] = mapped_column(String(32), nullable=False)
-    recipient_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
-    recipient_name: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    message: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    # pending / sent / failed
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
-    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        server_default=func.current_timestamp(),
-    )
-    sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-    user: Mapped[User] = relationship(back_populates="steam_gifts")
 
 
 class AdminUser(Base):
@@ -390,6 +404,17 @@ class AwardOrder(Base):
     """Steam 社区奖励订单：按所选奖励点数计价，由服务账号逐项 AddReaction 交付。"""
 
     __tablename__ = "award_orders"
+    __table_args__ = (
+        Index("ix_award_orders_provider_status", "provider_steam_id", "status"),
+        Index("ix_award_orders_user_status", "user_id", "status"),
+        Index(
+            "ix_award_orders_target_provider_status",
+            "target_steam_id",
+            "provider_steam_id",
+            "status",
+        ),
+        Index("ix_award_orders_status_expires", "status", "expires_at"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(
@@ -409,7 +434,7 @@ class AwardOrder(Base):
     price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
     required_points: Mapped[int] = mapped_column(Integer, nullable=False)
     free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
-    # pending_payment / paid / delivered / partially_delivered / failed / cancelled
+    # pending_payment / paid / delivering / delivered / partially_delivered / failed / cancelled
     status: Mapped[str] = mapped_column(
         String(24), nullable=False, default="pending_payment", index=True
     )

@@ -1,18 +1,14 @@
-from datetime import timedelta
-
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy import select
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import events
-from app.config import ACCESS_TOKEN_EXPIRE_DAYS
 from app.database import get_db
-from app.dependencies import get_current_user
-from app.models import Token, User
-from app.schemas import Credentials, TokenOut, UserOut
-from app.security import create_access_token, hash_password, hash_token, utc_now, verify_password
+from app.dependencies import get_current_user, user_auth_service
+from app.models import SteamAccount, User
+from app.schemas import Credentials, SteamAccountOut, TokenOut, UserOut
+from app.security import hash_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -21,7 +17,9 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 def register(payload: Credentials, db: Session = Depends(get_db)) -> User:
     existing = db.scalar(select(User).where(User.username == payload.username))
     if existing is not None:
-        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="Username already exists")
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT, detail="Username already exists"
+        )
 
     user = User(
         username=payload.username,
@@ -31,7 +29,6 @@ def register(payload: Credentials, db: Session = Depends(get_db)) -> User:
     try:
         db.commit()
     except IntegrityError:
-        # The UNIQUE constraint also protects against two simultaneous registrations.
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -45,40 +42,11 @@ def register(payload: Credentials, db: Session = Depends(get_db)) -> User:
 
 @router.post("/login", response_model=TokenOut)
 def login(payload: Credentials, db: Session = Depends(get_db)) -> TokenOut:
-    user = db.scalar(select(User).where(User.username == payload.username))
-    if user is None or not verify_password(payload.password, user.password_hash):
-        # Same response for unknown username and incorrect password.
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Incorrect username or password",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
-
-    raw_token = create_access_token()
-    now = utc_now()
-    expires_at = now + timedelta(days=ACCESS_TOKEN_EXPIRE_DAYS)
-
-    # SQLite upsert keeps the one-token-per-user rule atomic on repeated/concurrent logins.
-    statement = sqlite_insert(Token).values(
-        user_id=user.id,
-        token_hash=hash_token(raw_token),
-        expires_at=expires_at,
-        created_at=now,
+    user = user_auth_service.authenticate_credentials(
+        db, payload.username, payload.password
     )
-    statement = statement.on_conflict_do_update(
-        index_elements=[Token.user_id],
-        set_={
-            "token_hash": statement.excluded.token_hash,
-            "expires_at": statement.excluded.expires_at,
-            "created_at": statement.excluded.created_at,
-        },
-    )
-    db.execute(statement)
-    db.commit()
-
+    raw_token, expires_at = user_auth_service.issue_token(db, user.id)
     events.publish_event(events.USER_LOGGED_IN, {"user_id": user.id}, key=user.id)
-
-    # Only the raw token is returned once; the database stores its SHA-256 digest.
     return TokenOut(access_token=raw_token, expires_at=expires_at)
 
 
@@ -87,10 +55,7 @@ def logout(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    token_row = db.get(Token, current_user.id)
-    if token_row is not None:
-        db.delete(token_row)
-        db.commit()
+    user_auth_service.revoke_token(db, current_user.id)
     events.publish_event(
         events.USER_LOGGED_OUT, {"user_id": current_user.id}, key=current_user.id
     )
@@ -98,5 +63,13 @@ def logout(
 
 
 @router.get("/me", response_model=UserOut)
-def me(current_user: User = Depends(get_current_user)) -> User:
-    return current_user
+def me(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> UserOut:
+    binding = db.get(SteamAccount, current_user.id)
+    return UserOut(
+        id=current_user.id,
+        username=current_user.username,
+        steam_account=SteamAccountOut.model_validate(binding) if binding is not None else None,
+    )

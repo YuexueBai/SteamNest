@@ -8,5 +8,14 @@
 *.py[cod]
 backend/app.db
 serviceAccounts.json
+# 头像本地缓存（后端运行时写入；前端同步脚本写入 backend 之外的同名目录）
+avatars/*
+!avatars/users/
+!avatars/providers/
+avatars/users/*
+avatars/providers/*
+!avatars/users/.gitkeep
+!avatars/providers/.gitkeep
 # 真实服务账号凭据（Cookie + API Key），只放本地，绝不提交
 backend/config/ServiceAccount.json
+backend/app.db-*

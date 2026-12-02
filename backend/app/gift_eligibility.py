@@ -25,7 +25,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import app.service_friends as service_friends
-import app.steam_service as steam_service
 from app.config import (
     STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE,
     STEAM_GIFT_MIN_FRIEND_DAYS,
@@ -163,21 +162,26 @@ def check_service_gift_eligibility(
     user_id: int,
     *,
     refresh: bool = False,
+    service_steam_id: str | None = None,
 ) -> GiftEligibility:
     """判断当前用户绑定账号能否接收服务账号的礼物。
 
-    ``refresh=True`` 时会实时刷新服务账号好友缓存（含 Steam API 的 friend_since）；
-    默认优先使用长期缓存，避免每次浏览游戏都访问 Steam。
+    ``service_steam_id`` 指定要检查的服务账号（页面上的选择）；为空时取启用列表
+    里的第一个。``refresh=True`` 时会实时刷新该账号的好友缓存（含 Steam API 的
+    friend_since）；默认优先使用长期缓存。
     """
+
+    from app import service_accounts
 
     binding = db.get(SteamAccount, user_id)
     if binding is None:
         raise SteamServiceError("Bind a Steam account first", status_code=409)
 
-    service_steam_id = (
-        steam_service.service_account_steam_id()
-        or service_friends.cached_service_steam_id(db)
-    )
+    account = service_accounts.resolve_account(service_steam_id)
+    if account is not None:
+        service_steam_id = account.steam_id
+    if not service_steam_id:
+        service_steam_id = service_friends.cached_service_steam_id(db)
     if not service_steam_id:
         raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
 
@@ -188,7 +192,9 @@ def check_service_gift_eligibility(
     # 好友缓存/时间记录缺失时回源一次；回源失败但仍有旧好友缓存时继续使用缓存。
     if refresh or friend is None or tracking is None:
         try:
-            friends, synced_service_steam_id, _ = service_friends.sync_service_friends(db)
+            friends, synced_service_steam_id, _ = service_friends.sync_service_friends(
+                db, service_steam_id
+            )
         except SteamServiceError:
             if friend is None:
                 raise
@@ -273,11 +279,17 @@ def check_service_gift_eligibility(
 
 
 def ensure_service_gift_eligibility(
-    db: Session, user_id: int, *, refresh: bool = False
+    db: Session,
+    user_id: int,
+    *,
+    refresh: bool = False,
+    service_steam_id: str | None = None,
 ) -> GiftEligibility:
     """下单/赠送前调用；不满足条件时抛出带明确原因的错误。"""
 
-    eligibility = check_service_gift_eligibility(db, user_id, refresh=refresh)
+    eligibility = check_service_gift_eligibility(
+        db, user_id, refresh=refresh, service_steam_id=service_steam_id
+    )
     if eligibility.eligible:
         return eligibility
 

@@ -15,6 +15,9 @@ x-backend-environment: &backend-environment
   KAFKA_DLQ_TOPIC: ${KAFKA_DLQ_TOPIC:-steamnest.events.dlq}
   KAFKA_CONSUMER_GROUP: ${KAFKA_CONSUMER_GROUP:-steamnest-worker}
   KAFKA_CLIENT_ID: steamnest-api
+  # 头像本地缓存（用户/服务账号），随 steamnest-data 卷持久化。
+  AVATAR_STORAGE_DIR: ${AVATAR_STORAGE_DIR:-/data/avatars}
+  AVATAR_PUBLIC_BASE: ${AVATAR_PUBLIC_BASE:-/avatars}
 
 services:
   redis:

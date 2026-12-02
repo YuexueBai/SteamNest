@@ -12,14 +12,16 @@ from fastapi import (
     Response,
     status,
 )
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.award_orders as award_orders
 import app.friend_requests as friend_requests
 import app.game_catalog as game_catalog
 import app.game_orders as game_orders
 import app.gift_eligibility as gift_eligibility
+import app.service_accounts as service_accounts
 import app.service_friends as service_friends
 import app.steam_service as steam_service
 from app import cache, events
@@ -38,13 +40,13 @@ from app.models import (
     ServiceFriendRequest,
     SteamAccount,
     SteamFriend,
-    SteamGift,
     User,
 )
 from app.schemas import (
     GameOrderCreate,
     GameOrderOut,
     GiftEligibilityOut,
+    GiftProviderOut,
     PaymentCallbackIn,
     ServiceFriendOut,
     ServiceFriendRequestOut,
@@ -59,10 +61,6 @@ from app.schemas import (
     SteamGameListOut,
     SteamGamePriceOut,
     SteamGameSummaryOut,
-    SteamGiftCreate,
-    SteamGiftInventoryItemOut,
-    SteamGiftInventoryOut,
-    SteamGiftOut,
     SteamIdInput,
     SteamServiceFriendsOut,
 )
@@ -160,13 +158,65 @@ def _sort_friends(friends: list[SteamFriend]) -> list[SteamFriend]:
     )
 
 
-def _refresh_service_gift_cache(db: Session) -> None:
-    """列表/详情接口尽力刷新服务账号礼物库存；未配置时静默跳过。"""
+def _unknown_balance() -> dict:
+    return {
+        "balance_status": "unknown",
+        "balance_cents": None,
+        "balance_currency": None,
+        "balance_formatted": None,
+        "balance_error": None,
+    }
+
+
+def _balance_for(db: Session, provider_steam_id: str | None) -> dict:
+    """所选服务账号的余额与可用余额；未配置或已被禁用时按未知处理，不阻塞目录浏览。
+
+    ``balance_cents`` 仍是钱包原始余额；``available_cents`` 额外扣除本站未释放的预扣，
+    用于判断现在还能不能再下一单。前端只展示原始余额。
+    """
 
     try:
-        game_orders.sync_service_gifts(db)
+        account = service_accounts.resolve_account(provider_steam_id)
     except SteamServiceError:
-        pass
+        return _unknown_balance()
+    if account is None:
+        return _unknown_balance()
+    balance = service_accounts.cached_wallet_balance(account)
+    cents = balance.get("balance_cents")
+    if balance.get("balance_status") != "ready" or cents is None:
+        return balance
+    held = game_orders.reserved_cents(
+        db, account.steam_id, game_orders.currency_code(balance.get("balance_currency"))
+    )
+    return {
+        **balance,
+        "reserved_cents": held,
+        "available_cents": max(0, int(cents) - held),
+    }
+
+
+def _purchase_state(
+    price: dict | None, balance: dict
+) -> tuple[bool | None, str | None]:
+    """余额能否覆盖当前价格；未知时返回 null，让前端保持可点击。
+
+    服务账号钱包与商店在同一地区部署，这里直接比较最小货币单位；币种不一致时
+    由下单接口做最终校验，不在浏览阶段误禁用。
+    """
+
+    if not price:
+        return None, None
+    final_cents = price.get("final_cents")
+    if final_cents is None:
+        return None, None
+    available = balance.get("available_cents")
+    if available is None:
+        available = balance.get("balance_cents")
+    if balance.get("balance_status") != "ready" or available is None:
+        return None, None
+    if available >= int(final_cents):
+        return True, None
+    return False, "insufficient_balance"
 
 
 def _game_summary(
@@ -176,14 +226,16 @@ def _game_summary(
     image_url: str | None,
     price: dict | None,
     category: str | None,
-    stock: dict[int, int],
+    balance: dict,
 ) -> SteamGameSummaryOut:
+    purchasable, reason = _purchase_state(price, balance)
     return SteamGameSummaryOut(
         app_id=app_id,
         name=name,
         image_url=image_url,
         price=SteamGamePriceOut(**price) if price else None,
-        available_gifts=stock.get(app_id, 0),
+        purchasable=purchasable,
+        purchase_block_reason=reason,
         category=category,
     )
 
@@ -230,51 +282,6 @@ def _sync_friends(db: Session, user_id: int, steam_id: str) -> tuple[list[SteamF
 
     synced = db.scalars(select(SteamFriend).where(SteamFriend.user_id == user_id)).all()
     return _sort_friends(list(synced)), now
-
-
-def _resolve_gift_recipient(
-    db: Session,
-    user_id: int,
-    account_steam_id: str,
-    recipient_steam_id: str,
-) -> SteamFriend | None:
-    """确认收礼人是绑定账号的 Steam 好友，并返回缓存资料。
-
-    Steam Web API Key 未配置或好友列表不可见时返回 None（由 Steam 商店最终校验）。
-    """
-
-    friend = db.scalar(
-        select(SteamFriend).where(
-            SteamFriend.user_id == user_id,
-            SteamFriend.friend_steam_id == recipient_steam_id,
-        )
-    )
-    if friend is not None:
-        return friend
-
-    if steam_service.steam_api_configured():
-        try:
-            friends, _ = _sync_friends(db, user_id, account_steam_id)
-        except SteamServiceError:
-            friends = None
-        if friends is not None:
-            for friend in friends:
-                if friend.friend_steam_id == recipient_steam_id:
-                    return friend
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Recipient is not in the Steam friend list",
-            )
-
-    cached_count = db.scalar(
-        select(func.count()).select_from(SteamFriend).where(SteamFriend.user_id == user_id)
-    )
-    if cached_count:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Recipient is not in the Steam friend list",
-        )
-    return None
 
 
 @router.get("/binding", response_model=SteamBindingOut)
@@ -420,9 +427,10 @@ def unbind_steam_account(
         steam_id = binding.steam_id
         # 解绑前撤回仍占用服务账号好友位的待处理请求，避免好友位泄漏。
         friend_requests.cancel_pending_for_user(db, current_user.id)
-        # 未支付订单锁定的礼物副本也要释放，已支付订单保留等待人工处理。
+        # 未支付的游戏与社区奖励订单都要释放预占资源，已支付订单保留等待人工/重试处理。
         game_orders.cancel_pending_orders_for_user(db, current_user.id)
-        # 好友缓存属于这个绑定账号，解绑时一并清理；赠送记录作为历史保留。
+        award_orders.cancel_pending_orders_for_user(db, current_user.id)
+        # 好友缓存属于这个绑定账号，解绑时一并清理。
         db.execute(delete(SteamFriend).where(SteamFriend.user_id == current_user.id))
         db.delete(binding)
         db.commit()
@@ -473,36 +481,39 @@ def list_steam_friends(
 @router.get("/service/friends", response_model=SteamServiceFriendsOut)
 def list_service_friends(
     refresh: bool = False,
+    service_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SteamServiceFriendsOut:
     """读取目标服务账号的好友，并匹配已绑定这些 Steam 账号的站点用户。
 
-    好友来自从 AutoTrade 复用/拷贝的 Steam 社区 Cookie（见 STEAM_SERVICE_COOKIE /
-    STEAM_SERVICE_COOKIE_FILE），因此不要求当前登录账号已绑定 Steam。
-    默认读取长期好友缓存；refresh=true 时实时回源并刷新缓存。
+    好友来自服务账号配置文件（与社区奖励共用），``service_steam_id`` 指定要查看的
+    服务账号，为空时使用启用列表的第一个。默认读取长期好友缓存；refresh=true 时
+    实时回源并刷新缓存。
     """
 
     source = "cache"
     try:
-        service_steam_id = steam_service.service_account_steam_id()
+        account = service_accounts.resolve_account(service_steam_id)
+        if account is None:
+            raise SteamServiceError(
+                "Steam service account SteamID64 is not configured; "
+                "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+                status_code=503,
+            )
+        service_steam_id = account.steam_id
         if refresh:
-            cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(db)
+            cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(
+                db, service_steam_id
+            )
             source = "steam"
         else:
-            if not service_steam_id:
-                # 未配置 Cookie 时仍可读取上一次同步留下的长期缓存。
-                service_steam_id = service_friends.cached_service_steam_id(db)
-            if not service_steam_id:
-                raise SteamServiceError(
-                    "Steam service account SteamID64 is not configured; "
-                    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
-                    status_code=503,
-                )
             cached_friends, synced_at = service_friends.get_cached_friends(db, service_steam_id)
             if synced_at is None:
                 # 从未同步过：首次请求回源并建立缓存。
-                cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(db)
+                cached_friends, service_steam_id, synced_at = service_friends.sync_service_friends(
+                    db, service_steam_id
+                )
                 source = "steam"
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -548,8 +559,12 @@ def list_service_friends(
         )
     )
 
+    service_profile = award_orders.resolve_service_profile(service_steam_id)
+
     return SteamServiceFriendsOut(
         service_steam_id=service_steam_id,
+        service_personaname=service_profile.get("personaname"),
+        service_avatar_url=service_profile.get("avatar_url"),
         friend_count=len(items),
         matched_count=sum(1 for item in items if item.user_id is not None),
         friends=items,
@@ -571,16 +586,20 @@ def get_friend_request(
 
 @router.post("/friend-requests", response_model=ServiceFriendRequestOut)
 def create_friend_request(
+    provider_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> ServiceFriendRequest:
-    """以服务账号身份向当前账号绑定的 Steam 账号发起好友请求。
+    """以选中的服务账号身份向当前账号绑定的 Steam 账号发起好友请求。
 
-    5 分钟内未处理会自动取消，释放服务账号好友位。
+    5 分钟内未处理会自动取消，释放服务账号好友位；不指定服务账号时使用启用列表
+    的第一个账号。
     """
 
     try:
-        return friend_requests.ensure_friend_request(db, current_user.id)
+        return friend_requests.ensure_friend_request(
+            db, current_user.id, provider_steam_id
+        )
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -602,11 +621,13 @@ def cancel_friend_request(
 @router.get("/gift-eligibility", response_model=GiftEligibilityOut)
 def get_gift_eligibility(
     refresh: bool = False,
+    provider_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> GiftEligibilityOut:
     """服务账号向当前绑定账号赠送游戏的资格。
 
+    ``provider_steam_id`` 指定页面选中的服务账号；为空时使用启用列表的第一个。
     需求 8：Steam 对好友时长有限制，下单/赠送前至少要确认成为好友满
     ``STEAM_GIFT_MIN_FRIEND_DAYS`` 天（默认 30 天）。refresh=true 时实时刷新
     服务账号好友缓存并从 Steam Web API 获取精确的 friend_since。
@@ -614,150 +635,88 @@ def get_gift_eligibility(
 
     try:
         eligibility = gift_eligibility.check_service_gift_eligibility(
-            db, current_user.id, refresh=refresh
+            db,
+            current_user.id,
+            refresh=refresh,
+            service_steam_id=provider_steam_id,
         )
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-    return GiftEligibilityOut(**eligibility.__dict__)
+    service_profile = award_orders.resolve_service_profile(eligibility.service_steam_id)
+    account = (
+        service_accounts.find_account(eligibility.service_steam_id)
+        if eligibility.service_steam_id
+        else None
+    )
+    balance = (
+        service_accounts.cached_wallet_balance(account) if account else _unknown_balance()
+    )
+    return GiftEligibilityOut(
+        **eligibility.__dict__,
+        service_personaname=service_profile.get("personaname"),
+        service_avatar_url=service_profile.get("avatar_url"),
+        **balance,
+    )
 
 
-@router.get("/gifts/inventory", response_model=SteamGiftInventoryOut)
-def list_gift_inventory(
+@router.get("/gift-providers", response_model=list[GiftProviderOut])
+def list_gift_providers(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> SteamGiftInventoryOut:
-    """列出绑定账号库存中可赠送的游戏礼物副本。"""
-
-    binding = _require_binding(db, current_user.id)
-    try:
-        gifts = steam_service.fetch_gift_inventory(binding.steam_id)
-    except SteamServiceError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
-
-    return SteamGiftInventoryOut(
-        gifts=[SteamGiftInventoryItemOut(**gift) for gift in gifts]
-    )
-
-
-@router.get("/gifts", response_model=list[SteamGiftOut])
-def list_steam_gifts(
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> list[SteamGift]:
-    """返回当前账号的赠送记录（最新在前）。"""
-
-    return list(
-        db.scalars(
-            select(SteamGift)
-            .where(SteamGift.user_id == current_user.id)
-            .order_by(SteamGift.id.desc())
-        ).all()
-    )
-
-
-@router.post("/gifts", response_model=SteamGiftOut, status_code=status.HTTP_201_CREATED)
-def create_steam_gift(
-    payload: SteamGiftCreate,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> SteamGift:
-    """把绑定账号库存中的礼物副本赠送给 Steam 好友。"""
-
-    binding = _require_binding(db, current_user.id)
-    recipient_steam_id = normalize_steam_id(payload.recipient_steam_id)
-
-    if recipient_steam_id == binding.steam_id:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Cannot send a gift to yourself",
-        )
-
-    if not steam_service.store_session_configured():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="Steam store session is not configured",
-        )
-
-    # steamLoginSecure 中带有账号 SteamID64；会话必须属于当前绑定的 Steam 账号。
-    session_steam_id = steam_service.store_session_steam_id()
-    if session_steam_id is not None and session_steam_id != binding.steam_id:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Steam store session does not belong to the bound Steam account",
-        )
-
-    friend = _resolve_gift_recipient(
-        db,
-        current_user.id,
-        binding.steam_id,
-        recipient_steam_id,
-    )
-
-    gift = SteamGift(
-        user_id=current_user.id,
-        gift_id=payload.gift_id,
-        recipient_steam_id=recipient_steam_id,
-        recipient_name=friend.personaname if friend is not None else None,
-        message=payload.message or None,
-        signature=payload.signature or None,
-        status="pending",
-        created_at=utc_now(),
-    )
-    db.add(gift)
-    db.commit()
-    db.refresh(gift)
+) -> list[GiftProviderOut]:
+    """可选的赠送服务账号及各自的赠送资格（好友缓存优先，缺缓存时回源一次）。"""
 
     try:
-        steam_service.send_gift(
-            gift_id=gift.gift_id,
-            recipient_steam_id=recipient_steam_id,
-            recipient_name=gift.recipient_name,
-            message=gift.message,
-            signature=gift.signature,
-        )
+        accounts = service_accounts.list_accounts()
     except SteamServiceError as exc:
-        gift.status = "failed"
-        gift.error = exc.detail[:500]
-        db.commit()
-        db.refresh(gift)
-        events.publish_event(
-            events.STEAM_GIFT_FAILED,
-            {
-                "user_id": current_user.id,
-                "gift_id": gift.gift_id,
-                "recipient_steam_id": recipient_steam_id,
-                "error": exc.detail[:200],
-            },
-            key=current_user.id,
-        )
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    gift.status = "sent"
-    gift.sent_at = utc_now()
-    gift.error = None
-    db.commit()
-    db.refresh(gift)
-    events.publish_event(
-        events.STEAM_GIFT_SENT,
-        {
-            "user_id": current_user.id,
-            "gift_id": gift.gift_id,
-            "recipient_steam_id": recipient_steam_id,
-        },
-        key=current_user.id,
-    )
-    return gift
+    providers: list[GiftProviderOut] = []
+    for account in accounts:
+        profile = award_orders.resolve_service_profile(account.steam_id)
+        base = {
+            "steam_id": account.steam_id,
+            "nickname": account.nickname or profile.get("personaname"),
+            "avatar_url": profile.get("avatar_url"),
+        }
+        try:
+            eligibility = gift_eligibility.check_service_gift_eligibility(
+                db, current_user.id, service_steam_id=account.steam_id
+            )
+        except SteamServiceError as exc:
+            # 单个账号的 Cookie 失效不影响其它账号展示。
+            providers.append(
+                GiftProviderOut(
+                    **base,
+                    eligible=False,
+                    reason="unavailable",
+                    error=exc.detail,
+                    **_unknown_balance(),
+                )
+            )
+            continue
+        providers.append(
+            GiftProviderOut(
+                **base,
+                eligible=eligibility.eligible,
+                reason=eligibility.reason,
+                friendship_days=eligibility.friendship_days,
+                required_friend_days=eligibility.required_friend_days,
+                **service_accounts.cached_wallet_balance(account),
+            )
+        )
+    return providers
 
 
 @router.get("/games/featured", response_model=SteamGameListOut)
 def list_featured_games(
+    provider_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
     """Steam 商店热销/新品/特惠，作为游戏选择页的默认推荐。"""
 
-    _refresh_service_gift_cache(db)
     cache_key = (
         f"steamnest:cache:steam:featured:"
         f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}"
@@ -769,7 +728,7 @@ def list_featured_games(
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
-    stock = game_catalog.available_gift_counts(db, [item["app_id"] for item in items])
+    balance = _balance_for(db, provider_steam_id)
     games = [
         _game_summary(
             app_id=item["app_id"],
@@ -777,7 +736,7 @@ def list_featured_games(
             image_url=item.get("image_url"),
             price=item.get("price"),
             category=item.get("category"),
-            stock=stock,
+            balance=balance,
         )
         for item in items
     ]
@@ -804,6 +763,7 @@ def list_games(
     query: str = "",
     page: int = 1,
     page_size: int = 20,
+    provider_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
@@ -818,7 +778,7 @@ def list_games(
             detail="page_size must be between 1 and 100",
         )
 
-    _refresh_service_gift_cache(db)
+    balance = _balance_for(db, provider_steam_id)
     term = query.strip()
 
     if term:
@@ -837,7 +797,6 @@ def list_games(
             items = None
         # 商店没有匹配结果时也回退到本地目录，避免冷门游戏被漏掉。
         if items:
-            stock = game_catalog.available_gift_counts(db, [item["app_id"] for item in items])
             games = [
                 _game_summary(
                     app_id=item["app_id"],
@@ -845,7 +804,7 @@ def list_games(
                     image_url=item.get("image_url"),
                     price=item.get("price"),
                     category=None,
-                    stock=stock,
+                    balance=balance,
                 )
                 for item in items
             ]
@@ -863,7 +822,6 @@ def list_games(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     rows, total = game_catalog.search_catalog(db, term, page, page_size)
-    stock = game_catalog.available_gift_counts(db, [row.app_id for row in rows])
     games = [
         _game_summary(
             app_id=row.app_id,
@@ -872,7 +830,7 @@ def list_games(
             or _STEAM_HEADER_IMAGE_URL.format(app_id=row.app_id),
             price=game_catalog.game_price(row),
             category=None,
-            stock=stock,
+            balance=balance,
         )
         for row in rows
     ]
@@ -888,6 +846,7 @@ def list_games(
 @router.get("/games/{app_id}", response_model=SteamGameDetailOut)
 def get_game_detail(
     app_id: int,
+    provider_steam_id: str | None = None,
     current_user: User = Depends(get_current_user),
     _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
@@ -910,9 +869,14 @@ def get_game_detail(
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
     game_catalog.save_game_details(db, details)
-    _refresh_service_gift_cache(db)
-    stock = game_catalog.available_gift_counts(db, [app_id]).get(app_id, 0)
-    return SteamGameDetailOut(**details, available_gifts=stock)
+    purchasable, reason = _purchase_state(
+        details.get("price"), _balance_for(db, provider_steam_id)
+    )
+    return SteamGameDetailOut(
+        **details,
+        purchasable=purchasable,
+        purchase_block_reason=reason,
+    )
 
 
 @router.get("/orders", response_model=list[GameOrderOut])
@@ -933,7 +897,7 @@ def create_game_order(
     _feature: None = Depends(require_feature("game_shop")),
     db: Session = Depends(get_db),
 ) -> GameOrder:
-    """选择游戏并创建待支付订单，同时锁定一份服务账号礼物副本。"""
+    """选择游戏并创建待支付订单，同时按所选服务账号的钱包余额预扣。"""
 
     try:
         return game_orders.create_order(
@@ -942,6 +906,7 @@ def create_game_order(
             payload.app_id,
             payload.message or None,
             payload.signature or None,
+            payload.provider_steam_id,
         )
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
@@ -950,10 +915,11 @@ def create_game_order(
 @router.post("/orders/payment-callback", response_model=GameOrderOut)
 def game_order_payment_callback(
     payload: PaymentCallbackIn,
+    background: BackgroundTasks,
     x_payment_secret: str | None = Header(default=None, alias="X-Payment-Secret"),
     db: Session = Depends(get_db),
 ) -> GameOrder:
-    """外部支付系统回调：确认付款后立即由服务账号赠送游戏。
+    """外部支付系统回调：确认付款后立即返回，赠送/扣款在后台完成。
 
     回调不依赖站点登录态，通过共享密钥（STEAM_PAYMENT_CALLBACK_SECRET）鉴权。
     """
@@ -976,7 +942,11 @@ def game_order_payment_callback(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Order not found")
 
     try:
-        return game_orders.mark_paid(db, order, payload.payment_reference)
+        order = game_orders.mark_paid(
+            db, order, payload.payment_reference, deliver=False
+        )
+        background.add_task(game_orders.deliver_order_by_id, order.id)
+        return order
     except SteamServiceError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
@@ -1026,7 +996,7 @@ def cancel_game_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> GameOrder:
-    """取消尚未支付的订单并释放锁定的礼物副本。"""
+    """取消尚未支付的订单并释放预扣余额。"""
 
     try:
         return game_orders.cancel_order(db, current_user.id, order_id)

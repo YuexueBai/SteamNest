@@ -10,7 +10,7 @@
 // Exact API endpoints that have no frontend page of the same name.
 const API_EXACT = new Set(["/features", "/docs", "/openapi.json", "/health"]);
 // API namespaces. Match only deeper paths: `/admin` itself is admin.html.
-const API_PREFIXES = ["/auth", "/steam", "/admin", "/system"];
+const API_PREFIXES = ["/auth", "/steam", "/admin", "/system", "/avatars"];
 
 function isApiPath(pathname) {
   if (API_EXACT.has(pathname)) {
@@ -29,6 +29,11 @@ function jsonError(status, detail) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+
+    // frontend/ 只保留管理后台，根路径跳转过去；用户端由独立项目提供。
+    if (url.pathname === "/") {
+      return Response.redirect(new URL("/admin.html", url).toString(), 302);
+    }
 
     if (!isApiPath(url.pathname)) {
       return env.ASSETS.fetch(request);

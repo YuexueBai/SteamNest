@@ -12,6 +12,7 @@
       "/steam/*",
       "/admin/*",
       "/system/*",
+      "/avatars/*",
       "/docs",
       "/docs/*",
       "/openapi.json",

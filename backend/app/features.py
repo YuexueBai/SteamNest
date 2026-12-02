@@ -1,9 +1,7 @@
 """付费服务上线开关（需求 9）。
 
-开关只覆盖有收费的服务：游戏出售（game_shop）与社区奖励（community_rewards）。
-Steam 绑定、好友、好友请求、赠送自己库存礼物、赠送资格查询等免费功能不纳入开关。
-
-feature_flags 每次请求实时读库，不做进程内缓存，后台修改后立即生效。
+使用框架层 `app_cache`（L1 短缓存 + L2 Redis，标签 `features`）加速高频读，
+管理端修改开关时立即失效缓存，保持近实时一致。
 """
 
 from dataclasses import dataclass
@@ -16,8 +14,14 @@ from sqlalchemy.orm import Session
 
 from app import events
 from app.database import get_db
+from app.framework.cache import app_cache
 from app.models import AdminUser, FeatureFlag
 from app.security import utc_now
+
+_FEATURE_CACHE_KEY = "features:map"
+_FEATURE_CACHE_TAG = "features"
+_FEATURE_CACHE_TTL_SECONDS = 30.0
+_FEATURE_CACHE_L1_SECONDS = 3.0
 
 
 @dataclass(frozen=True)
@@ -42,7 +46,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         key="community_rewards",
         name="社区奖励",
-        description="Steam 社区奖励购买；需求 10 上线后生效。",
+        description="Steam 社区奖励购买；关闭后已有订单仍可查看、支付、取消与重试交付。",
         default_enabled=False,
     ),
 )
@@ -72,13 +76,33 @@ def ensure_feature_defaults(db: Session) -> None:
         )
         db.execute(statement)
     db.commit()
+    app_cache.invalidate(_FEATURE_CACHE_KEY, tags=(_FEATURE_CACHE_TAG,))
+
+
+def get_feature_map(db: Session) -> dict[str, bool]:
+    """单次 SQL + 多级缓存读取全部功能开关映射。"""
+
+    def _load() -> dict[str, bool]:
+        rows = {row.key: bool(row.enabled) for row in db.scalars(select(FeatureFlag)).all()}
+        return {
+            definition.key: rows.get(definition.key, definition.default_enabled)
+            for definition in FEATURE_DEFINITIONS
+        }
+
+    return app_cache.get_or_load(
+        _FEATURE_CACHE_KEY,
+        _load,
+        ttl=_FEATURE_CACHE_TTL_SECONDS,
+        l1_ttl=_FEATURE_CACHE_L1_SECONDS,
+        tags=(_FEATURE_CACHE_TAG,),
+        use_redis=True,
+    ).value
 
 
 def is_feature_enabled(db: Session, key: str) -> bool:
-    row = db.get(FeatureFlag, key)
-    if row is not None:
-        return bool(row.enabled)
-    # 理论上启动时会补齐所有 key；缺行时回退到代码中的默认值。
+    feature_map = get_feature_map(db)
+    if key in feature_map:
+        return feature_map[key]
     definition = get_feature_definition(key)
     return bool(definition.default_enabled) if definition is not None else False
 
@@ -87,22 +111,28 @@ def list_feature_states(db: Session) -> list[dict[str, object]]:
     """按 FEATURE_DEFINITIONS 的顺序返回后台展示所需的全部状态。"""
 
     rows = {row.key: row for row in db.scalars(select(FeatureFlag)).all()}
-    admin_cache: dict[int, AdminUser | None] = {}
-    states: list[dict[str, object]] = []
+    admin_ids = {
+        row.updated_by_admin_id
+        for row in rows.values()
+        if row.updated_by_admin_id is not None
+    }
+    admin_names: dict[int, str] = {}
+    if admin_ids:
+        for admin in db.scalars(
+            select(AdminUser).where(AdminUser.id.in_(admin_ids))
+        ).all():
+            admin_names[admin.id] = admin.username
 
+    states: list[dict[str, object]] = []
     for definition in FEATURE_DEFINITIONS:
         row = rows.get(definition.key)
         enabled = bool(row.enabled) if row is not None else definition.default_enabled
         updated_at: datetime | None = row.updated_at if row is not None else None
-        updated_by: str | None = None
-        if row is not None and row.updated_by_admin_id is not None:
-            if row.updated_by_admin_id not in admin_cache:
-                admin_cache[row.updated_by_admin_id] = db.get(
-                    AdminUser, row.updated_by_admin_id
-                )
-            admin = admin_cache[row.updated_by_admin_id]
-            updated_by = admin.username if admin is not None else None
-
+        updated_by = (
+            admin_names.get(row.updated_by_admin_id)
+            if row is not None and row.updated_by_admin_id is not None
+            else None
+        )
         states.append(
             {
                 "key": definition.key,
@@ -113,7 +143,6 @@ def list_feature_states(db: Session) -> list[dict[str, object]]:
                 "updated_by": updated_by,
             }
         )
-
     return states
 
 
@@ -140,9 +169,10 @@ def set_feature_enabled(db: Session, key: str, enabled: bool, admin_id: int) -> 
     )
     db.execute(statement)
     db.commit()
+    app_cache.invalidate(_FEATURE_CACHE_KEY, tags=(_FEATURE_CACHE_TAG,))
 
     row = db.get(FeatureFlag, key)
-    if row is None:  # pragma: no cover - 正常 upsert 后必然存在
+    if row is None:  # pragma: no cover
         raise RuntimeError(f"Feature flag was not persisted: {key}")
 
     events.publish_event(

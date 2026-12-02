@@ -4,7 +4,7 @@ from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.features import FEATURE_DEFINITIONS, is_feature_enabled
+from app.features import get_feature_map
 from app.schemas import FeatureStatesOut
 
 router = APIRouter(tags=["features"])
@@ -14,9 +14,4 @@ router = APIRouter(tags=["features"])
 def list_features(db: Session = Depends(get_db)) -> FeatureStatesOut:
     """无需登录；只暴露开关布尔值，不含敏感信息。"""
 
-    return FeatureStatesOut(
-        features={
-            definition.key: is_feature_enabled(db, definition.key)
-            for definition in FEATURE_DEFINITIONS
-        }
-    )
+    return FeatureStatesOut(features=get_feature_map(db))

@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session
 
 import app.steam_service as steam_service
 from app.config import STEAM_GAME_CATALOG_TTL_SECONDS
-from app.models import ServiceGift, SteamGame, SteamGameCatalogSync
+from app.models import SteamGame, SteamGameCatalogSync
 from app.security import ensure_utc, utc_now
 
 _CATALOG_ROW_ID = 1
@@ -181,27 +181,3 @@ def game_price(game: SteamGame) -> dict | None:
         "initial_formatted": game.price_initial_formatted,
         "final_formatted": game.price_final_formatted,
     }
-
-
-def available_gift_counts(db: Session, app_ids: list[int]) -> dict[int, int]:
-    """统计服务账号库存中每个游戏当前可用的礼物副本数量。"""
-
-    unique_ids = list(dict.fromkeys(app_ids))
-    if not unique_ids:
-        return {}
-
-    statement = (
-        select(ServiceGift.app_id, func.count())
-        .where(
-            ServiceGift.status == "available",
-            ServiceGift.app_id.in_(unique_ids),
-        )
-        .group_by(ServiceGift.app_id)
-    )
-    # 只统计当前服务账号的库存；切换服务账号后旧库存不应展示给用户。
-    service_steam_id = steam_service.service_account_steam_id()
-    if service_steam_id:
-        statement = statement.where(ServiceGift.service_steam_id == service_steam_id)
-
-    rows = db.execute(statement).all()
-    return {int(app_id): int(count) for app_id, count in rows if app_id is not None}

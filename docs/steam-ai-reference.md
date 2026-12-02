@@ -2,7 +2,7 @@
 
 > 生成时间：2026-11-13
 > 关联项目：SteamNest（需求 4）
-> 用途：记录本次 Steam 好友、库存礼物与游戏赠送逻辑的参考实现，供后续复用/对照。
+> 用途：记录本次 Steam 好友、钱包结账与游戏赠送逻辑的参考实现，供后续复用/对照。
 >
 > 说明：本记录原计划保存到 `E:\projects\AutoTrade`，但当前会话没有该目录的读写权限，
 > 因此暂存于 SteamNest 仓库；获得权限后可直接复制到 AutoTrade。
@@ -161,6 +161,69 @@ sessionid=<sessionid>
 - 失败：页面包含 “There was a problem” / “unable to send” / “无法赠送”等文案。
 - **无法确认成功时不要当作成功处理**，避免重复赠送；应记录失败并提示用户到 Steam 库存核对。
 
+## 4.4 自动购买（钱包结账，内部接口）
+
+Steam 没有公开的「购买游戏」Web API，自动购买复用商店网页的结账链路（非官方接口，
+页面改版时可能失效）。服务账号需要已登录的商店会话与足够钱包余额。
+
+```http
+POST https://store.steampowered.com/cart/addtocart
+Content-Type: application/x-www-form-urlencoded
+
+action=add_to_cart
+subid=<package_id>
+quantity=1
+isgift=1
+sessionid=<sessionid>
+```
+
+```http
+GET https://store.steampowered.com/api/getcart/?cc=CN&l=english
+```
+
+- 返回 `cart.gid`（64 位购物车 ID）与 `packages[].price.final` / `currency`；
+  加购后必须用它复核金额与币种，与订单快照不一致时立即中止。
+
+```http
+POST https://checkout.steampowered.com/checkout/inittransaction
+Content-Type: application/x-www-form-urlencoded
+
+gidShoppingCart=<cart.gid>
+gidReplayOfTransID=-1
+bUseAccountCart=1
+PaymentMethod=steamaccount
+Country=CN
+bUseRemainingSteamAccount=1
+bIsGift=1
+abortPendingTransactions=1
+sessionid=<sessionid>
+```
+
+- `success=1` 时返回 `transid`；`purchaseresultdetail` 非 0 表示失败。
+- 常见结果码：25 钱包地区不一致、26 余额不足、73 钱包币种不一致。
+
+```http
+GET https://store.steampowered.com/checkout/getfinalprice/?count=1&transid=<transid>&purchasetype=gift&microtxnid=-1&cart=<cart.gid>&gidReplayOfTransID=-1
+```
+
+- `requirecvv` / `useexternalredirect` / `hitminprovideramount` 非 0 时说明当前会话
+  不能用钱包直接完成，应在 finalize 前中止。
+
+```http
+POST https://checkout.steampowered.com/checkout/finalizetransaction
+Content-Type: application/x-www-form-urlencoded
+
+sessionid=<sessionid>
+transid=<transid>
+```
+
+- 成功后游戏以礼物副本进入服务账号库存，再按第 4.2 节赠送。
+- finalize 的网络错误/5xx 无法判断是否已扣款，必须按「未确认」处理，禁止自动重试扣款；
+  1 分钟后再用 `GET /api/gettransactionstatus/?cc=CN&l=english&transid=<transid>`
+  核对交易状态。
+- 加购前应清空账户购物车，避免把无关商品一起结账；`abortPendingTransactions=1`
+  会撤销上一笔未完成的挂起交易。
+
 ## 5. 安全与工程约束
 
 - `steamLoginSecure` 等同于账号登录态，只能存放在服务端环境变量/密钥管理中，不能下发给前端。
@@ -177,31 +240,30 @@ sessionid=<sessionid>
 | `backend/app/service_friends.py` | 服务账号好友长期缓存、成为好友时间记录与同步状态 |
 | `backend/app/gift_eligibility.py` | 需求 8：好友时长与赠送资格判断 |
 | `backend/app/friend_requests.py` | 好友请求发起/取消、5 分钟超时清理、后台维护循环 |
-| `backend/app/models.py` | `SteamFriend`、`ServiceFriend`、`ServiceFriendship`、`ServiceFriendSync`、`ServiceFriendRequest`、`SteamGift` |
-| `backend/app/schemas.py` | 好友/礼物/好友请求/赠送资格的请求与响应模型 |
-| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/friend-requests`、`/steam/gift-eligibility`、`/steam/gifts` |
-| `backend/app/main.py` | 应用生命周期内启动/停止好友缓存与请求维护任务 |
-| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、好友请求超时、赠送资格、缓存 TTL 等环境变量 |
-| `frontend/` | 好友列表、服务账号好友匹配、好友请求状态、赠送资格、礼物库存选择、赠送与记录展示 |
+| `backend/app/models.py` | `SteamFriend`、`ServiceFriend`、`ServiceFriendship`、`ServiceFriendSync`、`ServiceFriendRequest`、`GameOrder` |
+| `backend/app/schemas.py` | 好友/好友请求/赠送资格/游戏订单的请求与响应模型 |
+| `backend/app/routers/steam.py` | `/steam/friends`、`/steam/service/friends`、`/steam/friend-requests`、`/steam/gift-eligibility`、`/steam/games`、`/steam/orders` |
+| `backend/app/main.py` | 应用生命周期内启动/停止好友缓存、请求与订单维护任务 |
+| `backend/app/config.py` | API Key、服务账号 Cookie、商店会话、好友请求超时、赠送资格、自动购买、缓存 TTL 等环境变量 |
+| `frontend/` | 游戏选择与余额结算、服务账号好友匹配、好友请求状态、赠送资格与订单展示 |
 
 对外接口：
 
 - `GET /steam/friends?refresh=true|false`
 - `GET /steam/service/friends?refresh=true|false`（默认读长期缓存；实时回源后更新缓存）
 - `GET/POST/DELETE /steam/friend-requests`（服务账号 → 绑定账号的好友请求）
-- `GET /steam/gift-eligibility?refresh=true|false`（赠送资格与好友时长）
-- `GET /steam/gifts/inventory`
-- `POST /steam/gifts`
-- `GET /steam/gifts`
+- `GET /steam/gift-eligibility?refresh=true|false`（赠送资格、好友时长与钱包余额）
+- `GET /steam/gift-providers`（可选服务账号、资格与钱包余额）
+- `GET /steam/games/featured`、`GET /steam/games`、`GET /steam/games/{app_id}`
+- `GET/POST /steam/orders`、`POST /steam/orders/{id}/pay|cancel|gift`
 
 ## 7. 已知限制
 
 - Steam Web API Key 只用于好友/资料读取，不能用于赠送；服务账号好友页改用 Cookie 读取，
   不受 API Key 限制，但 Cookie 过期后需要重新从 AutoTrade 同步。
 - 服务账号好友页返回的是公开昵称/头像，站点账号匹配只依据 SteamID64。
-- 库存接口依赖账号库存公开；私密库存返回 403，此时只能手动填写礼物 ID。
-- 赠送为同步调用，受 `STEAM_HTTP_TIMEOUT_SECONDS` 限制；生产环境可改造为异步任务队列。
-- 未实现礼物退款、撤销、批量赠送；失败重试需要用户重新发起（库存礼物未被消耗时可重试）。
+- 赠送为同步调用（支付回调走后台任务），受 `STEAM_HTTP_TIMEOUT_SECONDS` 限制；生产环境可改造为异步任务队列。
+- 未实现礼物退款、撤销、批量赠送；失败重试可通过订单重试接口发起。
 - 好友请求使用 Steam 社区内部 AJAX 接口，不是官方 API，页面/接口变化时解析可能失效；
   撤回时若无法读取服务账号好友页，会保留 pending 并交给下一轮后台任务重试，避免误删已接受的好友。
 - 后台维护任务按进程运行；多 worker 部署时每个进程都会执行，建议只启用一个维护实例或改用外部任务队列。

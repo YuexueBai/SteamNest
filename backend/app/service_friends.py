@@ -8,7 +8,7 @@
 import logging
 from datetime import datetime
 
-from sqlalchemy import delete, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -131,14 +131,25 @@ def cache_needs_refresh(db: Session, service_steam_id: str, ttl_seconds: float) 
     return (utc_now() - ensure_utc(state.synced_at)).total_seconds() >= ttl_seconds
 
 
-def sync_service_friends(db: Session) -> tuple[list[ServiceFriend], str, datetime]:
-    """实时读取服务账号好友并更新长期缓存，返回 (好友, 服务账号ID, 同步时间)。"""
+def sync_service_friends(
+    db: Session, service_steam_id: str | None = None
+) -> tuple[list[ServiceFriend], str, datetime]:
+    """实时读取指定服务账号的好友并更新长期缓存，返回 (好友, 服务账号ID, 同步时间)。
 
-    service_steam_id = steam_service.service_account_steam_id()
-    if not service_steam_id:
+    ``service_steam_id`` 为空时使用启用列表里的第一个账号；每个账号的缓存按
+    SteamID64 分开保存，多个服务账号可以并行维护自己的好友列表。
+    """
+
+    from app import service_accounts
+
+    account = service_accounts.resolve_account(service_steam_id)
+    if account is None:
         raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
 
-    remote_friends = steam_service.fetch_service_friends()
+    service_steam_id = account.steam_id
+    remote_friends = steam_service.fetch_service_friends(
+        service_steam_id, cookie_jar=service_accounts.cookie_jar(account)
+    )
     friend_since_map = _fetch_friend_since_map(service_steam_id)
     now = utc_now()
 
@@ -198,18 +209,8 @@ def sync_service_friends(db: Session) -> tuple[list[ServiceFriend], str, datetim
         if friend_steam_id not in seen:
             db.delete(tracking)
 
-    # 服务账号切换后，旧账号的缓存与好友时间记录不再有意义。
-    db.execute(
-        delete(ServiceFriend).where(ServiceFriend.service_steam_id != service_steam_id)
-    )
-    db.execute(
-        delete(ServiceFriendSync).where(ServiceFriendSync.service_steam_id != service_steam_id)
-    )
-    db.execute(
-        delete(ServiceFriendship).where(
-            ServiceFriendship.service_steam_id != service_steam_id
-        )
-    )
+    # 多个服务账号各自维护自己的缓存；这里只清理本账号已不在好友列表中的记录，
+    # 不影响其它服务账号的好友与时间记录。
 
     state = db.get(ServiceFriendSync, service_steam_id)
     if state is None:

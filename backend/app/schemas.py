@@ -1,7 +1,8 @@
-from datetime import datetime, timezone
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+
+from app.framework.contracts import UtcDatetime
 
 Username = Annotated[
     str,
@@ -20,17 +21,25 @@ class Credentials(BaseModel):
     password: Password
 
 
+class SteamAccountOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    steam_id: str
+    bound_at: UtcDatetime
+
+
 class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
     username: str
+    steam_account: SteamAccountOut | None = None
 
 
 class TokenOut(BaseModel):
     access_token: str
     token_type: Literal["bearer"] = "bearer"
-    expires_at: datetime
+    expires_at: UtcDatetime
 
 
 # --- 管理后台与功能开关（需求 9） ---
@@ -48,16 +57,8 @@ class FeatureOut(BaseModel):
     name: str
     description: str
     enabled: bool
-    updated_at: datetime | None = None
+    updated_at: UtcDatetime | None = None
     updated_by: str | None = None
-
-    @field_validator("updated_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
 
 
 class FeatureListOut(BaseModel):
@@ -74,18 +75,13 @@ class FeatureUpdateIn(BaseModel):
     enabled: bool
 
 
-SteamIdInput = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)]
+SteamIdInput = Annotated[
+    str, StringConstraints(strip_whitespace=True, min_length=1, max_length=256)
+]
 
 
 class SteamBindRequest(BaseModel):
     steam_id: SteamIdInput
-
-
-class SteamAccountOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    steam_id: str
-    bound_at: datetime
 
 
 class SteamBindingOut(BaseModel):
@@ -105,7 +101,7 @@ class SteamBindPreviewOut(BaseModel):
 class SteamFriendOut(BaseModel):
     steam_id: str
     relationship: str = "friend"
-    friend_since: datetime | None = None
+    friend_since: UtcDatetime | None = None
     personaname: str | None = None
     profile_url: str | None = None
     avatar_url: str | None = None
@@ -116,7 +112,7 @@ class SteamFriendOut(BaseModel):
 
 class SteamFriendsOut(BaseModel):
     friends: list[SteamFriendOut]
-    synced_at: datetime | None = None
+    synced_at: UtcDatetime | None = None
     source: Literal["steam", "cache"] = "steam"
 
 
@@ -133,11 +129,12 @@ class ServiceFriendOut(BaseModel):
 
 class SteamServiceFriendsOut(BaseModel):
     service_steam_id: str | None = None
+    service_personaname: str | None = None
+    service_avatar_url: str | None = None
     friend_count: int
     matched_count: int
     friends: list[ServiceFriendOut]
-    synced_at: datetime | None = None
-    # steam：本次实时回源；cache：来自长期好友缓存。
+    synced_at: UtcDatetime | None = None
     source: Literal["steam", "cache"] = "cache"
 
 
@@ -153,11 +150,11 @@ class GiftEligibilityOut(BaseModel):
         "check_disabled",
     ]
     service_steam_id: str | None = None
-    friend_since: datetime | None = None
+    service_personaname: str | None = None
+    service_avatar_url: str | None = None
+    friend_since: UtcDatetime | None = None
     friendship_days: int | None = None
     required_friend_days: int
-    # steam_api / user_friend_list 是 Steam 返回的精确时间；
-    # friend_request / service_friend_cache 是项目内记录的时间上界。
     source: Literal[
         "steam_api",
         "user_friend_list",
@@ -165,17 +162,38 @@ class GiftEligibilityOut(BaseModel):
         "service_friend_cache",
         "unknown",
     ] = "unknown"
-    # 好友时长满足要求的最早时间（未满足且时间已知时返回）。
-    eligible_at: datetime | None = None
-    checked_at: datetime
+    eligible_at: UtcDatetime | None = None
+    checked_at: UtcDatetime
+    balance_status: Literal["ready", "unknown"] = "unknown"
+    balance_cents: int | None = None
+    balance_currency: str | None = None
+    balance_formatted: str | None = None
+    balance_error: str | None = None
 
-    @field_validator("friend_since", "eligible_at", "checked_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
+
+class GiftProviderOut(BaseModel):
+    """可选的游戏赠送服务账号，以及该账号对当前用户的赠送资格。"""
+
+    steam_id: str
+    nickname: str | None = None
+    avatar_url: str | None = None
+    eligible: bool = False
+    reason: Literal[
+        "eligible",
+        "not_friend",
+        "friendship_too_recent",
+        "friend_since_unknown",
+        "check_disabled",
+        "unavailable",
+    ] = "unavailable"
+    friendship_days: int | None = None
+    required_friend_days: int = 0
+    error: str | None = None
+    balance_status: Literal["ready", "unknown"] = "unknown"
+    balance_cents: int | None = None
+    balance_currency: str | None = None
+    balance_formatted: str | None = None
+    balance_error: str | None = None
 
 
 class ServiceFriendRequestOut(BaseModel):
@@ -186,59 +204,14 @@ class ServiceFriendRequestOut(BaseModel):
     status: Literal["pending", "accepted", "cancelled", "failed"]
     attempts: int
     error: str | None = None
-    created_at: datetime
-    updated_at: datetime
-    expires_at: datetime | None = None
-    resolved_at: datetime | None = None
-
-    @field_validator("created_at", "updated_at", "expires_at", "resolved_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    expires_at: UtcDatetime | None = None
+    resolved_at: UtcDatetime | None = None
 
 
-GiftIdInput = Annotated[
-    str,
-    StringConstraints(strip_whitespace=True, min_length=1, max_length=32, pattern=r"^\d+$"),
-]
 GiftMessageInput = Annotated[str, StringConstraints(strip_whitespace=True, max_length=512)]
 GiftSignatureInput = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)]
-
-
-class SteamGiftCreate(BaseModel):
-    gift_id: GiftIdInput
-    recipient_steam_id: SteamIdInput
-    message: GiftMessageInput = ""
-    signature: GiftSignatureInput = ""
-
-
-class SteamGiftOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
-
-    id: int
-    gift_id: str
-    recipient_steam_id: str
-    recipient_name: str | None = None
-    message: str | None = None
-    signature: str | None = None
-    status: str
-    error: str | None = None
-    created_at: datetime
-    sent_at: datetime | None = None
-
-
-class SteamGiftInventoryItemOut(BaseModel):
-    gift_id: str
-    app_id: int | None = None
-    game_name: str | None = None
-    icon_url: str | None = None
-
-
-class SteamGiftInventoryOut(BaseModel):
-    gifts: list[SteamGiftInventoryItemOut]
 
 
 class SteamGamePriceOut(BaseModel):
@@ -257,9 +230,8 @@ class SteamGameSummaryOut(BaseModel):
     name: str
     image_url: str | None = None
     price: SteamGamePriceOut | None = None
-    # 服务账号库存中当前可用的礼物副本数量。
-    available_gifts: int = 0
-    # featured 接口会带上所属分类（top_sellers / new_releases / specials）。
+    purchasable: bool | None = None
+    purchase_block_reason: str | None = None
     category: str | None = None
 
 
@@ -268,7 +240,6 @@ class SteamGameListOut(BaseModel):
     total: int
     page: int = 1
     page_size: int = 20
-    # steam：商店实时搜索/推荐；catalog：本地游戏大全。
     source: Literal["steam", "catalog"] = "catalog"
 
 
@@ -283,16 +254,18 @@ class SteamGameDetailOut(BaseModel):
     publishers: str | None = None
     release_date: str | None = None
     price: SteamGamePriceOut | None = None
-    available_gifts: int = 0
+    purchasable: bool | None = None
+    purchase_block_reason: str | None = None
 
 
 class SteamGameCatalogSyncOut(BaseModel):
     app_count: int
-    synced_at: datetime
+    synced_at: UtcDatetime
 
 
 class GameOrderCreate(BaseModel):
     app_id: int = Field(gt=0)
+    provider_steam_id: str | None = None
     message: GiftMessageInput = ""
     signature: GiftSignatureInput = ""
 
@@ -304,34 +277,30 @@ class GameOrderOut(BaseModel):
     app_id: int
     game_name: str
     recipient_steam_id: str
+    service_steam_id: str | None = None
     price_cents: int
     currency: str
     price_formatted: str | None = None
+    reserved_cents: int = 0
+    reserved_currency: str | None = None
+    reservation_released_at: UtcDatetime | None = None
     status: Literal["pending_payment", "paid", "gifted", "cancelled"]
     error: str | None = None
     message: str | None = None
     signature: str | None = None
     gift_id: str | None = None
-    created_at: datetime
-    updated_at: datetime
-    expires_at: datetime | None = None
-    paid_at: datetime | None = None
-    gifted_at: datetime | None = None
-
-    @field_validator(
-        "created_at",
-        "updated_at",
-        "expires_at",
-        "paid_at",
-        "gifted_at",
-        mode="before",
-    )
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        # SQLite 会丢失 DateTime(timezone=True) 的时区信息，返回给前端前补回 UTC。
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
+    purchase_status: str = "none"
+    purchase_attempts: int = 0
+    purchase_reference: str | None = None
+    purchase_cents: int | None = None
+    purchase_currency: str | None = None
+    purchased_at: UtcDatetime | None = None
+    purchase_error: str | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    expires_at: UtcDatetime | None = None
+    paid_at: UtcDatetime | None = None
+    gifted_at: UtcDatetime | None = None
 
 
 class PaymentCallbackIn(BaseModel):
@@ -361,14 +330,7 @@ class AwardPricingOut(BaseModel):
     free_mode: bool
     currency: str
     price_cents_per_1000_points: int
-    updated_at: datetime
-
-    @field_validator("updated_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
+    updated_at: UtcDatetime
 
 
 class AwardPricingUpdate(BaseModel):
@@ -380,9 +342,7 @@ class AwardPricingUpdate(BaseModel):
 class AwardProviderOut(BaseModel):
     steam_id: str
     nickname: str | None = None
-    # Steam 公开头像；未配置 Web API Key 或读取失败时为空，前端回退到首字母头像。
     avatar_url: str | None = None
-    # Cookie 失效或查询失败时点数相关字段为空。
     points: int | None = None
     reserved_points: int
     available_points: int | None = None
@@ -394,9 +354,10 @@ class AwardProviderOut(BaseModel):
         "cookie_expired",
         "points_unavailable",
     ]
+    giftable_reactionids: list[str]
+    gifted_reactionids: list[str]
 
 
-# 公开目录只描述服务账号的全局状态；target_is_provider 属于绑定后的个人化 offer。
 PublicAwardProviderReason = Literal[
     "ok",
     "insufficient_points",
@@ -428,15 +389,8 @@ class AwardShowcaseOut(BaseModel):
     pricing: AwardPricingOut
     award_catalog: list[AwardOut]
     providers: list[PublicAwardProviderOut]
-    updated_at: datetime
+    updated_at: UtcDatetime
     stale: bool = False
-
-    @field_validator("updated_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
 
 
 class AwardCatalogOut(AwardOut):
@@ -457,7 +411,6 @@ class AwardOfferOut(BaseModel):
     awards: list[AwardOut]
     award_catalog: list[AwardCatalogOut]
     total_points: int
-    # 兼容管理端定价结构；同时保留扁平字段方便前端直接使用。
     pricing: AwardPricingOut
     free_mode: bool
     currency: str
@@ -491,15 +444,8 @@ class AwardOrderItemOut(BaseModel):
     points_cost: int
     status: Literal["pending", "sent", "failed"]
     error: str | None = None
-    attempted_at: datetime | None = None
-    sent_at: datetime | None = None
-
-    @field_validator("attempted_at", "sent_at", mode="before")
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value
+    attempted_at: UtcDatetime | None = None
+    sent_at: UtcDatetime | None = None
 
 
 class AwardOrderOut(BaseModel):
@@ -528,23 +474,9 @@ class AwardOrderOut(BaseModel):
     points_after: int | None = None
     payment_reference: str | None = None
     error: str | None = None
-    created_at: datetime
-    updated_at: datetime
-    paid_at: datetime | None = None
-    delivered_at: datetime | None = None
-    expires_at: datetime | None = None
+    created_at: UtcDatetime
+    updated_at: UtcDatetime
+    paid_at: UtcDatetime | None = None
+    delivered_at: UtcDatetime | None = None
+    expires_at: UtcDatetime | None = None
     items: list[AwardOrderItemOut] = Field(default_factory=list)
-
-    @field_validator(
-        "created_at",
-        "updated_at",
-        "paid_at",
-        "delivered_at",
-        "expires_at",
-        mode="before",
-    )
-    @classmethod
-    def _assume_utc(cls, value: object) -> object:
-        if isinstance(value, datetime) and value.tzinfo is None:
-            return value.replace(tzinfo=timezone.utc)
-        return value

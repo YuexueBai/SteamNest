@@ -8,6 +8,7 @@ from app.config import (
     KAFKA_DLQ_TOPIC,
     KAFKA_EVENTS_TOPIC,
 )
+from app.framework.metrics import metrics_registry
 
 router = APIRouter(prefix="/system", tags=["system"])
 
@@ -41,3 +42,10 @@ def system_status() -> dict[str, object]:
             "last": summary.get("last"),
         },
     }
+
+
+@router.get("/metrics")
+def system_metrics() -> dict[str, object]:
+    """公开只读：返回各路由模板 P50/P95/P99 耗时与上游 Steam 耗时占比（不含隐私字段）。"""
+
+    return metrics_registry.snapshot()

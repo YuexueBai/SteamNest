@@ -13,9 +13,10 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.award_orders as award_orders
+import app.features as features
 import app.game_orders as game_orders
 import app.steam_service as steam_service
-from app import events, service_friends
+from app import events, service_accounts, service_friends
 from app.config import (
     STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS,
     STEAM_MAINTENANCE_INTERVAL_SECONDS,
@@ -67,11 +68,23 @@ def _require_binding(db: Session, user_id: int) -> SteamAccount:
     return binding
 
 
-def _require_service_steam_id() -> str:
-    steam_id = steam_service.service_account_steam_id()
-    if not steam_id:
+def _resolve_service_account(service_steam_id: str | None = None):
+    """按页面选择的服务账号取出配置；为空时用启用列表的第一个。"""
+
+    from app import service_accounts
+
+    account = service_accounts.resolve_account(service_steam_id)
+    if account is None:
         raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
-    return steam_id
+    return account
+
+
+def _community_session(jar, account) -> str:
+    """好友 AJAX 需要 steamcommunity.com 的 sessionid；先访问社区页拿新 Cookie。"""
+
+    from app import service_accounts
+
+    return service_accounts.ensure_community_session(jar, account.steam_id)
 
 
 def _is_cached_friend(db: Session, service_steam_id: str, steam_id: str) -> bool:
@@ -155,11 +168,17 @@ def _save_status(
     raise SteamServiceError("Unable to save the friend request state", status_code=500)
 
 
-def _fetch_friend_ids() -> set[str] | None:
-    """实时读取服务账号好友；失败时返回 None，调用方应避免误删好友。"""
+def _fetch_friend_ids(service_steam_id: str | None = None) -> set[str] | None:
+    """实时读取指定服务账号的好友；失败时返回 None，调用方应避免误删好友。"""
+
+    from app import service_accounts
 
     try:
-        return {friend["steam_id"] for friend in steam_service.fetch_service_friends()}
+        account = _resolve_service_account(service_steam_id)
+        friends = steam_service.fetch_service_friends(
+            account.steam_id, cookie_jar=service_accounts.cookie_jar(account)
+        )
+        return {friend["steam_id"] for friend in friends}
     except SteamServiceError:
         return None
 
@@ -174,7 +193,7 @@ def _expire_request(
 
     previous_status = row.status
     if friend_ids is None:
-        friend_ids = _fetch_friend_ids()
+        friend_ids = _fetch_friend_ids(row.service_steam_id)
 
     if friend_ids is not None and row.target_steam_id in friend_ids:
         row.status = ACCEPTED
@@ -199,7 +218,13 @@ def _expire_request(
         return row
 
     try:
-        steam_service.cancel_sent_friend_request(row.target_steam_id)
+        account = _resolve_service_account(row.service_steam_id)
+        jar = service_accounts.cookie_jar(account)
+        steam_service.cancel_sent_friend_request(
+            row.target_steam_id,
+            cookie_jar=jar,
+            session_id=_community_session(jar, account),
+        )
     except SteamServiceError as exc:
         # 保留 pending，下一轮维护任务继续尝试取消（好友位仍被占用）。
         row.error = exc.detail[:500]
@@ -219,26 +244,35 @@ def _expire_request(
     return row
 
 
-def ensure_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
-    """为当前用户绑定的 Steam 账号发起好友请求（幂等）。
+def ensure_friend_request(
+    db: Session, user_id: int, service_steam_id: str | None = None
+) -> ServiceFriendRequest:
+    """以指定服务账号向当前用户绑定的 Steam 账号发起好友请求（幂等）。
 
-    - 已有未超时的 pending 请求：直接返回；
-    - 已超时：先取消，再重新发起；
-    - 缓存显示已是好友：直接记 accepted。
+    ``service_steam_id`` 为空时使用启用列表的第一个账号；切换服务账号时，旧账号
+    尚未处理的请求会先被撤回，避免同时占用多个好友位。
     """
 
     binding = _require_binding(db, user_id)
-    service_steam_id = _require_service_steam_id()
+    account = _resolve_service_account(service_steam_id)
+    service_steam_id = account.steam_id
     now = utc_now()
 
     row = db.get(ServiceFriendRequest, user_id)
     if row is not None and row.status == PENDING:
-        if row.target_steam_id == binding.steam_id:
+        if (
+            row.target_steam_id == binding.steam_id
+            and row.service_steam_id == service_steam_id
+        ):
             if row.expires_at is not None and ensure_utc(row.expires_at) > now:
                 return row
-        # 超时请求或解绑后遗留的旧请求先撤回，避免继续占用好友位。
+        # 超时请求、换绑账号或换服务账号时，先撤回旧请求，避免继续占用好友位。
         row = _expire_request(db, row, now)
-        if row.status == ACCEPTED and row.target_steam_id == binding.steam_id:
+        if (
+            row.status == ACCEPTED
+            and row.target_steam_id == binding.steam_id
+            and row.service_steam_id == service_steam_id
+        ):
             return row
 
     if _is_cached_friend(db, service_steam_id, binding.steam_id):
@@ -265,7 +299,12 @@ def ensure_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
     )
 
     try:
-        steam_service.send_friend_request(binding.steam_id)
+        jar = service_accounts.cookie_jar(account)
+        steam_service.send_friend_request(
+            binding.steam_id,
+            cookie_jar=jar,
+            session_id=_community_session(jar, account),
+        )
     except SteamServiceError as exc:
         if exc.code == "already_friends":
             return _save_status(
@@ -310,11 +349,16 @@ def expire_pending_requests(db: Session, user_id: int | None = None) -> int:
     if not overdue:
         return 0
 
-    friend_ids = _fetch_friend_ids()
+    # 不同服务账号的好友列表不同：按账号分别读取一次，避免把 A 账号的好友
+    # 当成 B 账号的请求结果。
+    friend_ids_by_account: dict[str, set[str] | None] = {}
     cancelled = 0
     for row in overdue:
+        key = row.service_steam_id
+        if key not in friend_ids_by_account:
+            friend_ids_by_account[key] = _fetch_friend_ids(key)
         before = row.status
-        _expire_request(db, row, now, friend_ids=friend_ids)
+        _expire_request(db, row, now, friend_ids=friend_ids_by_account[key])
         if before == PENDING and row.status == CANCELLED:
             cancelled += 1
     return cancelled
@@ -329,7 +373,7 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
 
     previous_status = row.status
     now = utc_now()
-    friend_ids = _fetch_friend_ids()
+    friend_ids = _fetch_friend_ids(row.service_steam_id)
     if friend_ids is None:
         raise SteamServiceError(
             "Unable to verify the service friend list; try again later",
@@ -352,7 +396,13 @@ def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
         return row
 
     try:
-        steam_service.cancel_sent_friend_request(row.target_steam_id)
+        account = _resolve_service_account(row.service_steam_id)
+        jar = service_accounts.cookie_jar(account)
+        steam_service.cancel_sent_friend_request(
+            row.target_steam_id,
+            cookie_jar=jar,
+            session_id=_community_session(jar, account),
+        )
     except SteamServiceError as exc:
         row.error = exc.detail[:500]
         row.updated_at = now
@@ -378,7 +428,7 @@ def cancel_pending_for_user(db: Session, user_id: int) -> None:
         return
 
     now = utc_now()
-    friend_ids = _fetch_friend_ids()
+    friend_ids = _fetch_friend_ids(row.service_steam_id)
     if friend_ids is None:
         # 无法确认好友关系时不贸然撤回；后台任务会在 Cookie 恢复后重试。
         row.error = "Unable to verify the service friend list; the request will be cancelled later"
@@ -399,7 +449,13 @@ def cancel_pending_for_user(db: Session, user_id: int) -> None:
         return
 
     try:
-        steam_service.cancel_sent_friend_request(row.target_steam_id)
+        account = _resolve_service_account(row.service_steam_id)
+        jar = service_accounts.cookie_jar(account)
+        steam_service.cancel_sent_friend_request(
+            row.target_steam_id,
+            cookie_jar=jar,
+            session_id=_community_session(jar, account),
+        )
     except SteamServiceError as exc:
         row.error = exc.detail[:500]
         row.updated_at = now
@@ -482,44 +538,70 @@ def auto_send_friend_request(user_id: int) -> None:
 
 
 def run_maintenance_once() -> None:
-    """刷新长期好友缓存并取消超时的好友请求。"""
+    """统一后台维护：按开关执行游戏好友同步与订单清理，并执行社区奖励过期与异步履约补偿。"""
 
     db = SessionLocal()
     try:
-        try:
-            service_steam_id = steam_service.service_account_steam_id()
-            if (
-                service_steam_id
-                and steam_service.service_cookie_configured()
-                and service_friends.cache_needs_refresh(
-                    db,
-                    service_steam_id,
-                    STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS,
-                )
-            ):
-                friends, service_steam_id, _ = service_friends.sync_service_friends(db)
-                reconcile_accepted(
-                    db,
-                    service_steam_id,
-                    {friend.friend_steam_id for friend in friends},
-                )
-        except SteamServiceError as exc:
-            logger.info("Service friend cache refresh skipped: %s", exc.detail)
+        game_shop_enabled = features.is_feature_enabled(db, "game_shop")
 
-        try:
-            cancelled = expire_pending_requests(db)
-            if cancelled:
-                logger.info("Cancelled %s expired service friend request(s)", cancelled)
-        except SteamServiceError as exc:
-            logger.info("Friend request expiry skipped: %s", exc.detail)
+        # 仅在游戏出售功能开启时高频同步服务账号好友缓存，非游戏模式下零无效 Steam 请求。
+        if game_shop_enabled:
+            try:
+                accounts = service_accounts.list_accounts()
+            except SteamServiceError as exc:
+                logger.info("Service friend cache refresh skipped: %s", exc.detail)
+                accounts = []
 
-        try:
-            expired_orders = game_orders.expire_pending_orders(db)
-            if expired_orders:
-                logger.info("Cancelled %s expired game order(s)", expired_orders)
-        except Exception:
-            logger.exception("Game order expiry failed")
-            db.rollback()
+            for account in accounts:
+                try:
+                    if not service_friends.cache_needs_refresh(
+                        db,
+                        account.steam_id,
+                        STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS,
+                    ):
+                        continue
+                    friends, service_steam_id, _ = service_friends.sync_service_friends(
+                        db, account.steam_id
+                    )
+                    reconcile_accepted(
+                        db,
+                        service_steam_id,
+                        {friend.friend_steam_id for friend in friends},
+                    )
+                except SteamServiceError as exc:
+                    logger.info(
+                        "Service friend cache refresh skipped for %s: %s",
+                        account.steam_id,
+                        exc.detail,
+                    )
+
+        # 好友请求过期与游戏订单超时：开启游戏开关或存在遗留待处理记录时才执行清理。
+        has_pending_friend_req = (
+            db.scalar(
+                select(ServiceFriendRequest.user_id)
+                .where(ServiceFriendRequest.status == PENDING)
+                .limit(1)
+            )
+            is not None
+        )
+        if game_shop_enabled or has_pending_friend_req:
+            try:
+                cancelled = expire_pending_requests(db)
+                if cancelled:
+                    logger.info(
+                        "Cancelled %s expired service friend request(s)", cancelled
+                    )
+            except SteamServiceError as exc:
+                logger.info("Friend request expiry skipped: %s", exc.detail)
+
+        if game_shop_enabled or game_orders.has_pending_orders(db):
+            try:
+                expired_orders = game_orders.expire_pending_orders(db)
+                if expired_orders:
+                    logger.info("Cancelled %s expired game order(s)", expired_orders)
+            except Exception:
+                logger.exception("Game order expiry failed")
+                db.rollback()
 
         try:
             expired_award_orders = award_orders.expire_pending_orders(db)
@@ -530,6 +612,17 @@ def run_maintenance_once() -> None:
                 )
         except Exception:
             logger.exception("Community award order expiry failed")
+            db.rollback()
+
+        try:
+            recovered_awards = award_orders.recover_pending_deliveries(db)
+            if recovered_awards:
+                logger.info(
+                    "Dispatched recovery delivery for %s community award order(s)",
+                    recovered_awards,
+                )
+        except Exception:
+            logger.exception("Community award delivery recovery failed")
             db.rollback()
     except Exception:
         logger.exception("Steam maintenance task failed")

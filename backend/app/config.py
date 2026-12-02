@@ -80,15 +80,62 @@ STEAM_STORE_LANGUAGE = os.getenv("STEAM_STORE_LANGUAGE", "schinese").strip()
 STEAM_GAME_CATALOG_TTL_SECONDS = float(
     os.getenv("STEAM_GAME_CATALOG_TTL_SECONDS", str(7 * 24 * 3600))
 )
-# 服务账号礼物库存缓存周期；下单时会强制回源确认库存。
+# 服务账号待履约礼物副本缓存周期；支付后履约时强制回源匹配。
 STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS = float(
     os.getenv("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS", "300")
 )
-# 未支付订单的礼物锁定时间；超时后释放礼物副本。
+# 服务账号 Steam 钱包余额的缓存周期；余额来自商店账户页，不能每次浏览都回源。
+STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS", "60")
+)
+# 未支付订单的余额预扣保留时间；超时后释放预扣余额。
 STEAM_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_ORDER_HOLD_SECONDS", "900"))
 # 支付模式：mock（验收环境模拟支付）/ callback（由外部支付系统回调确认）。
 STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "mock").strip().lower()
 STEAM_PAYMENT_CALLBACK_SECRET = os.getenv("STEAM_PAYMENT_CALLBACK_SECRET", "").strip()
+
+# --- 自动购买（服务账号 Steam 钱包扣款）---
+# 默认开启：支付成功后如果没有可赠送的库存副本，后端会用服务账号钱包自动购买。
+# 关闭时退化为「人工采购后重试赠送」。单笔与日限额为 0 表示不设上限。
+STEAM_GAME_AUTO_PURCHASE = os.getenv(
+    "STEAM_GAME_AUTO_PURCHASE", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+# 演练模式：只加购并核对价格，随后移除购物车商品，不创建交易、不扣款。
+STEAM_GAME_AUTO_PURCHASE_DRY_RUN = os.getenv(
+    "STEAM_GAME_AUTO_PURCHASE_DRY_RUN", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+# 单笔自动扣款上限（最小货币单位）；0 表示不设上限。
+STEAM_GAME_AUTO_PURCHASE_MAX_CENTS = int(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_MAX_CENTS", "0")
+)
+# 每个服务账号每自然日（UTC）的自动扣款总额上限；0 表示不设额外日限额。
+STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS = int(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS", "0")
+)
+# 同一服务账号两次自动扣款之间的最小间隔，避免并发/连点造成连续下单。
+STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS", "5")
+)
+# 自动购买使用的结账国家与语言；留空时沿用商店地区。
+STEAM_GAME_AUTO_PURCHASE_COUNTRY = (
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_COUNTRY", "") or STEAM_STORE_COUNTRY
+).strip().upper()
+# 单笔自动购买的总时间预算（秒）；超时前未完成结账时按「未确认」处理，避免重复扣款。
+STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS = float(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS", "45")
+)
+# 扣款成功后等待礼物副本进入库存的时间；到点仍未出现则保留订单并等待重试。
+STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS = float(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS", "10")
+)
+# 同一订单自动扣款的最大尝试次数；达到后需运维核对并重置。0 表示不限制。
+STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS = int(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS", "3")
+)
+# 后台补偿扫描 paid 订单的间隔（秒）；覆盖回调后台任务丢失、进程重启等情况。
+STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS", "60")
+)
 
 # --- 赠送资格（需求 8）---
 # Steam 对新加好友的礼物发送有限制（经验值为成为好友满 1 个月），且没有公开接口
@@ -126,6 +173,18 @@ STEAM_AWARD_DELIVERY_RETRIES = int(os.getenv("STEAM_AWARD_DELIVERY_RETRIES", "3"
 STEAM_AWARD_REQUEST_TIMEOUT_SECONDS = float(
     os.getenv("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS", "30")
 )
+# 是否启用社区奖励异步履约（默认开启：下单/支付/重试立即返回，交由 Kafka Worker 或后台线程池交付）。
+STEAM_AWARD_ASYNC_DELIVERY = os.getenv(
+    "STEAM_AWARD_ASYNC_DELIVERY", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+# 社区奖励异步履约有界线程池并发数（本地降级执行与 Worker 消费共用）。
+STEAM_AWARD_DELIVERY_WORKERS = int(
+    os.getenv("STEAM_AWARD_DELIVERY_WORKERS", "4")
+)
+# 订单停留在 delivering 状态超过该时长后视为异常中断，允许后台补偿或重试重新领取。
+STEAM_AWARD_DELIVERY_STALE_SECONDS = float(
+    os.getenv("STEAM_AWARD_DELIVERY_STALE_SECONDS", "300")
+)
 # 奖励价格与免费开关的管理 API 共享密钥（X-Admin-Token）；为空时管理接口返回 503。
 STEAM_ADMIN_TOKEN = os.getenv("STEAM_ADMIN_TOKEN", "").strip()
 
@@ -155,10 +214,34 @@ if STEAM_GAME_CATALOG_TTL_SECONDS <= 0:
     raise ValueError("STEAM_GAME_CATALOG_TTL_SECONDS must be greater than zero")
 if STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_ORDER_HOLD_SECONDS must be greater than zero")
 if STEAM_GIFT_MIN_FRIEND_DAYS < 0:
     raise ValueError("STEAM_GIFT_MIN_FRIEND_DAYS must be zero or greater")
+if STEAM_GAME_AUTO_PURCHASE_MAX_CENTS < 0:
+    raise ValueError("STEAM_GAME_AUTO_PURCHASE_MAX_CENTS must be zero or greater")
+if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS < 0:
+    raise ValueError(
+        "STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS must be zero or greater"
+    )
+if STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS < 0:
+    raise ValueError(
+        "STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS must be zero or greater"
+    )
+if STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS <= 0:
+    raise ValueError("STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS must be greater than zero")
+if STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS < 0:
+    raise ValueError(
+        "STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS must be zero or greater"
+    )
+if STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS < 0:
+    raise ValueError("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS must be zero or greater")
+if STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS <= 0:
+    raise ValueError(
+        "STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS must be greater than zero"
+    )
 if STEAM_AWARD_POINTS_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_AWARD_ORDER_HOLD_SECONDS <= 0:
@@ -171,6 +254,10 @@ if STEAM_AWARD_DELIVERY_RETRIES < 0:
     raise ValueError("STEAM_AWARD_DELIVERY_RETRIES must be zero or greater")
 if STEAM_AWARD_REQUEST_TIMEOUT_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_REQUEST_TIMEOUT_SECONDS must be greater than zero")
+if STEAM_AWARD_DELIVERY_WORKERS < 1:
+    raise ValueError("STEAM_AWARD_DELIVERY_WORKERS must be at least 1")
+if STEAM_AWARD_DELIVERY_STALE_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_DELIVERY_STALE_SECONDS must be greater than zero")
 if STEAM_PAYMENT_MODE not in ("mock", "callback"):
     raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:
