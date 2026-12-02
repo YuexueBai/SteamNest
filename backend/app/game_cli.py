@@ -1,11 +1,13 @@
 """游戏赠送运维命令行。
 
-余额改造后，下单不再要求服务账号库存；支付成功但还没有副本的订单会保持
-``paid`` 并等待服务账号在 Steam 用钱包购买（作为礼物）。本工具用于让运维
-看到「该买哪些游戏」，以及采购完成后手动触发一次赠送。
+下单按服务账号钱包余额预扣；支付成功但还没有库存礼物副本的订单会保持 ``paid``
+并等待自动购买或运维人工在 Steam 用钱包采购。本工具用于查看待履约订单、手动重试赠送，
+以及在人工核对扣款结果后重置购买状态：
 
     python -m app.game_cli list-paid
     python -m app.game_cli retry <order_id>
+    python -m app.game_cli clear-unconfirmed <order_id>
+    python -m app.game_cli reset-purchase <order_id>
 
 ``retry`` 只处理 ``paid`` 订单，赠送对象仍是订单创建时绑定的 Steam 账号，
 不会改变收款或预扣状态。
@@ -17,6 +19,7 @@ import sys
 from sqlalchemy import select
 
 from app.database import Base, SessionLocal, engine, ensure_schema_updates
+from app.domain_types import GameOrderStatus, GamePurchaseStatus
 from app.game_orders import deliver_order
 from app.models import GameOrder
 from app.security import utc_now
@@ -35,7 +38,7 @@ def list_paid() -> int:
         orders = list(
             db.scalars(
                 select(GameOrder)
-                .where(GameOrder.status == "paid")
+                .where(GameOrder.status == GameOrderStatus.PAID)
                 .order_by(GameOrder.service_steam_id, GameOrder.id)
             ).all()
         )
@@ -53,7 +56,7 @@ def list_paid() -> int:
                 f"{order.id}\tapp_id={order.app_id}\t{order.game_name}\t"
                 f"price={order.price_formatted or order.price_cents}\t"
                 f"provider={order.service_steam_id or '-'}\treserved={reserved}\t"
-                f"purchase={order.purchase_status or 'none'}:"
+                f"purchase={order.purchase_status or GamePurchaseStatus.NONE.value}:"
                 f"{order.purchase_reference or '-'}:"
                 f"attempts={order.purchase_attempts or 0}\t"
                 f"error={order.error or order.purchase_error or '-'}"
@@ -69,7 +72,7 @@ def retry(order_id: int) -> int:
         if order is None:
             print(f"Order {order_id} does not exist.", file=sys.stderr)
             return 1
-        if order.status != "paid":
+        if order.status != GameOrderStatus.PAID:
             print(
                 f"Order {order_id} is {order.status}; only paid orders can be retried.",
                 file=sys.stderr,
@@ -85,6 +88,36 @@ def retry(order_id: int) -> int:
     return 0
 
 
+def _reset_order_purchase_state(
+    order_id: int,
+    *,
+    allowed_purchase_statuses: tuple[GamePurchaseStatus, ...],
+    ineligible_message_prefix: str,
+) -> int:
+    with SessionLocal() as db:
+        order = db.get(GameOrder, order_id)
+        if order is None:
+            print(f"Order {order_id} does not exist.", file=sys.stderr)
+            return 1
+        if (
+            order.status != GameOrderStatus.PAID
+            or order.purchase_status not in allowed_purchase_statuses
+        ):
+            print(
+                f"Order {order_id} {ineligible_message_prefix} "
+                f"(status={order.status}, purchase={order.purchase_status}).",
+                file=sys.stderr,
+            )
+            return 1
+        order.purchase_status = GamePurchaseStatus.FAILED.value
+        order.purchase_attempts = 0
+        order.purchase_error = "Manually reset after operator verification"
+        order.updated_at = utc_now()
+        db.commit()
+    print(f"Order {order_id} is reset to retryable (purchase=failed).")
+    return 0
+
+
 def clear_unconfirmed(order_id: int) -> int:
     """人工核对扣款后，把 unconfirmed 订单放回可重试状态。
 
@@ -92,25 +125,11 @@ def clear_unconfirmed(order_id: int) -> int:
     直接使用 retry，而不是清除状态。
     """
 
-    with SessionLocal() as db:
-        order = db.get(GameOrder, order_id)
-        if order is None:
-            print(f"Order {order_id} does not exist.", file=sys.stderr)
-            return 1
-        if order.status != "paid" or order.purchase_status != "unconfirmed":
-            print(
-                f"Order {order_id} is not an unconfirmed paid order "
-                f"(status={order.status}, purchase={order.purchase_status}).",
-                file=sys.stderr,
-            )
-            return 1
-        order.purchase_status = "failed"
-        order.purchase_attempts = 0
-        order.purchase_error = "Manually reset after operator verification"
-        order.updated_at = utc_now()
-        db.commit()
-    print(f"Order {order_id} is reset to retryable (purchase=failed).")
-    return 0
+    return _reset_order_purchase_state(
+        order_id,
+        allowed_purchase_statuses=(GamePurchaseStatus.UNCONFIRMED,),
+        ineligible_message_prefix="is not an unconfirmed paid order",
+    )
 
 
 def reset_purchase(order_id: int) -> int:
@@ -120,29 +139,15 @@ def reset_purchase(order_id: int) -> int:
     应等待副本出现后直接 retry，避免重复扣款。
     """
 
-    with SessionLocal() as db:
-        order = db.get(GameOrder, order_id)
-        if order is None:
-            print(f"Order {order_id} does not exist.", file=sys.stderr)
-            return 1
-        if order.status != "paid" or order.purchase_status not in (
-            "purchased",
-            "unconfirmed",
-            "failed",
-        ):
-            print(
-                f"Order {order_id} cannot be reset "
-                f"(status={order.status}, purchase={order.purchase_status}).",
-                file=sys.stderr,
-            )
-            return 1
-        order.purchase_status = "failed"
-        order.purchase_attempts = 0
-        order.purchase_error = "Manually reset after operator verification"
-        order.updated_at = utc_now()
-        db.commit()
-    print(f"Order {order_id} is reset to retryable (purchase=failed).")
-    return 0
+    return _reset_order_purchase_state(
+        order_id,
+        allowed_purchase_statuses=(
+            GamePurchaseStatus.PURCHASED,
+            GamePurchaseStatus.UNCONFIRMED,
+            GamePurchaseStatus.FAILED,
+        ),
+        ineligible_message_prefix="cannot be reset",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:

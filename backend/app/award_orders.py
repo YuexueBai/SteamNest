@@ -19,6 +19,7 @@ from sqlalchemy.orm import Session
 
 import app.award_service as award_service
 import app.avatar_store as avatar_store
+import app.service_accounts as service_accounts
 import app.steam_service as steam_service
 from app import events
 from app.config import (
@@ -28,27 +29,35 @@ from app.config import (
     STEAM_AWARD_DELIVERY_WORKERS,
     STEAM_AWARD_ORDER_HOLD_SECONDS,
 )
+from app.domain_types import (
+    AwardOrderItemStatus,
+    AwardOrderStatus,
+    AwardProviderReason,
+    require_bound_steam_account,
+)
 from app.framework.cache import app_cache
 from app.framework.locks import StripedLock
-from app.models import AwardOrder, AwardOrderItem, AwardPricing, SteamAccount
+from app.models import AwardOrder, AwardOrderItem, AwardPricing
 from app.security import ensure_utc, utc_now
+from app.service_accounts import ServiceAccount
 from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
 
 PRODUCT_KEY = "community_award_set"
 
-PENDING_PAYMENT = "pending_payment"
-PAID = "paid"
-DELIVERING = "delivering"
-DELIVERED = "delivered"
-PARTIALLY_DELIVERED = "partially_delivered"
-FAILED = "failed"
-CANCELLED = "cancelled"
+# 兼容常量别名（权威定义位于 app.domain_types）。
+PENDING_PAYMENT = AwardOrderStatus.PENDING_PAYMENT.value
+PAID = AwardOrderStatus.PAID.value
+DELIVERING = AwardOrderStatus.DELIVERING.value
+DELIVERED = AwardOrderStatus.DELIVERED.value
+PARTIALLY_DELIVERED = AwardOrderStatus.PARTIALLY_DELIVERED.value
+FAILED = AwardOrderStatus.FAILED.value
+CANCELLED = AwardOrderStatus.CANCELLED.value
 
-ITEM_PENDING = "pending"
-ITEM_SENT = "sent"
-ITEM_FAILED = "failed"
+ITEM_PENDING = AwardOrderItemStatus.PENDING.value
+ITEM_SENT = AwardOrderItemStatus.SENT.value
+ITEM_FAILED = AwardOrderItemStatus.FAILED.value
 
 INCOMPLETE_STATUSES = (
     PENDING_PAYMENT,
@@ -77,16 +86,23 @@ SHOWCASE_FRESH_SECONDS = 60.0
 SHOWCASE_CACHE_SECONDS = 300.0
 _SHOWCASE_CACHE_KEY = f"award:showcase:{PRODUCT_KEY}"
 _PRICING_CACHE_TAG = "award_pricing"
-_AVATAR_CACHE_TTL_SECONDS = 3600.0
 
 # 细粒度分段锁：仅保护数据库状态变更，严禁在锁内执行慢速外部 HTTP。
 _locks = StripedLock(stripes=64)
 
 _PROVIDER_REASON_MESSAGES = {
-    "target_is_provider": "The target Steam account cannot be its own service account",
-    "insufficient_points": "The selected service account does not have enough Steam points",
-    "cookie_expired": "The service account cookie is invalid or expired",
-    "points_unavailable": "Steam points are unavailable for the selected service account",
+    AwardProviderReason.TARGET_IS_PROVIDER.value: (
+        "The target Steam account cannot be its own service account"
+    ),
+    AwardProviderReason.INSUFFICIENT_POINTS.value: (
+        "The selected service account does not have enough Steam points"
+    ),
+    AwardProviderReason.COOKIE_EXPIRED.value: (
+        "The service account cookie is invalid or expired"
+    ),
+    AwardProviderReason.POINTS_UNAVAILABLE.value: (
+        "Steam points are unavailable for the selected service account"
+    ),
 }
 
 
@@ -115,192 +131,9 @@ def _publish_delivery_event(order: AwardOrder, **extra: object) -> None:
     _publish_order_event(order, event_type, **extra)
 
 
-# --- 玩家与服务账号资料 ---
+# --- 服务账号资料与金额格式化（资料解析委托给 app.service_accounts） ---
 
-
-def _profile_from_summary(summary: dict) -> dict[str, str | None]:
-    avatar = (
-        summary.get("avatarfull")
-        or summary.get("avatarmedium")
-        or summary.get("avatar")
-    )
-    name = summary.get("personaname")
-    return {
-        "avatar_url": str(avatar) if avatar else None,
-        "personaname": str(name) if name else None,
-    }
-
-
-def _fetch_summaries_with_keys(
-    kind: str,
-    steam_ids: list[str],
-    api_keys: dict[str, str] | None = None,
-) -> dict[str, dict]:
-    """按账号配置的 api-key（缺省回落全局 STEAM_API_KEY）批量读取玩家资料。"""
-
-    global_key = steam_service.STEAM_API_KEY
-    grouped: dict[str, list[str]] = {}
-    for steam_id in steam_ids:
-        key = ((api_keys or {}).get(steam_id) or "").strip() or global_key
-        if key:
-            grouped.setdefault(key, []).append(steam_id)
-
-    summaries: dict[str, dict] = {}
-    fallback_ids: list[str] = []
-    for key, ids in grouped.items():
-        try:
-            fetched = steam_service.fetch_player_summaries(ids, api_key=key)
-        except SteamServiceError as exc:
-            logger.info("Reading %s profiles failed: %s", kind, exc.detail)
-            if global_key and key != global_key:
-                fallback_ids.extend(ids)
-            continue
-        summaries.update(fetched)
-        if global_key and key != global_key:
-            fallback_ids.extend(sid for sid in ids if sid not in fetched)
-
-    if fallback_ids and global_key:
-        try:
-            summaries.update(
-                steam_service.fetch_player_summaries(fallback_ids, api_key=global_key)
-            )
-        except SteamServiceError as exc:
-            logger.info("Reading %s profiles with fallback key failed: %s", kind, exc.detail)
-
-    return summaries
-
-
-def _profiles(
-    kind: str,
-    steam_ids: list[str],
-    *,
-    api_keys: dict[str, str] | None = None,
-) -> dict[str, dict[str, str | None]]:
-    """读取玩家资料（头像 + 昵称），先查多级缓存，缺失时批量回源。"""
-
-    result: dict[str, dict[str, str | None]] = {}
-    missing: list[str] = []
-
-    for steam_id in dict.fromkeys(steam_ids):
-        cached = app_cache.get(f"profile:{kind}:{steam_id}")
-        if isinstance(cached, dict):
-            result[steam_id] = dict(cached)
-        else:
-            missing.append(steam_id)
-
-    if missing:
-        summaries = _fetch_summaries_with_keys(kind, missing, api_keys=api_keys)
-        for steam_id in missing:
-            summary = summaries.get(steam_id)
-            if summary:
-                profile = _profile_from_summary(summary)
-                app_cache.set(
-                    f"profile:{kind}:{steam_id}",
-                    profile,
-                    ttl=_AVATAR_CACHE_TTL_SECONDS,
-                    use_redis=True,
-                )
-                result[steam_id] = dict(profile)
-            else:
-                result[steam_id] = {
-                    "avatar_url": avatar_store.cached_url(kind, steam_id),
-                    "personaname": avatar_store.cached_name(kind, steam_id),
-                }
-
-    return result
-
-
-def _remember_profile(
-    kind: str,
-    steam_id: str,
-    summary: dict,
-    *,
-    name: str | None = None,
-) -> dict[str, str | None]:
-    """写入缓存并触发非阻塞头像本地化（绝不阻塞请求主路径）。"""
-
-    profile = _profile_from_summary(summary)
-    app_cache.set(
-        f"profile:{kind}:{steam_id}",
-        profile,
-        ttl=_AVATAR_CACHE_TTL_SECONDS,
-        use_redis=True,
-    )
-    resolved_name = name or profile.get("personaname")
-    avatar_store.save_name(kind, steam_id, resolved_name)
-    profile["avatar_url"] = avatar_store.localize_url(
-        kind,
-        steam_id,
-        profile.get("avatar_url"),
-        resolved_name,
-    )
-    return profile
-
-
-def _provider_profiles(
-    accounts: list[award_service.AwardProvider],
-) -> dict[str, dict[str, str | None]]:
-    api_keys = {
-        account.steam_id: account.api_key
-        for account in accounts
-        if account.api_key
-    }
-    profiles = _profiles(
-        avatar_store.KIND_PROVIDERS,
-        [account.steam_id for account in accounts],
-        api_keys=api_keys,
-    )
-    for account in accounts:
-        profile = profiles.setdefault(
-            account.steam_id, {"avatar_url": None, "personaname": None}
-        )
-        if not profile.get("personaname"):
-            cached_name = avatar_store.cached_name(
-                avatar_store.KIND_PROVIDERS, account.steam_id
-            )
-            if cached_name:
-                profile["personaname"] = cached_name
-        resolved_name = account.nickname or profile.get("personaname")
-        avatar_store.save_name(
-            avatar_store.KIND_PROVIDERS, account.steam_id, resolved_name
-        )
-        source_avatar = profile.get("avatar_url")
-        if source_avatar and source_avatar.startswith(f"{avatar_store.PUBLIC_BASE}/"):
-            profile["avatar_url"] = source_avatar
-        else:
-            profile["avatar_url"] = avatar_store.localize_url(
-                avatar_store.KIND_PROVIDERS,
-                account.steam_id,
-                source_avatar,
-                resolved_name,
-            ) or avatar_store.cached_url(avatar_store.KIND_PROVIDERS, account.steam_id)
-    return profiles
-
-
-def resolve_service_profile(steam_id: str | None) -> dict[str, str | None]:
-    """读取单个服务账号的 Steam 昵称与头像（供好友/游戏模块复用）。"""
-
-    if not steam_id:
-        return {"personaname": None, "avatar_url": None}
-    account_key = award_service.provider_api_key(steam_id)
-    api_keys = {steam_id: account_key} if account_key else None
-    profiles = _profiles(avatar_store.KIND_PROVIDERS, [steam_id], api_keys=api_keys)
-    profile = profiles.get(steam_id) or {"avatar_url": None, "personaname": None}
-    name = profile.get("personaname") or avatar_store.cached_name(
-        avatar_store.KIND_PROVIDERS, steam_id
-    )
-    avatar_store.save_name(avatar_store.KIND_PROVIDERS, steam_id, name)
-    source_avatar = profile.get("avatar_url")
-    if source_avatar and source_avatar.startswith(f"{avatar_store.PUBLIC_BASE}/"):
-        avatar_url = source_avatar
-    else:
-        avatar_url = avatar_store.localize_url(
-            avatar_store.KIND_PROVIDERS,
-            steam_id,
-            source_avatar,
-            name,
-        ) or avatar_store.cached_url(avatar_store.KIND_PROVIDERS, steam_id)
-    return {"personaname": name, "avatar_url": avatar_url}
+resolve_service_profile = service_accounts.resolve_service_profile
 
 
 def _avatar_of(profiles: dict[str, dict[str, str | None]], steam_id: str) -> str | None:
@@ -308,7 +141,7 @@ def _avatar_of(profiles: dict[str, dict[str, str | None]], steam_id: str) -> str
 
 
 def _nickname_of(
-    account: award_service.AwardProvider,
+    account: ServiceAccount,
     profiles: dict[str, dict[str, str | None]],
 ) -> str | None:
     return account.nickname or profiles.get(account.steam_id, {}).get("personaname")
@@ -474,13 +307,6 @@ def _has_incomplete_order(db: Session, user_id: int) -> bool:
 # --- 并行上游读取助手 ---
 
 
-def _require_binding(db: Session, user_id: int) -> SteamAccount:
-    binding = db.get(SteamAccount, user_id)
-    if binding is None:
-        raise SteamServiceError("Bind a Steam account first", status_code=409)
-    return binding
-
-
 def _require_public_profile(target_steam_id: str) -> dict:
     summaries = steam_service.fetch_player_summaries([target_steam_id])
     summary = summaries.get(target_steam_id)
@@ -503,7 +329,7 @@ def _require_public_profile(target_steam_id: str) -> dict:
     return summary
 
 
-def _read_awards_catalog(accounts: list[award_service.AwardProvider]) -> list[dict]:
+def _read_awards_catalog(accounts: list[ServiceAccount]) -> list[dict]:
     last_error: SteamServiceError | None = None
     for account in accounts:
         try:
@@ -522,7 +348,7 @@ def _read_awards_catalog(accounts: list[award_service.AwardProvider]) -> list[di
 
 
 def _read_target_awards(
-    accounts: list[award_service.AwardProvider], target_steam_id: str
+    accounts: list[ServiceAccount], target_steam_id: str
 ) -> tuple[list[dict], set[str]]:
     last_error: SteamServiceError | None = None
     for account in accounts:
@@ -544,7 +370,7 @@ def _read_target_awards(
 
 
 def _fetch_points_parallel(
-    accounts: list[award_service.AwardProvider], *, force: bool = False
+    accounts: list[ServiceAccount], *, force: bool = False
 ) -> dict[str, tuple[int | None, SteamServiceError | None]]:
     """并行读取多个服务账号点数，将延迟从 O(N) 降至 O(1)。"""
 
@@ -560,7 +386,7 @@ def _fetch_points_parallel(
     results: dict[str, tuple[int | None, SteamServiceError | None]] = {}
     max_workers = min(8, len(accounts))
 
-    def _one(acc: award_service.AwardProvider) -> tuple[str, int | None, SteamServiceError | None]:
+    def _one(acc: ServiceAccount) -> tuple[str, int | None, SteamServiceError | None]:
         try:
             return acc.steam_id, award_service.fetch_points(acc, force=force), None
         except SteamServiceError as exc:
@@ -580,13 +406,13 @@ def _fetch_points_parallel(
 def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dict:
     """构建社区奖励购买预览；不创建订单、不调用 AddReaction。"""
 
-    binding = _require_binding(db, user_id)
-    accounts = award_service.list_provider_accounts()
+    binding = require_bound_steam_account(db, user_id)
+    accounts = service_accounts.list_accounts()
     account_ids = [account.steam_id for account in accounts]
 
     # 先拉取用户公开资料，再并行拉取目标已得奖励、服务账号资料与各账号点数。
     summary = _require_public_profile(binding.steam_id)
-    target_profile = _remember_profile(
+    target_profile = service_accounts.remember_steam_profile(
         avatar_store.KIND_USERS,
         binding.steam_id,
         summary,
@@ -595,7 +421,7 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
 
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="award-offer") as pool:
         f_awards = pool.submit(_read_target_awards, accounts, binding.steam_id)
-        f_profiles = pool.submit(_provider_profiles, accounts)
+        f_profiles = pool.submit(service_accounts.resolve_service_profiles, accounts)
         f_points = pool.submit(_fetch_points_parallel, accounts, force=force_points)
 
         awards, obtained = f_awards.result()
@@ -729,12 +555,12 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
 
 def _build_showcase_uncached(db: Session) -> dict:
     pricing = ensure_pricing(db)
-    accounts = award_service.list_provider_accounts()
+    accounts = service_accounts.list_accounts()
     account_ids = [account.steam_id for account in accounts]
 
     with ThreadPoolExecutor(max_workers=3, thread_name_prefix="award-show") as pool:
         f_awards = pool.submit(_read_awards_catalog, accounts)
-        f_profiles = pool.submit(_provider_profiles, accounts)
+        f_profiles = pool.submit(service_accounts.resolve_service_profiles, accounts)
         f_points = pool.submit(_fetch_points_parallel, accounts, force=False)
 
         awards = f_awards.result()
@@ -865,8 +691,8 @@ def create_order(
             code="no_awards_selected",
         )
 
-    binding = _require_binding(db, user_id)
-    account = award_service.find_provider(provider_steam_id)
+    binding = require_bound_steam_account(db, user_id)
+    account = service_accounts.find_account(provider_steam_id)
     if account is None:
         raise SteamServiceError(
             "The selected service account is not enabled",
@@ -874,11 +700,11 @@ def create_order(
             code="provider_not_enabled",
         )
     if account.steam_id == binding.steam_id:
-        raise _provider_error("target_is_provider")
+        raise _provider_error(AwardProviderReason.TARGET_IS_PROVIDER.value)
 
     # 锁外并行复核：目标资料、目录（已缓存）、目标已得奖励、仅所选 1 个服务账号的实时点数。
     summary = _require_public_profile(binding.steam_id)
-    _remember_profile(
+    service_accounts.remember_steam_profile(
         avatar_store.KIND_USERS,
         binding.steam_id,
         summary,
@@ -1012,17 +838,6 @@ def _async_delivery_enabled() -> bool:
     return bool(STEAM_AWARD_ASYNC_DELIVERY)
 
 
-def _get_delivery_executor() -> ThreadPoolExecutor:
-    global _delivery_executor
-    with _delivery_executor_lock:
-        if _delivery_executor is None:
-            _delivery_executor = ThreadPoolExecutor(
-                max_workers=max(1, STEAM_AWARD_DELIVERY_WORKERS),
-                thread_name_prefix="award-fulfill",
-            )
-        return _delivery_executor
-
-
 def _run_delivery_task(order_id: int) -> None:
     try:
         deliver_order_by_id(order_id)
@@ -1034,18 +849,17 @@ def _run_delivery_task(order_id: int) -> None:
 def submit_local_delivery(order_id: int) -> bool:
     """投递订单到本地有界履约线程池（同订单去重，不阻塞 HTTP 线程）。"""
 
+    global _delivery_executor
     with _delivery_executor_lock:
         if order_id in _inflight_order_ids:
             return False
         _inflight_order_ids.add(order_id)
         if _delivery_executor is None:
-            executor = ThreadPoolExecutor(
+            _delivery_executor = ThreadPoolExecutor(
                 max_workers=max(1, STEAM_AWARD_DELIVERY_WORKERS),
                 thread_name_prefix="award-fulfill",
             )
-            globals()["_delivery_executor"] = executor
-        else:
-            executor = _delivery_executor
+        executor = _delivery_executor
     try:
         executor.submit(_run_delivery_task, order_id)
         return True
@@ -1089,16 +903,18 @@ def shutdown() -> None:
         executor.shutdown(wait=False, cancel_futures=False)
 
 
-def _incomplete_status(order: AwardOrder) -> str:
+def _derive_fallback_delivery_status(order: AwardOrder) -> str:
+    """按订单当前已送达项数推导非终态/失败时的收敛状态。"""
+
     sent_count = sum(1 for item in order.items if item.status == ITEM_SENT)
     if sent_count and sent_count == len(order.items):
         return DELIVERED
     return PARTIALLY_DELIVERED if sent_count else FAILED
 
 
-def _delivery_provider(order: AwardOrder) -> award_service.AwardProvider:
+def _require_order_provider(order: AwardOrder) -> ServiceAccount:
     try:
-        account = award_service.find_provider(order.provider_steam_id)
+        account = service_accounts.find_account(order.provider_steam_id)
     except SteamServiceError as exc:
         raise SteamServiceError(exc.detail, status_code=exc.status_code) from exc
     if account is None:
@@ -1115,7 +931,7 @@ def _delivery_attempt_limit() -> int:
 
 
 def _run_delivery_pool(
-    account: "award_service.AwardProvider",
+    account: ServiceAccount,
     target_steam_id: str,
     items: list[AwardOrderItem],
     now,
@@ -1173,7 +989,7 @@ def _run_delivery_pool(
 
 
 def _confirm_reactions(
-    account: "award_service.AwardProvider",
+    account: ServiceAccount,
     target_steam_id: str,
     expected: set[str],
 ) -> tuple[set[str], str | None]:
@@ -1279,10 +1095,10 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
     now = utc_now()
     try:
         try:
-            account = _delivery_provider(order)
+            account = _require_order_provider(order)
         except SteamServiceError as exc:
             with _locks.acquire(f"order:{order.id}"):
-                order.status = _incomplete_status(order)
+                order.status = _derive_fallback_delivery_status(order)
                 _set_error(order, exc.detail, now)
                 db.commit()
                 db.refresh(order)
@@ -1296,7 +1112,7 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             )
         except SteamServiceError as exc:
             with _locks.acquire(f"order:{order.id}"):
-                order.status = _incomplete_status(order)
+                order.status = _derive_fallback_delivery_status(order)
                 _set_error(order, exc.detail, now)
                 db.commit()
                 db.refresh(order)
@@ -1416,7 +1232,7 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             db.rollback()
             db.refresh(order)
             if order.status == DELIVERING:
-                order.status = _incomplete_status(order)
+                order.status = _derive_fallback_delivery_status(order)
                 _set_error(
                     order,
                     f"Community award delivery failed unexpectedly ({type(exc).__name__})",
@@ -1474,7 +1290,7 @@ def reconcile_order(db: Session, order: AwardOrder) -> AwardOrder:
     if order.status not in (PARTIALLY_DELIVERED, FAILED):
         return order
 
-    account = _delivery_provider(order)
+    account = _require_order_provider(order)
     obtained = award_service.fetch_target_reactions(account, order.target_steam_id)
     if not obtained:
         return order

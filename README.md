@@ -224,7 +224,7 @@ STEAM_MAINTENANCE_INTERVAL_SECONDS=30
 好友请求复用服务账号 Cookie 调用 Steam 社区的 `actions/AddFriendAjax`，
 取消待处理请求调用 `actions/RemoveFriendAjax`（Steam 未提供公开的好友请求 API）。
 
-## Steam 游戏大全与下单赠送
+## Steam 游戏浏览与下单赠送
 
 需求 7 提供「选择游戏 → 选择赠送的服务账号 → 站点侧支付 → 已加好友的服务账号赠送」的完整流程。
 服务账号来自与社区奖励共用的配置文件（`STEAM_AWARD_ACCOUNT_CONFIG`），页面逐单选择，
@@ -232,8 +232,6 @@ STEAM_MAINTENANCE_INTERVAL_SECONDS=30
 
 游戏数据来源（均使用商店公开接口，不需要 API Key）：
 
-- `ISteamApps/GetAppList/v2`：全量 Steam 应用目录，首次访问或超过 TTL 时同步到本地
-  `steam_games` 表，之后的「游戏大全」分页检索直接查本地库。
 - `/api/storesearch`：按关键词实时搜索商店，返回名称、封面与当前地区价格。
 - `/api/featuredcategories`：首页热销 / 新品 / 特惠推荐。
 - `/api/appdetails`：单款游戏的详情与实时价格；下单时以该价格快照订单金额。
@@ -242,10 +240,8 @@ STEAM_MAINTENANCE_INTERVAL_SECONDS=30
 
 - `GET /steam/games/featured?provider_steam_id=`：推荐游戏；带服务账号时返回每款游戏的
   `purchasable` / `purchase_block_reason`（按该账号钱包的可用余额判断，已扣除未释放预扣）。
-- `GET /steam/games?query=&page=&page_size=&provider_steam_id=`：带关键词时实时搜索商店，
-  留空时分页浏览本地游戏大全；`source` 为 `steam` 或 `catalog`。
-- `POST /steam/games/sync`：强制刷新本地全量游戏目录。
-- `GET /steam/games/{app_id}?provider_steam_id=`：游戏详情与实时价格，并写回本地目录缓存。
+- `GET /steam/games?query=&provider_steam_id=`：按关键词实时搜索商店；`query` 留空时返回空列表。
+- `GET /steam/games/{app_id}?provider_steam_id=`：游戏详情与实时价格。
 - `GET /steam/gift-providers`：可选的赠送服务账号、对当前账号的资格
   （`eligible` / `reason` / `friendship_days`）与 Steam 钱包余额
   （`balance_status` / `balance_cents` / `balance_currency` / `balance_formatted`）。
@@ -296,8 +292,6 @@ Steam 没有钱包余额 API，服务账号余额由后端用商店会话请求
 # 商店地区与语言（决定价格与展示文案）
 STEAM_STORE_COUNTRY=CN
 STEAM_STORE_LANGUAGE=schinese
-# 本地游戏目录刷新周期（默认 7 天）
-STEAM_GAME_CATALOG_TTL_SECONDS=604800
 # 服务账号钱包余额缓存周期（默认 60 秒）
 STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS=60
 # 未支付订单的余额预扣保留时间（默认 15 分钟）
@@ -533,7 +527,6 @@ python -m app.admin_cli list-admins
 - `GET /steam/games`
 - `GET /steam/games/featured`
 - `GET /steam/games/{app_id}`
-- `POST /steam/games/sync`
 - `POST /steam/orders`
 
 保持原有行为、不因开关新增 403 的接口（存量订单仍可查看与履约）：
@@ -545,7 +538,7 @@ python -m app.admin_cli list-admins
 - `POST /steam/orders/payment-callback`
 - `GET /steam/gift-eligibility` 及其余免费功能接口
 
-用户端在 `game_shop=false` 时隐藏游戏搜索、推荐、大全、购买控件与赠送资格提示，显示
+用户端在 `game_shop=false` 时隐藏游戏搜索、推荐、购买控件与赠送资格提示，显示
 「游戏出售服务暂未开放」；「我的订单」区域与存量订单保持可见。前端启动时调用
 `GET /features`，请求失败时按 `false` 降级。
 

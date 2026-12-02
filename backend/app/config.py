@@ -76,10 +76,6 @@ STEAM_SERVICE_STORE_LOGIN_SECURE = os.getenv("STEAM_SERVICE_STORE_LOGIN_SECURE",
 # appdetails / storesearch / featuredcategories 使用的商店地区与语言。
 STEAM_STORE_COUNTRY = os.getenv("STEAM_STORE_COUNTRY", "CN").strip().upper()
 STEAM_STORE_LANGUAGE = os.getenv("STEAM_STORE_LANGUAGE", "schinese").strip()
-# 本地游戏目录（ISteamApps/GetAppList）的刷新周期，默认 7 天。
-STEAM_GAME_CATALOG_TTL_SECONDS = float(
-    os.getenv("STEAM_GAME_CATALOG_TTL_SECONDS", str(7 * 24 * 3600))
-)
 # 服务账号待履约礼物副本缓存周期；支付后履约时强制回源匹配。
 STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS = float(
     os.getenv("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS", "300")
@@ -137,7 +133,7 @@ STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS = float(
     os.getenv("STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS", "60")
 )
 
-# --- 赠送资格（需求 8）---
+# --- 游戏赠送资格（好友时长限制）---
 # Steam 对新加好友的礼物发送有限制（经验值为成为好友满 1 个月），且没有公开接口
 # 可以查询某个收礼人是否满足限制。这里以下单/赠送前的好友时长判断作为保守策略；
 # 设为 0 可关闭检查。
@@ -147,7 +143,7 @@ STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE = os.getenv(
     "STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE", ""
 ).strip().lower() in ("1", "true", "yes", "on")
 
-# --- Steam 社区奖励（需求 10）---
+# --- Steam 社区奖励与共享服务账号配置 ---
 # 服务账号配置文件路径。兼容参考脚本的 [{nickname, steamid, cookie: [...]}] 列表格式，
 # 也兼容 AutoTrade 的 {steamid: [cookie...]} 字典格式；Cookie 属敏感凭据，只放服务器文件。
 STEAM_AWARD_ACCOUNT_CONFIG = os.getenv("STEAM_AWARD_ACCOUNT_CONFIG", "").strip()
@@ -210,8 +206,6 @@ if STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_MAINTENANCE_INTERVAL_SECONDS <= 0:
     raise ValueError("STEAM_MAINTENANCE_INTERVAL_SECONDS must be greater than zero")
-if STEAM_GAME_CATALOG_TTL_SECONDS <= 0:
-    raise ValueError("STEAM_GAME_CATALOG_TTL_SECONDS must be greater than zero")
 if STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS <= 0:

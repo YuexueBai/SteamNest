@@ -2,6 +2,17 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
+from app.domain_types import (
+    AwardOrderItemStatus,
+    AwardOrderStatus,
+    AwardProviderReason,
+    FriendRequestStatus,
+    FriendSinceSource,
+    GameOrderStatus,
+    GamePurchaseStatus,
+    GiftEligibilityReason,
+    WalletBalanceStatus,
+)
 from app.framework.contracts import UtcDatetime
 
 Username = Annotated[
@@ -42,7 +53,7 @@ class TokenOut(BaseModel):
     expires_at: UtcDatetime
 
 
-# --- 管理后台与功能开关（需求 9） ---
+# --- 管理后台与功能开关 ---
 
 
 class AdminOut(BaseModel):
@@ -139,15 +150,15 @@ class SteamServiceFriendsOut(BaseModel):
 
 
 class GiftEligibilityOut(BaseModel):
-    """服务账号向当前绑定账号赠送游戏的资格判断结果（需求 8）。"""
+    """服务账号向当前绑定账号赠送游戏的资格判断结果。"""
 
     eligible: bool
     reason: Literal[
-        "eligible",
-        "not_friend",
-        "friendship_too_recent",
-        "friend_since_unknown",
-        "check_disabled",
+        GiftEligibilityReason.ELIGIBLE,
+        GiftEligibilityReason.NOT_FRIEND,
+        GiftEligibilityReason.TOO_RECENT,
+        GiftEligibilityReason.UNKNOWN,
+        GiftEligibilityReason.CHECK_DISABLED,
     ]
     service_steam_id: str | None = None
     service_personaname: str | None = None
@@ -155,16 +166,10 @@ class GiftEligibilityOut(BaseModel):
     friend_since: UtcDatetime | None = None
     friendship_days: int | None = None
     required_friend_days: int
-    source: Literal[
-        "steam_api",
-        "user_friend_list",
-        "friend_request",
-        "service_friend_cache",
-        "unknown",
-    ] = "unknown"
+    source: FriendSinceSource = FriendSinceSource.UNKNOWN
     eligible_at: UtcDatetime | None = None
     checked_at: UtcDatetime
-    balance_status: Literal["ready", "unknown"] = "unknown"
+    balance_status: WalletBalanceStatus = WalletBalanceStatus.UNKNOWN
     balance_cents: int | None = None
     balance_currency: str | None = None
     balance_formatted: str | None = None
@@ -178,18 +183,11 @@ class GiftProviderOut(BaseModel):
     nickname: str | None = None
     avatar_url: str | None = None
     eligible: bool = False
-    reason: Literal[
-        "eligible",
-        "not_friend",
-        "friendship_too_recent",
-        "friend_since_unknown",
-        "check_disabled",
-        "unavailable",
-    ] = "unavailable"
+    reason: GiftEligibilityReason = GiftEligibilityReason.UNAVAILABLE
     friendship_days: int | None = None
     required_friend_days: int = 0
     error: str | None = None
-    balance_status: Literal["ready", "unknown"] = "unknown"
+    balance_status: WalletBalanceStatus = WalletBalanceStatus.UNKNOWN
     balance_cents: int | None = None
     balance_currency: str | None = None
     balance_formatted: str | None = None
@@ -201,7 +199,7 @@ class ServiceFriendRequestOut(BaseModel):
 
     target_steam_id: str
     service_steam_id: str
-    status: Literal["pending", "accepted", "cancelled", "failed"]
+    status: FriendRequestStatus
     attempts: int
     error: str | None = None
     created_at: UtcDatetime
@@ -238,9 +236,7 @@ class SteamGameSummaryOut(BaseModel):
 class SteamGameListOut(BaseModel):
     games: list[SteamGameSummaryOut]
     total: int
-    page: int = 1
-    page_size: int = 20
-    source: Literal["steam", "catalog"] = "catalog"
+    source: Literal["steam"] = "steam"
 
 
 class SteamGameDetailOut(BaseModel):
@@ -256,11 +252,6 @@ class SteamGameDetailOut(BaseModel):
     price: SteamGamePriceOut | None = None
     purchasable: bool | None = None
     purchase_block_reason: str | None = None
-
-
-class SteamGameCatalogSyncOut(BaseModel):
-    app_count: int
-    synced_at: UtcDatetime
 
 
 class GameOrderCreate(BaseModel):
@@ -284,12 +275,12 @@ class GameOrderOut(BaseModel):
     reserved_cents: int = 0
     reserved_currency: str | None = None
     reservation_released_at: UtcDatetime | None = None
-    status: Literal["pending_payment", "paid", "gifted", "cancelled"]
+    status: GameOrderStatus
     error: str | None = None
     message: str | None = None
     signature: str | None = None
     gift_id: str | None = None
-    purchase_status: str = "none"
+    purchase_status: GamePurchaseStatus = GamePurchaseStatus.NONE
     purchase_attempts: int = 0
     purchase_reference: str | None = None
     purchase_cents: int | None = None
@@ -310,7 +301,7 @@ class PaymentCallbackIn(BaseModel):
     ]
 
 
-# --- Steam 社区奖励（需求 10） ---
+# --- Steam 社区奖励 ---
 
 AwardReactionId = Annotated[
     str,
@@ -347,22 +338,16 @@ class AwardProviderOut(BaseModel):
     reserved_points: int
     available_points: int | None = None
     selectable: bool
-    reason: Literal[
-        "ok",
-        "insufficient_points",
-        "target_is_provider",
-        "cookie_expired",
-        "points_unavailable",
-    ]
+    reason: AwardProviderReason
     giftable_reactionids: list[str]
     gifted_reactionids: list[str]
 
 
 PublicAwardProviderReason = Literal[
-    "ok",
-    "insufficient_points",
-    "points_unavailable",
-    "cookie_expired",
+    AwardProviderReason.OK,
+    AwardProviderReason.INSUFFICIENT_POINTS,
+    AwardProviderReason.POINTS_UNAVAILABLE,
+    AwardProviderReason.COOKIE_EXPIRED,
 ]
 
 
@@ -442,7 +427,7 @@ class AwardOrderItemOut(BaseModel):
     reactionid: str
     title: str | None = None
     points_cost: int
-    status: Literal["pending", "sent", "failed"]
+    status: AwardOrderItemStatus
     error: str | None = None
     attempted_at: UtcDatetime | None = None
     sent_at: UtcDatetime | None = None
@@ -462,14 +447,7 @@ class AwardOrderOut(BaseModel):
     price_formatted: str | None = None
     required_points: int
     free_mode: bool
-    status: Literal[
-        "pending_payment",
-        "paid",
-        "delivered",
-        "partially_delivered",
-        "failed",
-        "cancelled",
-    ]
+    status: AwardOrderStatus
     points_before: int | None = None
     points_after: int | None = None
     payment_reference: str | None = None

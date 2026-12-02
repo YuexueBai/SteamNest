@@ -1,4 +1,4 @@
-"""付费服务上线开关（需求 9）。
+"""付费服务上线开关。
 
 使用框架层 `app_cache`（L1 短缓存 + L2 Redis，标签 `features`）加速高频读，
 管理端修改开关时立即失效缓存，保持近实时一致。
@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from app import events
 from app.database import get_db
+from app.domain_types import FeatureKey
 from app.framework.cache import app_cache
 from app.models import AdminUser, FeatureFlag
 from app.security import utc_now
@@ -35,7 +36,7 @@ class FeatureDefinition:
 # 顺序即后台展示顺序；新增付费功能时必须同时在这里登记并在接口上使用 require_feature。
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
-        key="game_shop",
+        key=FeatureKey.GAME_SHOP.value,
         name="游戏出售",
         description=(
             "游戏商店的搜索、推荐、大全、详情与下单；关闭后已有订单仍可查看、支付、"
@@ -44,7 +45,7 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         default_enabled=False,
     ),
     FeatureDefinition(
-        key="community_rewards",
+        key=FeatureKey.COMMUNITY_REWARDS.value,
         name="社区奖励",
         description="Steam 社区奖励购买；关闭后已有订单仍可查看、支付、取消与重试交付。",
         default_enabled=False,

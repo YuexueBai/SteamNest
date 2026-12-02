@@ -17,7 +17,6 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.features as features
-import app.game_catalog as game_catalog
 import app.gift_eligibility as gift_eligibility
 import app.service_accounts as service_accounts
 import app.service_friends as service_friends
@@ -37,6 +36,16 @@ from app.config import (
     STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS,
 )
 from app.database import SessionLocal
+from app.domain_types import (
+    FeatureKey,
+    GameOrderStatus,
+    GamePurchaseStatus,
+    SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
+    ServiceGiftStatus,
+    WalletBalanceStatus,
+    extract_steam_id_from_login_secure,
+    require_bound_steam_account,
+)
 from app.models import (
     GameOrder,
     ServiceFriend,
@@ -51,29 +60,33 @@ logger = logging.getLogger(__name__)
 
 # 下单时「读余额 → 算预扣 → 写订单」必须串行，避免同一服务账号的余额被并发订单重复占用。
 # SQLite 单进程部署下足够；换 PostgreSQL 后应改为行锁或 SERIALIZABLE 事务。
-_lock = threading.Lock()
+_order_creation_lock = threading.Lock()
 
 # 自动扣款同一时间只允许一个订单；同一账号两次扣款之间还要满足最小间隔。
-_purchase_lock = threading.Lock()
+_wallet_purchase_lock = threading.Lock()
 _last_purchase_at: dict[str, float] = {}
 _PURCHASE_STALE_SECONDS = 600
 
-PENDING_PAYMENT = "pending_payment"
-PAID = "paid"
-GIFTED = "gifted"
-CANCELLED = "cancelled"
+# 兼容常量别名（权威定义位于 app.domain_types）。
+PENDING_PAYMENT = GameOrderStatus.PENDING_PAYMENT.value
+PAID = GameOrderStatus.PAID.value
+GIFTED = GameOrderStatus.GIFTED.value
+CANCELLED = GameOrderStatus.CANCELLED.value
 
-GIFT_AVAILABLE = "available"
-GIFT_RESERVED = "reserved"
-GIFT_SENT = "sent"
+GIFT_AVAILABLE = ServiceGiftStatus.AVAILABLE.value
+GIFT_RESERVED = ServiceGiftStatus.RESERVED.value
+GIFT_SENT = ServiceGiftStatus.SENT.value
+
+PURCHASE_NONE = GamePurchaseStatus.NONE.value
+PURCHASE_PURCHASING = GamePurchaseStatus.PURCHASING.value
+PURCHASE_PURCHASED = GamePurchaseStatus.PURCHASED.value
+PURCHASE_FAILED = GamePurchaseStatus.FAILED.value
+PURCHASE_UNCONFIRMED = GamePurchaseStatus.UNCONFIRMED.value
+PURCHASE_DRY_RUN = GamePurchaseStatus.DRY_RUN.value
 
 # 未释放预扣计入可用余额的订单状态；gifted / cancelled 不再占用。
 _RESERVING_STATUSES = (PENDING_PAYMENT, PAID)
 
-_SERVICE_STEAM_ID_ERROR = (
-    "Steam service account SteamID64 is not configured; "
-    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
-)
 _SERVICE_NOT_FRIEND_ERROR = "The service account has not added this Steam account as a friend"
 _SERVICE_STORE_SESSION_ERROR = (
     "Steam service store session is not configured "
@@ -144,19 +157,12 @@ def _publish_order_event(order: GameOrder, event_type: str, **extra: object) -> 
     events.publish_event(event_type, payload, key=order.user_id)
 
 
-def _require_binding(db: Session, user_id: int) -> SteamAccount:
-    binding = db.get(SteamAccount, user_id)
-    if binding is None:
-        raise SteamServiceError("Bind a Steam account first", status_code=409)
-    return binding
-
-
 def _require_service_account(service_steam_id: str | None = None):
     """按页面选择的服务账号（SteamID64）取出账号配置；为空时用启用列表的第一个。"""
 
     account = service_accounts.resolve_account(service_steam_id)
     if account is None:
-        raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
+        raise SteamServiceError(SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL, status_code=503)
     return account
 
 
@@ -170,12 +176,8 @@ def _require_service_store_session(account) -> tuple[str, str]:
     if not session_id or not login_secure:
         raise SteamServiceError(_SERVICE_STORE_SESSION_ERROR, status_code=503)
 
-    session_steam_id = login_secure.split("||", 1)[0].strip()
-    if (
-        len(session_steam_id) == 17
-        and session_steam_id.isdigit()
-        and session_steam_id != account.steam_id
-    ):
+    session_steam_id = extract_steam_id_from_login_secure(login_secure)
+    if session_steam_id is not None and session_steam_id != account.steam_id:
         raise SteamServiceError(
             "Steam service store session does not belong to the service account",
             status_code=409,
@@ -238,7 +240,7 @@ def reserved_cents(
     return total
 
 
-def _wallet_available(
+def _fetch_available_wallet_balance(
     db: Session, account, price_currency: str | None
 ) -> tuple[dict, int]:
     """强制回源读取钱包余额，返回 (余额结构, 扣除未释放预扣后的可用金额)。
@@ -249,7 +251,7 @@ def _wallet_available(
 
     balance = service_accounts.cached_wallet_balance(account, refresh=True)
     available = balance.get("balance_cents")
-    if balance.get("balance_status") != "ready" or available is None:
+    if balance.get("balance_status") != WalletBalanceStatus.READY or available is None:
         raise SteamServiceError(
             _BALANCE_UNAVAILABLE_ERROR,
             status_code=503,
@@ -281,7 +283,7 @@ def _release_reservation(order: GameOrder, now: datetime) -> None:
 # --- 自动购买（Steam 钱包） ---
 
 
-def _package_for_order(details: dict, order: GameOrder) -> int:
+def _select_matching_store_package_id(details: dict, order: GameOrder) -> int:
     """按订单价格挑选对应的 Steam package，避免买到同 app 的其它版本。"""
 
     price = details.get("price") or {}
@@ -316,7 +318,7 @@ def _today_purchased_cents(db: Session, service_steam_id: str) -> int:
     orders = db.scalars(
         select(GameOrder).where(
             GameOrder.service_steam_id == service_steam_id,
-            GameOrder.purchase_status.in_(("purchased", "unconfirmed")),
+            GameOrder.purchase_status.in_((PURCHASE_PURCHASED, PURCHASE_UNCONFIRMED)),
             GameOrder.purchased_at.is_not(None),
         )
     ).all()
@@ -365,37 +367,41 @@ def _auto_purchase_gift(
     db.commit()
 
     service_steam_id = account.steam_id
-    status = order.purchase_status or "none"
+    purchase_status = order.purchase_status or PURCHASE_NONE
 
-    if status == "purchased":
+    if purchase_status == PURCHASE_PURCHASED:
         raise SteamServiceError(
             _PURCHASE_CONFIRMED_WAITING_ERROR,
             status_code=409,
             code="purchase_pending_gift",
         )
-    if status == "unconfirmed":
+    if purchase_status == PURCHASE_UNCONFIRMED:
         raise SteamServiceError(
             _PURCHASE_UNCONFIRMED_ERROR,
             status_code=409,
             code="purchase_unconfirmed",
         )
 
-    with _purchase_lock:
+    with _wallet_purchase_lock:
         # 持锁后重新确认状态，避免两个请求同时进入扣款。
         db.refresh(order)
-        status = order.purchase_status or "none"
-        if status in ("purchased", "unconfirmed"):
+        purchase_status = order.purchase_status or PURCHASE_NONE
+        if purchase_status in (PURCHASE_PURCHASED, PURCHASE_UNCONFIRMED):
             message = (
                 _PURCHASE_CONFIRMED_WAITING_ERROR
-                if status == "purchased"
+                if purchase_status == PURCHASE_PURCHASED
                 else _PURCHASE_UNCONFIRMED_ERROR
             )
             raise SteamServiceError(
                 message,
                 status_code=409,
-                code="purchase_pending_gift" if status == "purchased" else "purchase_unconfirmed",
+                code=(
+                    "purchase_pending_gift"
+                    if purchase_status == PURCHASE_PURCHASED
+                    else "purchase_unconfirmed"
+                ),
             )
-        if status == "purchasing":
+        if purchase_status == PURCHASE_PURCHASING:
             age = utc_now() - ensure_utc(order.updated_at)
             if age.total_seconds() < _PURCHASE_STALE_SECONDS:
                 raise SteamServiceError(
@@ -404,7 +410,7 @@ def _auto_purchase_gift(
                     code="purchase_in_progress",
                 )
             # 上一次进程在扣款途中中断；不能假设没扣款，转为人工核对。
-            order.purchase_status = "unconfirmed"
+            order.purchase_status = PURCHASE_UNCONFIRMED
             order.purchase_error = _PURCHASE_UNCONFIRMED_ERROR
             order.updated_at = utc_now()
             db.commit()
@@ -425,9 +431,10 @@ def _auto_purchase_gift(
             )
 
         # 同一服务账号同时只允许一笔扣款，避免 abortPendingTransactions 互相取消。
-        for other in db.scalars(            select(GameOrder).where(
+        for other in db.scalars(
+            select(GameOrder).where(
                 GameOrder.service_steam_id == service_steam_id,
-                GameOrder.purchase_status == "purchasing",
+                GameOrder.purchase_status == PURCHASE_PURCHASING,
                 GameOrder.id != order.id,
             )
         ).all():
@@ -476,10 +483,12 @@ def _auto_purchase_gift(
                 .where(
                     GameOrder.id == order.id,
                     GameOrder.status == PAID,
-                    GameOrder.purchase_status.in_(("none", "failed", "dry_run")),
+                    GameOrder.purchase_status.in_(
+                        (PURCHASE_NONE, PURCHASE_FAILED, PURCHASE_DRY_RUN)
+                    ),
                 )
                 .values(
-                    purchase_status="purchasing",
+                    purchase_status=PURCHASE_PURCHASING,
                     purchase_attempts=GameOrder.purchase_attempts + 1,
                     purchase_error=None,
                     updated_at=utc_now(),
@@ -507,9 +516,9 @@ def _auto_purchase_gift(
 
         try:
             details = steam_service.fetch_game_details(order.app_id)
-            package_id = _package_for_order(details, order)
+            package_id = _select_matching_store_package_id(details, order)
         except SteamServiceError as exc:
-            order.purchase_status = "failed"
+            order.purchase_status = PURCHASE_FAILED
             order.purchase_error = exc.detail[:500]
             order.updated_at = utc_now()
             db.commit()
@@ -529,7 +538,7 @@ def _auto_purchase_gift(
                 dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
             )
         except SteamPurchaseUnconfirmed as exc:
-            order.purchase_status = "unconfirmed"
+            order.purchase_status = PURCHASE_UNCONFIRMED
             order.purchase_reference = exc.transid
             order.purchase_error = _PURCHASE_UNCONFIRMED_ERROR
             order.updated_at = utc_now()
@@ -540,13 +549,13 @@ def _auto_purchase_gift(
                 code="purchase_unconfirmed",
             ) from exc
         except SteamServiceError as exc:
-            order.purchase_status = "failed"
+            order.purchase_status = PURCHASE_FAILED
             order.purchase_error = exc.detail[:500]
             order.updated_at = utc_now()
             db.commit()
             raise
         except Exception as exc:  # noqa: BLE001 - 未预期异常也不能让订单卡在 purchasing
-            order.purchase_status = "failed"
+            order.purchase_status = PURCHASE_FAILED
             order.purchase_error = f"Automatic purchase failed: {type(exc).__name__}"[:500]
             order.updated_at = utc_now()
             db.commit()
@@ -555,7 +564,7 @@ def _auto_purchase_gift(
             ) from exc
 
         if result.get("dry_run"):
-            order.purchase_status = "dry_run"
+            order.purchase_status = PURCHASE_DRY_RUN
             order.purchase_error = _PURCHASE_DRY_RUN_ERROR
             order.updated_at = utc_now()
             db.commit()
@@ -566,7 +575,7 @@ def _auto_purchase_gift(
             )
 
         now = utc_now()
-        order.purchase_status = "purchased"
+        order.purchase_status = PURCHASE_PURCHASED
         order.purchase_reference = str(result.get("transid") or "") or None
         order.purchase_cents = result.get("total_cents")
         order.purchase_currency = result.get("currency") or order.currency
@@ -778,25 +787,23 @@ def create_order(
     读余额、算预扣、写订单全程持模块锁，避免同一余额被并发订单重复占用。
     """
 
-    with _lock:
+    with _order_creation_lock:
         # 先取消本用户已超时的订单，释放它们占用的预扣，再计算可用余额。
         expire_pending_orders(db, user_id=user_id)
 
-        binding = _require_binding(db, user_id)
+        binding = require_bound_steam_account(db, user_id)
         account = _require_service_account(service_steam_id)
         service_steam_id = account.steam_id
         _require_service_store_session(account)
-        # 需求 8：下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
+        # 下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
         # 赠送限制；不满足时不创建订单、不预扣余额，避免付款后无法赠送。
         gift_eligibility.ensure_service_gift_eligibility(
             db, user_id, service_steam_id=service_steam_id
         )
 
         details = steam_service.fetch_game_details(app_id)
-        # 顺带把详情与价格写回目录，后续浏览游戏大全时可直接展示缓存价格。
-        game_catalog.save_game_details(db, details)
 
-        # GetAppList 也包含 DLC、工具与视频等条目，这些条目不适合作为游戏赠送。
+        # 避免 DLC、工具与视频等非游戏条目走单品游戏赠送流程。
         if details.get("type") not in (None, "game"):
             raise SteamServiceError(
                 "Only Steam games can be purchased with this flow",
@@ -814,7 +821,7 @@ def create_order(
 
         price_cents = int(price["final_cents"])
         price_currency = str(price.get("currency") or "") or None
-        balance, available = _wallet_available(db, account, price_currency)
+        balance, available = _fetch_available_wallet_balance(db, account, price_currency)
         if available < price_cents:
             raise SteamServiceError(
                 _INSUFFICIENT_BALANCE_ERROR,
@@ -1111,7 +1118,7 @@ def retry_paid_orders_once(limit: int = 5) -> int:
     db = SessionLocal()
     processed = 0
     try:
-        if not features.is_feature_enabled(db, "game_shop"):
+        if not features.is_feature_enabled(db, FeatureKey.GAME_SHOP):
             has_paid = (
                 db.scalar(
                     select(GameOrder.id).where(GameOrder.status == PAID).limit(1)
@@ -1126,7 +1133,12 @@ def retry_paid_orders_once(limit: int = 5) -> int:
                 .where(
                     GameOrder.status == PAID,
                     GameOrder.purchase_status.in_(
-                        ("none", "failed", "dry_run", "purchased")
+                        (
+                            PURCHASE_NONE,
+                            PURCHASE_FAILED,
+                            PURCHASE_DRY_RUN,
+                            PURCHASE_PURCHASED,
+                        )
                     ),
                 )
                 .order_by(GameOrder.updated_at)
@@ -1135,9 +1147,9 @@ def retry_paid_orders_once(limit: int = 5) -> int:
         )
         now = utc_now()
         for order in orders:
-            status = order.purchase_status or "none"
+            purchase_status = order.purchase_status or PURCHASE_NONE
             if (
-                status != "purchased"
+                purchase_status != PURCHASE_PURCHASED
                 and STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS > 0
                 and (order.purchase_attempts or 0)
                 >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS
@@ -1147,7 +1159,7 @@ def retry_paid_orders_once(limit: int = 5) -> int:
             if age.total_seconds() < STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS:
                 continue
             # 已扣款但副本未入库：放慢到 5 分钟一次，避免日志与库存请求刷屏。
-            if status == "purchased" and age.total_seconds() < 300:
+            if purchase_status == PURCHASE_PURCHASED and age.total_seconds() < 300:
                 continue
             try:
                 deliver_order(db, order)
@@ -1169,7 +1181,7 @@ def _game_maintenance_sleep_seconds() -> float:
 
     db = SessionLocal()
     try:
-        if features.is_feature_enabled(db, "game_shop"):
+        if features.is_feature_enabled(db, FeatureKey.GAME_SHOP):
             return STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS
         has_paid = (
             db.scalar(select(GameOrder.id).where(GameOrder.status == PAID).limit(1))

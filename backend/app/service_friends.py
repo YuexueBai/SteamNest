@@ -13,16 +13,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.steam_service as steam_service
+from app.domain_types import SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL
 from app.models import ServiceFriend, ServiceFriendship, ServiceFriendSync
 from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
-
-_SERVICE_STEAM_ID_ERROR = (
-    "Steam service account SteamID64 is not configured; "
-    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
-)
 
 
 def cached_service_steam_id(db: Session) -> str | None:
@@ -144,7 +140,7 @@ def sync_service_friends(
 
     account = service_accounts.resolve_account(service_steam_id)
     if account is None:
-        raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
+        raise SteamServiceError(SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL, status_code=503)
 
     service_steam_id = account.steam_id
     remote_friends = steam_service.fetch_service_friends(

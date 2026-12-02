@@ -1,9 +1,9 @@
-"""Steam 社区奖励购买与赠送接口（需求 10）。
+"""Steam 社区奖励购买与赠送接口（``/steam/awards/*``）。
 
 收礼人固定为当前登录账号绑定的 SteamID；奖励默认整套、允许逐项取消勾选，
 按所选奖励的 Steam 点数计价。
-- 浏览目录/报价/下单受 `community_rewards` 功能开关控制
-- 历史订单列表、支付、取消、重试始终开放（与 game_shop 开关策略一致）
+- 浏览目录/报价/下单受 ``community_rewards`` 功能开关控制
+- 历史订单列表、支付、取消、重试始终开放（与 ``game_shop`` 开关策略一致）
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -13,6 +13,7 @@ import app.award_orders as award_orders
 from app.config import STEAM_PAYMENT_MODE
 from app.database import get_db
 from app.dependencies import get_current_user
+from app.domain_types import FeatureKey
 from app.features import require_feature
 from app.framework.contracts import verify_payment_callback_secret
 from app.models import AwardOrder, User
@@ -26,7 +27,7 @@ from app.schemas import (
 
 router = APIRouter(prefix="/steam/awards", tags=["awards"])
 
-_require_community_rewards = Depends(require_feature("community_rewards"))
+_require_community_rewards = Depends(require_feature(FeatureKey.COMMUNITY_REWARDS))
 
 
 @router.get(

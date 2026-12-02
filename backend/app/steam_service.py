@@ -5,7 +5,6 @@ Steam 官方只提供好友列表/玩家资料的 Web API；余额读取、自�
 本模块把这些外部调用集中在一起，方便业务层做参数校验与持久化。
 """
 
-import gzip
 import json
 import re
 import time
@@ -13,9 +12,8 @@ from datetime import datetime, timezone
 from html import unescape
 from http.cookiejar import Cookie, CookieJar
 from pathlib import Path
-from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlparse
-from urllib.request import HTTPCookieProcessor, Request, build_opener
+from urllib.request import Request
 
 from app.config import (
     STEAM_API_KEY,
@@ -34,6 +32,14 @@ from app.config import (
     STEAM_STORE_SESSION_ID,
     STEAM_WEB_API_BASE,
 )
+from app.domain_types import (
+    SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
+    extract_steam_id_from_login_secure,
+    is_valid_steam_id64,
+    parse_optional_int,
+)
+from app.framework.contracts import AppError
+from app.framework.http_client import HttpTransportError, http_gateway
 
 # Steam 商店/社区页面会校验 UA，使用常见浏览器标识避免被当作爬虫拦截。
 _BROWSER_USER_AGENT = (
@@ -47,9 +53,8 @@ _STORE_HOST = urlparse(STEAM_STORE_BASE).hostname or "store.steampowered.com"
 # 结账页面与商店页分开部署；自动购买同时兼容 checkout 与 store 两个入口。
 _STEAM_CHECKOUT_BASE = "https://checkout.steampowered.com"
 
-# 游戏目录与商店价格：GetAppList 无需 API Key；storesearch / featuredcategories /
-# appdetails 是商店页面自身使用的接口，返回当前地区的实时价格。
-_APP_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamApps/GetAppList/v2/"
+# 商店接口：storesearch / featuredcategories / appdetails 是商店页面自身使用的
+# 公开接口（无需 API Key），返回当前地区的实时价格。
 _STORE_SEARCH_URL = f"{STEAM_STORE_BASE}/api/storesearch/"
 _STORE_FEATURED_URL = f"{STEAM_STORE_BASE}/api/featuredcategories"
 _STORE_APP_DETAILS_URL = f"{STEAM_STORE_BASE}/api/appdetails"
@@ -119,10 +124,6 @@ _GIFT_FRIEND_DURATION_MARKERS = (
 )
 
 
-from app.framework.contracts import AppError
-from app.framework.http_client import HttpTransportError, http_gateway
-
-
 class SteamServiceError(AppError):
     """可以直接转换为 HTTP 错误的 Steam 服务异常。"""
 
@@ -177,10 +178,7 @@ def service_store_session_configured() -> bool:
 def service_store_session_steam_id() -> str | None:
     """从服务账号的 steamLoginSecure 中解析该商店会话属于哪个账号。"""
 
-    steam_id = service_store_login_secure().split("||", 1)[0].strip()
-    if len(steam_id) == 17 and steam_id.isdigit():
-        return steam_id
-    return None
+    return extract_steam_id_from_login_secure(service_store_login_secure())
 
 
 def _build_url(url: str, params: dict[str, object] | None = None) -> str:
@@ -270,14 +268,21 @@ def _parse_unix_timestamp(value: object) -> datetime | None:
         return None
 
 
-def fetch_friends(steam_id: str) -> list[dict]:
+def fetch_friends(
+    steam_id: str,
+    *,
+    api_key: str | None = None,
+    require_friendslist: bool = False,
+) -> list[dict]:
     """读取指定 Steam 账号的好友列表（不含玩家资料）。"""
 
-    _require_api_key()
+    key = (api_key or "").strip() or STEAM_API_KEY
+    if not key:
+        raise SteamServiceError("STEAM_API_KEY is not configured", status_code=503)
     try:
         payload = _get_json(
             _FRIEND_LIST_URL,
-            {"key": STEAM_API_KEY, "steamid": steam_id, "relationship": "friend"},
+            {"key": key, "steamid": steam_id, "relationship": "friend"},
         )
     except SteamServiceError as exc:
         if exc.upstream_status in (401, 403):
@@ -285,13 +290,28 @@ def fetch_friends(steam_id: str) -> list[dict]:
                 "Steam friend list is not accessible; check STEAM_API_KEY or make the profile and friend list public",
                 status_code=403,
                 upstream_status=exc.upstream_status,
+                code="friend_list_private",
             ) from exc
         raise
 
     if not isinstance(payload, dict):
+        if require_friendslist:
+            raise SteamServiceError(
+                "Steam returned an invalid friend list response",
+                status_code=502,
+            )
         return []
 
-    friends = payload.get("friendslist", {}).get("friends", []) if isinstance(payload.get("friendslist"), dict) else []
+    friendslist = payload.get("friendslist")
+    if not isinstance(friendslist, dict):
+        if require_friendslist:
+            raise SteamServiceError(
+                "Steam friend list response is missing friendslist",
+                status_code=502,
+            )
+        return []
+
+    friends = friendslist.get("friends", [])
     result: list[dict] = []
     for friend in friends or []:
         if not isinstance(friend, dict):
@@ -376,10 +396,7 @@ def _store_params(extra: dict[str, object] | None = None) -> dict[str, object]:
 
 
 def _as_int(value: object) -> int | None:
-    try:
-        return int(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
+    return parse_optional_int(value)
 
 
 def _discount_percent(initial: int | None, final: int | None, explicit: object = None) -> int | None:
@@ -413,35 +430,6 @@ def _normalize_price(
         "initial_formatted": str(initial_formatted) if initial_formatted else None,
         "final_formatted": str(final_formatted) if final_formatted else None,
     }
-
-
-def fetch_app_list() -> list[dict]:
-    """获取 Steam 全量应用目录（无需 API Key）。
-
-    返回的列表包含工具、DLC 和非游戏软件，只保留 appid 与名称；
-    下单前会通过 appdetails 校验具体条目的类型与价格。
-    """
-
-    # GetAppList 体积较大，给全量目录同步留出比普通接口更长的超时时间。
-    payload = _get_json(_APP_LIST_URL, timeout=max(STEAM_HTTP_TIMEOUT_SECONDS, 60.0))
-    if not isinstance(payload, dict):
-        raise SteamServiceError("Steam returned an invalid app list", status_code=502)
-
-    applist = payload.get("applist")
-    apps = applist.get("apps") if isinstance(applist, dict) else None
-    if not isinstance(apps, list):
-        raise SteamServiceError("Steam returned an invalid app list", status_code=502)
-
-    result: list[dict] = []
-    for item in apps:
-        if not isinstance(item, dict):
-            continue
-        app_id = _as_int(item.get("appid"))
-        name = str(item.get("name") or "").strip()
-        if app_id is None or app_id <= 0 or not name:
-            continue
-        result.append({"app_id": app_id, "name": name[:512]})
-    return result
 
 
 def fetch_store_search(term: str) -> list[dict]:
@@ -769,7 +757,7 @@ def _html_text(value: str) -> str | None:
     return text or None
 
 
-def _parse_service_friend_page(html: str, service_steam_id: str) -> list[dict]:
+def _extract_friends_from_html(html: str, service_steam_id: str) -> list[dict]:
     blocks = list(_FRIEND_BLOCK_OPEN_RE.finditer(html))
     friends: dict[str, dict] = {}
 
@@ -828,9 +816,9 @@ def fetch_service_friends(
 
     if cookie_jar is not None:
         resolved = (steam_id or "").strip()
-        if not (len(resolved) == 17 and resolved.isdigit()):
+        if not is_valid_steam_id64(resolved):
             raise SteamServiceError(
-                "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+                SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
                 status_code=503,
             )
         request = Request(
@@ -843,18 +831,16 @@ def fetch_service_friends(
             },
             method="GET",
         )
-        body, final_url = _request(
-            request, opener=build_opener(HTTPCookieProcessor(cookie_jar))
-        )
-        return _parse_service_friends_page(body, final_url, resolved)
+        body, final_url = _request(request, cookie_jar=cookie_jar)
+        return _validate_and_parse_friends_page(body, final_url, resolved)
 
     cookie = _service_cookie_header()
     legacy_steam_id = STEAM_SERVICE_STEAM_ID.strip()
-    if not (len(legacy_steam_id) == 17 and legacy_steam_id.isdigit()):
+    if not is_valid_steam_id64(legacy_steam_id):
         legacy_steam_id = _steam_id_from_cookie_header(cookie) or ""
     if not legacy_steam_id:
         raise SteamServiceError(
-            "Steam service account SteamID64 is not configured; set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie",
+            SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
             status_code=503,
         )
 
@@ -870,10 +856,10 @@ def fetch_service_friends(
         method="GET",
     )
     body, final_url = _request(request)
-    return _parse_service_friends_page(body, final_url, legacy_steam_id)
+    return _validate_and_parse_friends_page(body, final_url, legacy_steam_id)
 
 
-def _parse_service_friends_page(
+def _validate_and_parse_friends_page(
     body: bytes, final_url: str, steam_id: str
 ) -> list[dict]:
     html = body.decode("utf-8", errors="replace")
@@ -901,7 +887,7 @@ def _parse_service_friends_page(
             status_code=502,
         )
 
-    return _parse_service_friend_page(html, steam_id)
+    return _extract_friends_from_html(html, steam_id)
 
 
 def _service_session_id() -> str:
@@ -974,18 +960,14 @@ def _post_community_action(
     )
 
     try:
-        body, final_url = _request(
-            request,
-            opener=build_opener(HTTPCookieProcessor(cookie_jar))
-            if cookie_jar is not None
-            else None,
-        )
+        body, final_url = _request(request, cookie_jar=cookie_jar)
     except SteamServiceError as exc:
         if exc.upstream_status in (401, 403):
             raise SteamServiceError(
                 "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
                 status_code=502,
                 upstream_status=exc.upstream_status,
+                code="cookie_expired",
             ) from exc
         raise
 
@@ -993,6 +975,7 @@ def _post_community_action(
         raise SteamServiceError(
             "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
             status_code=502,
+            code="cookie_expired",
         )
 
     text = body.decode("utf-8", errors="replace")
@@ -1285,8 +1268,7 @@ def fetch_wallet_balance(
         },
         method="GET",
     )
-    opener = build_opener(HTTPCookieProcessor(jar))
-    body, final_url = _request(request, timeout=timeout, opener=opener)
+    body, final_url = _request(request, timeout=timeout, cookie_jar=jar)
     text = body.decode("utf-8", errors="replace")
 
     match = _WALLET_BALANCE_RE.search(text)
@@ -1385,36 +1367,32 @@ def _send_gift_with_session(
         method="POST",
     )
 
+    jar = (
+        cookie_jar
+        if cookie_jar is not None
+        else _store_cookie_jar(session_id, login_secure)
+    )
     try:
-        opener = build_opener(
-            HTTPCookieProcessor(
-                cookie_jar
-                if cookie_jar is not None
-                else _store_cookie_jar(session_id, login_secure)
-            )
-        )
-        with opener.open(
+        raw_body, final_url = _request(
             request,
             timeout=STEAM_HTTP_TIMEOUT_SECONDS,
-        ) as response:
-            body = response.read().decode("utf-8", errors="replace")
-            final_url = response.geturl()
-    except HTTPError as exc:
-        if exc.code in (401, 403):
+            cookie_jar=jar,
+        )
+        body = raw_body.decode("utf-8", errors="replace")
+    except SteamServiceError as exc:
+        if exc.upstream_status in (401, 403):
             raise SteamServiceError(
                 f"Steam store session is invalid or expired; update {session_hint}",
                 status_code=502,
-                upstream_status=exc.code,
+                upstream_status=exc.upstream_status,
             ) from exc
-        raise SteamServiceError(
-            f"Steam gift request failed with HTTP {exc.code}",
-            status_code=502,
-            upstream_status=exc.code,
-        ) from exc
-    except URLError as exc:
-        raise SteamServiceError(f"Unable to reach Steam: {exc.reason}", status_code=502) from exc
-    except TimeoutError as exc:
-        raise SteamServiceError("Steam request timed out", status_code=504) from exc
+        if exc.upstream_status is not None:
+            raise SteamServiceError(
+                f"Steam gift request failed with HTTP {exc.upstream_status}",
+                status_code=502,
+                upstream_status=exc.upstream_status,
+            ) from exc
+        raise
 
     lowered_url = final_url.lower()
     lowered_body = body.lower()
@@ -1996,9 +1974,7 @@ def purchase_gift_copy(
     }
 
 
-# --- 社区奖励模块（需求 10）复用的公开助手 ---
-# 这些函数只是把已有的 urllib / Cookie 解析能力暴露给 award_service，
-# 不改变任何现有函数的行为。
+# --- 供其它模块（社区奖励 / 服务账号）复用的公开 HTTP 与 Cookie 助手 ---
 
 
 def browser_user_agent() -> str:

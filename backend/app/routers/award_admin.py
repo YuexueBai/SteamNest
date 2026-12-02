@@ -1,7 +1,8 @@
-"""社区奖励定价管理接口（需求 10 / D4=A）。
+"""社区奖励定价管理接口（使用共享密钥 ``X-Admin-Token`` 鉴权）。
 
-使用独立的 X-Admin-Token 鉴权：未配置 STEAM_ADMIN_TOKEN 时返回 503，
-token 错误返回 401。需求 9 的管理后台落地后可整合为正式权限体系。
+与 ``admin_console.py`` 的管理员账号 Bearer Token 体系区分：
+- 本模块仅负责社区奖励的定价与免费模式配置（``/admin/awards/*``）；
+- 未配置 ``STEAM_ADMIN_TOKEN`` 时返回 503，密钥错误返回 401。
 """
 
 import secrets
@@ -18,7 +19,7 @@ from app.schemas import AwardPricingOut, AwardPricingUpdate
 router = APIRouter(prefix="/admin/awards", tags=["awards-admin"])
 
 
-def require_admin_token(
+def require_award_admin_token(
     x_admin_token: str | None = Header(default=None, alias="X-Admin-Token"),
 ) -> None:
     if not STEAM_ADMIN_TOKEN:
@@ -38,7 +39,7 @@ def require_admin_token(
 @router.get(
     "/pricing",
     response_model=AwardPricingOut,
-    dependencies=[Depends(require_admin_token)],
+    dependencies=[Depends(require_award_admin_token)],
 )
 def get_award_pricing(db: Session = Depends(get_db)) -> AwardPricing:
     return award_orders.get_pricing(db)
@@ -47,13 +48,13 @@ def get_award_pricing(db: Session = Depends(get_db)) -> AwardPricing:
 @router.put(
     "/pricing",
     response_model=AwardPricingOut,
-    dependencies=[Depends(require_admin_token)],
+    dependencies=[Depends(require_award_admin_token)],
 )
 def update_award_pricing(
     payload: AwardPricingUpdate,
     db: Session = Depends(get_db),
 ) -> AwardPricing:
-    """修改免费开关与每 1000 点价格；只影响新订单。"""
+    """修改免费模式开关与每 1000 点价格；仅影响新创建的订单。"""
 
     return award_orders.update_pricing(
         db,

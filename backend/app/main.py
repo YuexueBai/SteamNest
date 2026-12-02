@@ -1,3 +1,5 @@
+"""SteamNest 后端 FastAPI 应用入口与生命周期装配。"""
+
 import asyncio
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
@@ -7,73 +9,73 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import (  # noqa: F401 - models register SQLAlchemy metadata
-    award_orders,
+from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
     avatar_store,
-    cache,
+    award_orders,
+    cache as redis_store,
     events,
     features,
-    friend_requests,
-    game_orders,
+    maintenance,
     models,
 )
 from app.database import Base, SessionLocal, engine, ensure_schema_updates
 from app.framework.contracts import register_exception_handlers
 from app.framework.http_client import http_gateway
 from app.framework.metrics import MetricsMiddleware
-from app.routers.admin import router as admin_router
 from app.routers.admin_console import router as admin_console_router
 from app.routers.auth import router as auth_router
+from app.routers.award_admin import router as award_admin_router
 from app.routers.awards import router as awards_router
 from app.routers.features import router as features_router
-from app.routers.steam import router as steam_router
+from app.routers.steam_binding import router as steam_binding_router
+from app.routers.steam_friends import router as steam_friends_router
+from app.routers.steam_games import router as steam_games_router
 from app.routers.system import router as system_router
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # For this starter, create_all keeps first startup simple. Use Alembic for schema evolution.
+    # 首次启动自动建表；已有 SQLite 库通过 ensure_schema_updates 补齐增量列与索引。
     Base.metadata.create_all(bind=engine)
-    # create_all 不会给已有表加列；本地 SQLite 库在这里补齐新增字段。
     ensure_schema_updates()
-    # 社区奖励定价固定一行；首次启动时写入免费测试期默认值。
+
+    # 初始化社区奖励默认定价与付费功能开关（仅补齐缺失键，不覆盖后台修改）。
     db = SessionLocal()
     try:
         award_orders.ensure_pricing(db)
-        # 功能开关只补齐缺失 key，不覆盖后台已经调整过的值。
         features.ensure_feature_defaults(db)
     finally:
         db.close()
-    # 长期好友缓存刷新与超时好友请求撤回；在后台线程中执行，不阻塞请求。
-    maintenance = asyncio.create_task(friend_requests.maintenance_loop())
-    # 游戏订单补偿：回调后台任务丢失/进程重启后，paid 订单仍会被继续履约。
-    game_maintenance = asyncio.create_task(game_orders.maintenance_loop())
+
+    # 启动全站常规维护循环（好友缓存、超时清理、奖励履约补偿）与游戏订单补偿循环。
+    steam_maintenance_task = asyncio.create_task(maintenance.steam_maintenance_loop())
+    game_retry_task = asyncio.create_task(maintenance.game_order_retry_loop())
     try:
         yield
     finally:
-        maintenance.cancel()
-        game_maintenance.cancel()
+        steam_maintenance_task.cancel()
+        game_retry_task.cancel()
         with suppress(asyncio.CancelledError):
-            await maintenance
+            await steam_maintenance_task
         with suppress(asyncio.CancelledError):
-            await game_maintenance
-        # 尽量把 Kafka 缓冲事件刷出去，并关闭本地履约池、Redis 连接池、媒体刷盘与 HTTP 长连接池。
+            await game_retry_task
+        # 优雅停机：刷出 Kafka 缓冲事件，关闭本地履约线程池、Redis、媒体管线与 HTTP 连接池。
         award_orders.shutdown()
         events.close_producer()
-        cache.close()
+        redis_store.close()
         avatar_store.shutdown()
         http_gateway.close()
 
 
 app = FastAPI(
-    title="FastAPI Auth Starter",
+    title="SteamNest Backend API",
     version="0.1.0",
     lifespan=lifespan,
 )
 register_exception_handlers(app)
 app.add_middleware(MetricsMiddleware)
 
-# 验收页面允许通过 file:// 或其他本地端口打开；Token 走 Authorization 头，不依赖 Cookie。
+# 管理后台与独立用户端均使用 Authorization Bearer Token，不依赖 Cookie。
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -81,12 +83,16 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# 站点账号与 Steam 业务路由
 app.include_router(auth_router)
-app.include_router(steam_router)
+app.include_router(steam_binding_router)
+app.include_router(steam_friends_router)
+app.include_router(steam_games_router)
 app.include_router(awards_router)
-app.include_router(admin_router)
+
+# 管理后台与运维观测路由
+app.include_router(award_admin_router)
 app.include_router(admin_console_router)
-# 基础设施状态（Redis / Kafka）与公开只读功能开关。
 app.include_router(system_router)
 app.include_router(features_router)
 

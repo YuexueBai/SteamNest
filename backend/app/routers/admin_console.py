@@ -1,4 +1,4 @@
-"""管理后台接口（需求 9）：管理员登录与付费服务功能开关。"""
+"""管理后台控制台接口（管理员 Bearer Token 鉴权）：登录、功能开关与领域事件审计。"""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session

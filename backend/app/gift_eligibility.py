@@ -1,4 +1,4 @@
-"""服务账号赠送资格判断（需求 8）。
+"""服务账号游戏赠送资格判断（基于好友关系时长）。
 
 Steam 对新加好友的礼物发送存在时间限制（用户侧经验为成为好友满 1 个月），
 但 Steam 没有公开接口可以直接查询「某个收礼人是否满足赠送资格」。因此这里采用
@@ -29,34 +29,36 @@ from app.config import (
     STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE,
     STEAM_GIFT_MIN_FRIEND_DAYS,
 )
+from app.domain_types import (
+    FriendRequestStatus,
+    FriendSinceSource,
+    GiftEligibilityReason,
+    SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
+    require_bound_steam_account,
+)
 from app.models import (
     ServiceFriend,
     ServiceFriendRequest,
     ServiceFriendship,
-    SteamAccount,
     SteamFriend,
 )
 from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
 
-# 资格判断结果
-ELIGIBLE = "eligible"
-NOT_FRIEND = "not_friend"
-TOO_RECENT = "friendship_too_recent"
-UNKNOWN = "friend_since_unknown"
-CHECK_DISABLED = "check_disabled"
+# 资格判断结果（兼容常量别名）
+ELIGIBLE = GiftEligibilityReason.ELIGIBLE.value
+NOT_FRIEND = GiftEligibilityReason.NOT_FRIEND.value
+TOO_RECENT = GiftEligibilityReason.TOO_RECENT.value
+UNKNOWN = GiftEligibilityReason.UNKNOWN.value
+CHECK_DISABLED = GiftEligibilityReason.CHECK_DISABLED.value
 
-# 成为好友时间的来源
-SOURCE_STEAM_API = "steam_api"
-SOURCE_USER_FRIEND_LIST = "user_friend_list"
-SOURCE_FRIEND_REQUEST = "friend_request"
-SOURCE_SERVICE_FRIEND_CACHE = "service_friend_cache"
-SOURCE_UNKNOWN = "unknown"
+# 成为好友时间的来源（兼容常量别名）
+SOURCE_STEAM_API = FriendSinceSource.STEAM_API.value
+SOURCE_USER_FRIEND_LIST = FriendSinceSource.USER_FRIEND_LIST.value
+SOURCE_FRIEND_REQUEST = FriendSinceSource.FRIEND_REQUEST.value
+SOURCE_SERVICE_FRIEND_CACHE = FriendSinceSource.SERVICE_FRIEND_CACHE.value
+SOURCE_UNKNOWN = FriendSinceSource.UNKNOWN.value
 
-_SERVICE_STEAM_ID_ERROR = (
-    "Steam service account SteamID64 is not configured; "
-    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
-)
 _SERVICE_NOT_FRIEND_ERROR = "The service account has not added this Steam account as a friend"
 _FRIEND_SINCE_UNKNOWN_ERROR = (
     "Unable to confirm when the service account became friends with this Steam account"
@@ -99,7 +101,7 @@ def _resolve_friend_since(
     if tracking is not None and tracking.friend_since is not None:
         return ensure_utc(tracking.friend_since), SOURCE_STEAM_API
 
-    # 绑定账号自己的好友列表里也能拿到服务账号的 friend_since（需求 3 的缓存）。
+    # 绑定账号自己的好友列表缓存里也能拿到服务账号的 friend_since。
     user_friend = db.scalar(
         select(SteamFriend).where(
             SteamFriend.user_id == user_id,
@@ -113,7 +115,7 @@ def _resolve_friend_since(
     # 真实成为好友时间 <= 记录时间，因此估算出的好友时长只会更短。
     candidates: list[tuple[datetime, str]] = []
     if tracking is not None:
-        # 好友时间记录是需求 8 的权威项目内记录；这里不再混入好友请求行，
+        # 好友时间记录表是权威项目内记录；这里不再混入好友请求行，
         # 避免历史请求状态被重新确认时把接受时间刷新到更晚。
         if tracking.accepted_at is not None:
             candidates.append(
@@ -124,11 +126,11 @@ def _resolve_friend_since(
                 (ensure_utc(tracking.first_seen_at), SOURCE_SERVICE_FRIEND_CACHE)
             )
     else:
-        # 兼容需求 8 上线前已有的好友请求记录（没有 service_friendships 行）。
+        # 兼容早期尚未写入 service_friendships 表的历史好友请求记录。
         request_row = db.get(ServiceFriendRequest, user_id)
         if (
             request_row is not None
-            and request_row.status == "accepted"
+            and request_row.status == FriendRequestStatus.ACCEPTED
             and request_row.service_steam_id == service_steam_id
             and request_row.target_steam_id == target_steam_id
             and request_row.resolved_at is not None
@@ -173,9 +175,7 @@ def check_service_gift_eligibility(
 
     from app import service_accounts
 
-    binding = db.get(SteamAccount, user_id)
-    if binding is None:
-        raise SteamServiceError("Bind a Steam account first", status_code=409)
+    binding = require_bound_steam_account(db, user_id)
 
     account = service_accounts.resolve_account(service_steam_id)
     if account is not None:
@@ -183,7 +183,7 @@ def check_service_gift_eligibility(
     if not service_steam_id:
         service_steam_id = service_friends.cached_service_steam_id(db)
     if not service_steam_id:
-        raise SteamServiceError(_SERVICE_STEAM_ID_ERROR, status_code=503)
+        raise SteamServiceError(SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL, status_code=503)
 
     friend, tracking = _load_friend_and_tracking(
         db, service_steam_id, binding.steam_id

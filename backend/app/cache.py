@@ -1,8 +1,11 @@
-"""Redis 缓存与事件统计的轻量封装。
+"""Redis 客户端封装与 Kafka 事件审计存储（基础设施层）。
+
+与 ``app.framework.cache``（进程内 L1 + 可选 Redis L2 的 ``TieredCache``）职责区分：
+- 本模块直接管理 Redis 连接池、JSON 键值读写，以及 Kafka Worker 的去重与事件计数；
+- 业务模块若需要进程内 L1 缓存、Singleflight、SWR 或标签失效，请使用 ``app.framework.cache.app_cache``。
 
 Redis 是可选基础设施：``REDIS_URL`` 为空、redis 客户端未安装或连接失败时，
-所有函数都会安静降级（缓存读取返回 None、写入返回 False），业务流程继续
-读取数据库或调用 Steam 接口，不会因为缓存不可用而失败。
+所有函数都会安静降级（读取返回 None、写入返回 False），不会阻塞主业务流程。
 """
 
 from __future__ import annotations

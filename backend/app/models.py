@@ -14,6 +14,14 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.database import Base
+from app.domain_types import (
+    AwardOrderItemStatus,
+    AwardOrderStatus,
+    FriendRequestStatus,
+    GameOrderStatus,
+    GamePurchaseStatus,
+    ServiceGiftStatus,
+)
 
 
 class User(Base):
@@ -186,7 +194,9 @@ class ServiceFriendRequest(Base):
     service_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
     target_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
     # pending / accepted / cancelled / failed
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=FriendRequestStatus.PENDING.value, index=True
+    )
     attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -194,41 +204,6 @@ class ServiceFriendRequest(Base):
     # pending 时为请求的自动取消时间；进入终态后清空。
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class SteamGame(Base):
-    """Steam 游戏目录（来自 ISteamApps/GetAppList），下单时再取实时价格。"""
-
-    __tablename__ = "steam_games"
-
-    app_id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    name: Mapped[str] = mapped_column(String(512), nullable=False, index=True)
-    # appdetails 缓存字段；未查询过详情时为空。
-    type: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    is_free: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
-    header_image: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    short_description: Mapped[str | None] = mapped_column(String(2048), nullable=True)
-    developers: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    publishers: Mapped[str | None] = mapped_column(String(512), nullable=True)
-    release_date: Mapped[str | None] = mapped_column(String(64), nullable=True)
-    price_currency: Mapped[str | None] = mapped_column(String(8), nullable=True)
-    price_initial_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    price_final_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    price_discount_percent: Mapped[int | None] = mapped_column(Integer, nullable=True)
-    price_initial_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    price_final_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
-    price_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-
-
-class SteamGameCatalogSync(Base):
-    """本地游戏目录的同步状态；固定只有一行（id=1）。"""
-
-    __tablename__ = "steam_game_catalog_syncs"
-
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
-    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    app_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
 
 
 class ServiceGift(Base):
@@ -241,7 +216,9 @@ class ServiceGift(Base):
     app_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     game_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
     # available / reserved / sent
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="available", index=True)
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=ServiceGiftStatus.AVAILABLE.value, index=True
+    )
     order_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     reserved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -300,7 +277,12 @@ class GameOrder(Base):
         DateTime(timezone=True), nullable=True
     )
     # pending_payment / paid / gifted / cancelled
-    status: Mapped[str] = mapped_column(String(24), nullable=False, default="pending_payment", index=True)
+    status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=GameOrderStatus.PENDING_PAYMENT.value,
+        index=True,
+    )
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     message: Mapped[str | None] = mapped_column(String(512), nullable=True)
     signature: Mapped[str | None] = mapped_column(String(128), nullable=True)
@@ -308,7 +290,10 @@ class GameOrder(Base):
     # 自动购买流水：none / purchasing / purchased / failed / unconfirmed / dry_run。
     # purchased / unconfirmed 表示不能再自动扣款一次，只能等副本或人工核对。
     purchase_status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="none", index=True
+        String(16),
+        nullable=False,
+        default=GamePurchaseStatus.NONE.value,
+        index=True,
     )
     purchase_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     purchase_reference: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -328,7 +313,7 @@ class GameOrder(Base):
 
 
 class AdminUser(Base):
-    """管理后台账号（需求 9）；与站点 users 表完全独立，不提供注册入口。"""
+    """管理后台账号；与站点 users 表完全独立，不提供 HTTP 注册入口。"""
 
     __tablename__ = "admin_users"
     __table_args__ = (UniqueConstraint("username", name="uq_admin_users_username"),)
@@ -371,7 +356,7 @@ class AdminToken(Base):
 
 
 class FeatureFlag(Base):
-    """付费服务的上线开关（需求 9）；key 由代码中的 FEATURE_DEFINITIONS 固定。"""
+    """付费服务的上线开关；key 由代码中的 FEATURE_DEFINITIONS 固定。"""
 
     __tablename__ = "feature_flags"
 
@@ -436,7 +421,10 @@ class AwardOrder(Base):
     free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     # pending_payment / paid / delivering / delivered / partially_delivered / failed / cancelled
     status: Mapped[str] = mapped_column(
-        String(24), nullable=False, default="pending_payment", index=True
+        String(24),
+        nullable=False,
+        default=AwardOrderStatus.PENDING_PAYMENT.value,
+        index=True,
     )
     points_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
     points_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
@@ -475,7 +463,12 @@ class AwardOrderItem(Base):
     title: Mapped[str | None] = mapped_column(String(256), nullable=True)
     points_cost: Mapped[int] = mapped_column(Integer, nullable=False)
     # pending / sent / failed
-    status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending", index=True)
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=AwardOrderItemStatus.PENDING.value,
+        index=True,
+    )
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     attempted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
