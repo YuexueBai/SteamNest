@@ -178,24 +178,16 @@ STEAM_API_KEY=你的Key
   顶层返回 `service_steam_id`、`friend_count`、`matched_count`、`synced_at`。
 - 该接口只依赖服务账号 Cookie，不要求当前登录账号已绑定 Steam。
 
-Cookie 配置（二选一，均支持原始 Cookie 串、JSON 导出和 Netscape cookies.txt）：
+服务账号配置与游戏赠送、社区奖励共用（详见下文 `STEAM_AWARD_ACCOUNT_CONFIG`）：
 
 ```bash
-# 直接把 AutoTrade 使用的 Cookie 字符串（或 STEAM_COOKIE 变量）配置进来
-STEAM_SERVICE_COOKIE=sessionid=...; steamLoginSecure=<SteamID64>||<token>; ...
-
-# 或者指向 AutoTrade 目录中的 Cookie 文件，服务端每次请求时读取
-STEAM_SERVICE_COOKIE_FILE=E:\projects\AutoTrade\<cookie 文件>
+# 指向多服务账号配置文件（模板：backend/config_sample/ServiceAccount.json）
+STEAM_AWARD_ACCOUNT_CONFIG=E:\projects2\SteamNest\backend\config\ServiceAccount.json
+# 可选：只启用其中几个 17 位 SteamID，逗号分隔；留空时启用配置文件中的全部账号
+STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
 ```
 
-如果 Cookie 中没有 `steamLoginSecure`，需要额外配置服务账号的 SteamID64：
-
-```bash
-STEAM_SERVICE_STEAM_ID=7656119xxxxxxxxxx
-```
-
-未配置 `STEAM_SERVICE_COOKIE` / `STEAM_SERVICE_COOKIE_FILE` 时，会回退使用
-`STEAM_STORE_SESSION_ID` + `STEAM_STORE_LOGIN_SECURE`（Steam 商店会话）。
+接口可通过 `?service_steam_id=` 指定目标服务账号；未指定时默认使用启用列表中的第一个账号。
 服务账号的个人资料与好友列表必须公开，否则 Steam 会拒绝返回好友页。
 
 ## 服务账号好友请求与长期缓存
@@ -280,8 +272,7 @@ Steam 没有「直接下单并赠送任意游戏」的公开 API，`checkout/sen
 好友页、库存与赠送请求都按账号配置里的域名作用域构造 CookieJar（而不是扁平 Cookie
 请求头），这样 Steam 的 `login.steampowered.com/jwt/refresh` 链才能把过期的
 `steamLoginSecure` 刷新成新会话；扁平头会卡在 302 重定向循环里。商店会话优先取
-`store.steampowered.com` 的 `sessionid` / `steamLoginSecure`，缺失时再回退到扁平
-Cookie 或 `STEAM_SERVICE_STORE_SESSION_ID` / `STEAM_SERVICE_STORE_LOGIN_SECURE`。
+`store.steampowered.com` 的 `sessionid` / `steamLoginSecure`，缺失时再回退到该账号配置中的扁平 Cookie。
 
 Steam 没有钱包余额 API，服务账号余额由后端用商店会话请求
 `store.steampowered.com/account/?l=english` 并解析 `#header_wallet_balance`；
@@ -433,19 +424,15 @@ avatars/
 本地直接 `uvicorn` 启动时，后端会自动读取仓库根目录的 `.env`（docker 部署走 compose 的
 `env_file`）。把 `backend/config_sample/ServiceAccount.json` 复制为
 `backend/config/ServiceAccount.json`（已被 `.gitignore` 忽略，只放本地）并填入账号；
-社区奖励与好友请求 / 赠送共用这一份文件，两个变量指向同一路径：
+社区奖励、好友请求与游戏赠送共用这一份文件，只需配置 `STEAM_AWARD_ACCOUNT_CONFIG`：
 
 ```bash
 # 模板格式：{steamid: {nickname, cookie: [{name, value, domain, ...}], api-key}}
 # 也支持 [{nickname, steamid, cookie: [...]}]、AutoTrade 的 {steamid: [cookie...]}
 # 以及裸 Cookie 数组 [{name, value, domain, ...}, ...]
 STEAM_AWARD_ACCOUNT_CONFIG=E:\projects2\SteamNest\backend\config\ServiceAccount.json
-STEAM_SERVICE_COOKIE_FILE=E:\projects2\SteamNest\backend\config\ServiceAccount.json
-# 好友请求 / 赠送使用的服务账号；账号文件里有多于一个账号时必填
-STEAM_SERVICE_STEAM_ID=7656119xxxxxxxxxx
 # 只启用指定 SteamID64（逗号分隔）；留空时启用配置文件中的全部账号
 STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
-# 可选；未配置账号文件时回退到 STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE
 STEAM_AWARD_POINTS_CACHE_TTL_SECONDS=60
 STEAM_AWARD_ORDER_HOLD_SECONDS=900
 STEAM_AWARD_DELIVERY_CONCURRENCY=2

@@ -47,30 +47,7 @@ STEAM_WEB_API_BASE = os.getenv("STEAM_WEB_API_BASE", "https://api.steampowered.c
 STEAM_COMMUNITY_BASE = os.getenv("STEAM_COMMUNITY_BASE", "https://steamcommunity.com").rstrip("/")
 STEAM_STORE_BASE = os.getenv("STEAM_STORE_BASE", "https://store.steampowered.com").rstrip("/")
 
-# Steam 商店会话 Cookie：赠送游戏没有公开 API，必须复用已登录商店的会话。
-# sessionid 可在浏览器 Cookie 中获取；steamLoginSecure 形如 "<SteamID64>||<token>"。
-STEAM_STORE_SESSION_ID = os.getenv("STEAM_STORE_SESSION_ID", "").strip()
-STEAM_STORE_LOGIN_SECURE = os.getenv("STEAM_STORE_LOGIN_SECURE", "").strip()
-
-# --- 目标服务账号 Cookie（从 AutoTrade 拷贝）---
-# 直接把 AutoTrade 里使用的 Steam 社区 Cookie 字符串配置到这里即可：
-#   sessionid=...; steamLoginSecure=<SteamID64>||<token>; ...
-# 兼容 AutoTrade 可能使用的 STEAM_COOKIE 变量名；值可以是原始 Cookie 字符串、
-# JSON（{"cookies": [...]} 或 {name: value}）或 Netscape cookies.txt 内容。
-STEAM_SERVICE_COOKIE = (
-    os.getenv("STEAM_SERVICE_COOKIE") or os.getenv("STEAM_COOKIE") or ""
-).strip()
-# 也可以不在环境变量里粘贴 Cookie，而是指向从 AutoTrade 复制出来的 Cookie 文件。
-STEAM_SERVICE_COOKIE_FILE = os.getenv("STEAM_SERVICE_COOKIE_FILE", "").strip()
-# 目标服务账号的 SteamID64；留空时从 Cookie 的 steamLoginSecure 中解析。
-STEAM_SERVICE_STEAM_ID = os.getenv("STEAM_SERVICE_STEAM_ID", "").strip()
-
 STEAM_HTTP_TIMEOUT_SECONDS = float(os.getenv("STEAM_HTTP_TIMEOUT_SECONDS", "10"))
-
-# 服务账号的 Steam 商店会话（用于以服务账号身份赠送游戏）。
-# 未配置时回退到服务账号社区 Cookie 中的 sessionid / steamLoginSecure。
-STEAM_SERVICE_STORE_SESSION_ID = os.getenv("STEAM_SERVICE_STORE_SESSION_ID", "").strip()
-STEAM_SERVICE_STORE_LOGIN_SECURE = os.getenv("STEAM_SERVICE_STORE_LOGIN_SECURE", "").strip()
 
 # --- Steam 游戏目录与下单赠送 ---
 # appdetails / storesearch / featuredcategories 使用的商店地区与语言。

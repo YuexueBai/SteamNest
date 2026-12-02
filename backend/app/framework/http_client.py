@@ -46,11 +46,13 @@ class HttpTransportError(RuntimeError):
         *,
         status_code: int = 502,
         upstream_status: int | None = None,
+        response_body: bytes | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
         self.status_code = status_code
         self.upstream_status = upstream_status
+        self.response_body = response_body
 
 
 class _CookieAdapterRequest:
@@ -331,6 +333,7 @@ class HttpGateway:
                         f"Steam returned HTTP {status_code}",
                         status_code=502,
                         upstream_status=status_code,
+                        response_body=raw,
                     )
                 return HttpResponse(
                     status=status_code,

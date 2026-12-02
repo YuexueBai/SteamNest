@@ -137,8 +137,7 @@ class AwardProviderReason(StrEnum):
 # --- 跨模块共享错误文案与基础校验 ---
 
 SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL = (
-    "Steam service account SteamID64 is not configured; "
-    "set STEAM_SERVICE_STEAM_ID or include steamLoginSecure in the cookie"
+    "Steam service account is not configured; configure STEAM_AWARD_ACCOUNT_CONFIG"
 )
 
 BIND_STEAM_FIRST_DETAIL = "Bind a Steam account first"

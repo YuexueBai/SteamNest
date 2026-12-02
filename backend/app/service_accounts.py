@@ -25,8 +25,6 @@ from app.config import (
     STEAM_AWARD_ACCOUNT_CONFIG,
     STEAM_AWARD_PROVIDER_STEAM_IDS,
     STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS,
-    STEAM_SERVICE_STORE_LOGIN_SECURE,
-    STEAM_SERVICE_STORE_SESSION_ID,
 )
 from app.domain_types import (
     WalletBalanceStatus,
@@ -312,21 +310,6 @@ def _parse_account_config(text: str) -> list[ServiceAccount]:
     return list(deduped.values())
 
 
-def _legacy_env_account() -> ServiceAccount | None:
-    """未配置账号文件时回退到单账号环境变量 Cookie。"""
-
-    if not steam_service.service_cookie_configured():
-        return None
-    try:
-        header = steam_service.service_cookie_header()
-    except SteamServiceError:
-        return None
-    steam_id = steam_service.service_account_steam_id() or _steam_id_from_cookie(header)
-    if not steam_id or not header:
-        return None
-    return ServiceAccount(steam_id=steam_id, nickname=None, cookie=header)
-
-
 def clear_config_cache() -> None:
     """清空服务账号配置文件热加载缓存。"""
 
@@ -368,10 +351,6 @@ def list_accounts() -> list[ServiceAccount]:
                 _config_cache_sig = sig
                 _config_cache_accounts = parsed
                 accounts = list(parsed)
-    else:
-        legacy = _legacy_env_account()
-        if legacy is not None:
-            accounts = [legacy]
 
     enabled = _enabled_steam_ids()
     if enabled:
@@ -870,16 +849,34 @@ def ensure_community_session_with_source(
                     pass
 
         before = _snapshot_community_cookie_values(jar)
-        _, final_url = steam_service.request_text_get_with_jar(
-            f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{profile_steam_id}/",
-            jar,
-            timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
-        )
+        initial_cookies = list(jar)
+        final_url = ""
+        for attempt in range(2):
+            if attempt > 0:
+                jar.clear()
+                for cookie in initial_cookies:
+                    jar.set_cookie(cookie)
+            try:
+                _, final_url = steam_service.request_text_get_with_jar(
+                    f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{profile_steam_id}/",
+                    jar,
+                    timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
+                )
+                break
+            except SteamServiceError as exc:
+                if (
+                    exc.upstream_status is None
+                    and exc.status_code != 504
+                    and attempt == 0
+                ):
+                    time.sleep(0.2)
+                    continue
+                raise
         lowered_url = (final_url or "").lower()
         if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
             invalidate_community_session(profile_steam_id)
             raise SteamServiceError(
-                "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+                "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
                 status_code=502,
                 code="cookie_expired",
             )
@@ -937,8 +934,7 @@ def _store_domain_rank(domain: str) -> int:
 def store_credentials(account: ServiceAccount | None) -> tuple[str, str]:
     """服务账号的商店会话 (sessionid, steamLoginSecure)。
 
-    优先账号配置里 store.steampowered.com 的 Cookie；没有时回退到扁平 Cookie 头，
-    再回退到 STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE。
+    优先取账号配置里 store.steampowered.com 的 Cookie；缺失时回退到该账号的扁平 Cookie 头。
     """
 
     if account is not None:
@@ -961,7 +957,7 @@ def store_credentials(account: ServiceAccount | None) -> tuple[str, str]:
         if session_id and login_secure:
             return session_id, login_secure
 
-    return STEAM_SERVICE_STORE_SESSION_ID, STEAM_SERVICE_STORE_LOGIN_SECURE
+    return "", ""
 
 
 def add_domain_cookies(jar: CookieJar, domain: str, pairs: dict[str, str]) -> None:

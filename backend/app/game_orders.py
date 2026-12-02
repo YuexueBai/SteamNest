@@ -89,8 +89,7 @@ _RESERVING_STATUSES = (PENDING_PAYMENT, PAID)
 
 _SERVICE_NOT_FRIEND_ERROR = "The service account has not added this Steam account as a friend"
 _SERVICE_STORE_SESSION_ERROR = (
-    "Steam service store session is not configured "
-    "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)"
+    "Steam service store session is not configured; update STEAM_AWARD_ACCOUNT_CONFIG"
 )
 _BALANCE_UNAVAILABLE_ERROR = (
     "The service account wallet balance is unavailable; try again later"
@@ -661,7 +660,6 @@ def sync_service_gifts(
     # 服务账号库存通常是私密的，读取时必须带上该账号的 Cookie。
     remote_gifts = steam_service.fetch_gift_inventory(
         service_steam_id,
-        service_account=True,
         cookie_jar=service_accounts.cookie_jar(account),
     )
     now = utc_now()

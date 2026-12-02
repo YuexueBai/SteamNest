@@ -11,7 +11,6 @@ import time
 from datetime import datetime, timezone
 from html import unescape
 from http.cookiejar import Cookie, CookieJar
-from pathlib import Path
 from urllib.parse import unquote, urlencode, urlparse
 from urllib.request import Request
 
@@ -20,21 +19,13 @@ from app.config import (
     STEAM_COMMUNITY_BASE,
     STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS,
     STEAM_HTTP_TIMEOUT_SECONDS,
-    STEAM_SERVICE_COOKIE,
-    STEAM_SERVICE_COOKIE_FILE,
-    STEAM_SERVICE_STEAM_ID,
-    STEAM_SERVICE_STORE_LOGIN_SECURE,
-    STEAM_SERVICE_STORE_SESSION_ID,
     STEAM_STORE_BASE,
     STEAM_STORE_COUNTRY,
     STEAM_STORE_LANGUAGE,
-    STEAM_STORE_LOGIN_SECURE,
-    STEAM_STORE_SESSION_ID,
     STEAM_WEB_API_BASE,
 )
 from app.domain_types import (
     SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
-    extract_steam_id_from_login_secure,
     is_valid_steam_id64,
     parse_optional_int,
 )
@@ -134,6 +125,7 @@ class SteamServiceError(AppError):
         upstream_status: int | None = None,
         code: str | None = None,
         params: dict[str, object] | None = None,
+        response_body: bytes | None = None,
     ) -> None:
         super().__init__(
             detail,
@@ -142,43 +134,11 @@ class SteamServiceError(AppError):
             code=code,
             params=params,
         )
+        self.response_body = response_body
 
 
 def steam_api_configured() -> bool:
     return bool(STEAM_API_KEY)
-
-
-def _service_cookie_pairs() -> dict[str, str]:
-    try:
-        return _parse_cookie_header(_service_cookie_header())
-    except SteamServiceError:
-        return {}
-
-
-def service_store_session_id() -> str:
-    """服务账号的商店 sessionid：优先显式配置，否则复用服务账号 Cookie。"""
-
-    if STEAM_SERVICE_STORE_SESSION_ID:
-        return STEAM_SERVICE_STORE_SESSION_ID
-    return _service_cookie_pairs().get("sessionid", "")
-
-
-def service_store_login_secure() -> str:
-    """服务账号的 steamLoginSecure：优先显式配置，否则复用服务账号 Cookie。"""
-
-    if STEAM_SERVICE_STORE_LOGIN_SECURE:
-        return STEAM_SERVICE_STORE_LOGIN_SECURE
-    return _service_cookie_pairs().get("steamLoginSecure", "")
-
-
-def service_store_session_configured() -> bool:
-    return bool(service_store_session_id() and service_store_login_secure())
-
-
-def service_store_session_steam_id() -> str | None:
-    """从服务账号的 steamLoginSecure 中解析该商店会话属于哪个账号。"""
-
-    return extract_steam_id_from_login_secure(service_store_login_secure())
 
 
 def _build_url(url: str, params: dict[str, object] | None = None) -> str:
@@ -221,6 +181,7 @@ def _request(
                 f"Steam returned HTTP {exc.upstream_status}",
                 status_code=502,
                 upstream_status=exc.upstream_status,
+                response_body=exc.response_body,
             ) from exc
         if exc.status_code == 504:
             raise SteamServiceError("Steam request timed out", status_code=504) from exc
@@ -593,34 +554,10 @@ def fetch_game_details(app_id: int) -> dict:
     }
 
 
-def service_cookie_configured() -> bool:
-    """目标服务账号 Cookie 是否可用。
-
-    优先使用从 AutoTrade 拷贝的 Cookie；没有配置时回退到 Steam 商店会话配置，
-    方便沿用已有部署环境。
-    """
-
-    return bool(
-        STEAM_SERVICE_COOKIE
-        or STEAM_SERVICE_COOKIE_FILE
-        or (STEAM_STORE_SESSION_ID and STEAM_STORE_LOGIN_SECURE)
-    )
-
-
-def _read_service_cookie_file(path: str) -> str:
-    try:
-        return Path(path).expanduser().read_text(encoding="utf-8-sig", errors="replace")
-    except OSError as exc:
-        raise SteamServiceError(
-            f"Unable to read Steam service cookie file: {path}",
-            status_code=503,
-        ) from exc
-
-
 def _json_cookie_pairs(payload: object) -> dict[str, str]:
     pairs: dict[str, str] = {}
     if isinstance(payload, dict):
-        # 包装键：{"cookies": [...]} 与奖励账号配置的 {"cookie": [...], "api-key": ""}。
+        # 包装键：{"cookies": [...]} 与账号配置的 {"cookie": [...], "api-key": ""}。
         # 两种写法都指向同一份浏览器导出的 Cookie 数组。
         cookies = payload.get("cookies", payload.get("cookie"))
         if isinstance(cookies, (dict, list)):
@@ -630,30 +567,6 @@ def _json_cookie_pairs(payload: object) -> dict[str, str]:
             if name:
                 pairs[name] = str(payload["value"])
             return pairs
-
-        # AutoTrade 的 config/steam_config.json 格式：
-        #   {"7656119xxxxxxxxxx": [{name, value, domain, ...}, ...], ...}
-        # 用 STEAM_SERVICE_STEAM_ID 选择服务账号；只有一个账号时自动选择。
-        account_keys = [
-            str(key)
-            for key, value in payload.items()
-            if isinstance(key, str)
-            and len(key) == 17
-            and key.isdigit()
-            and isinstance(value, (list, dict))
-        ]
-        if account_keys:
-            configured = STEAM_SERVICE_STEAM_ID.strip()
-            selected = configured if configured in account_keys else None
-            if selected is None and len(account_keys) == 1:
-                selected = account_keys[0]
-            if selected is None:
-                raise SteamServiceError(
-                    "Steam service cookie file contains multiple accounts; "
-                    "set STEAM_SERVICE_STEAM_ID to choose one",
-                    status_code=503,
-                )
-            return _json_cookie_pairs(payload[selected])
 
         for name, value in payload.items():
             if isinstance(value, str) and str(name).strip():
@@ -665,7 +578,7 @@ def _json_cookie_pairs(payload: object) -> dict[str, str]:
 
 
 def _normalize_cookie_text(raw: str) -> str:
-    """把 AutoTrade 可能保存的 Cookie 原始串 / JSON / Netscape 文件统一成请求头。"""
+    """把 Cookie 原始串 / JSON / Netscape 文件统一成请求头。"""
 
     text = raw.strip()
     if not text:
@@ -700,25 +613,6 @@ def _normalize_cookie_text(raw: str) -> str:
     return text
 
 
-def _service_cookie_header() -> str:
-    if STEAM_SERVICE_COOKIE:
-        raw = STEAM_SERVICE_COOKIE
-    elif STEAM_SERVICE_COOKIE_FILE:
-        raw = _read_service_cookie_file(STEAM_SERVICE_COOKIE_FILE)
-    elif STEAM_STORE_SESSION_ID and STEAM_STORE_LOGIN_SECURE:
-        raw = f"sessionid={STEAM_STORE_SESSION_ID}; steamLoginSecure={STEAM_STORE_LOGIN_SECURE}"
-    else:
-        raw = ""
-
-    header = _normalize_cookie_text(raw)
-    if not header:
-        raise SteamServiceError(
-            "Steam service cookie is not configured (STEAM_SERVICE_COOKIE / STEAM_SERVICE_COOKIE_FILE)",
-            status_code=503,
-        )
-    return header
-
-
 def _parse_cookie_header(header: str) -> dict[str, str]:
     cookies: dict[str, str] = {}
     for part in header.split(";"):
@@ -727,28 +621,6 @@ def _parse_cookie_header(header: str) -> dict[str, str]:
         if separator and name:
             cookies[name] = unquote(value.strip().strip('"'))
     return cookies
-
-
-def _steam_id_from_cookie_header(header: str) -> str | None:
-    cookies = _parse_cookie_header(header)
-    value = cookies.get("steamLoginSecure") or cookies.get("steamid") or cookies.get("steamID")
-    if not value:
-        return None
-    steam_id = unquote(value).split("||", 1)[0].strip()
-    return steam_id if len(steam_id) == 17 and steam_id.isdigit() else None
-
-
-def service_account_steam_id() -> str | None:
-    """目标服务账号的 SteamID64：优先显式配置，否则从 Cookie 的 steamLoginSecure 解析。"""
-
-    configured = STEAM_SERVICE_STEAM_ID.strip()
-    if len(configured) == 17 and configured.isdigit():
-        return configured
-
-    try:
-        return _steam_id_from_cookie_header(_service_cookie_header())
-    except SteamServiceError:
-        return None
 
 
 def _html_text(value: str) -> str | None:
@@ -806,57 +678,28 @@ def _extract_friends_from_html(html: str, service_steam_id: str) -> list[dict]:
 
 
 def fetch_service_friends(
-    steam_id: str | None = None, *, cookie_jar: CookieJar | None = None
+    steam_id: str, *, cookie_jar: CookieJar
 ) -> list[dict]:
-    """读取服务账号的 Steam 好友。
+    """读取指定服务账号的 Steam 好友（使用带域名作用域的 CookieJar）。"""
 
-    ``cookie_jar`` 用于多账号场景：带域名作用域的 Cookie 才能跟随 Steam 的
-    jwt/refresh 流程；不传时沿用单账号的扁平 Cookie 头。
-    """
-
-    if cookie_jar is not None:
-        resolved = (steam_id or "").strip()
-        if not is_valid_steam_id64(resolved):
-            raise SteamServiceError(
-                SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
-                status_code=503,
-            )
-        request = Request(
-            _build_url(_FRIEND_PAGE_URL.format(steam_id=resolved), {"l": "english"}),
-            headers={
-                "Accept": "text/html,application/xhtml+xml",
-                "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-                "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{resolved}/",
-                "User-Agent": _BROWSER_USER_AGENT,
-            },
-            method="GET",
-        )
-        body, final_url = _request(request, cookie_jar=cookie_jar)
-        return _validate_and_parse_friends_page(body, final_url, resolved)
-
-    cookie = _service_cookie_header()
-    legacy_steam_id = STEAM_SERVICE_STEAM_ID.strip()
-    if not is_valid_steam_id64(legacy_steam_id):
-        legacy_steam_id = _steam_id_from_cookie_header(cookie) or ""
-    if not legacy_steam_id:
+    resolved = (steam_id or "").strip()
+    if not is_valid_steam_id64(resolved):
         raise SteamServiceError(
             SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
             status_code=503,
         )
-
     request = Request(
-        _build_url(_FRIEND_PAGE_URL.format(steam_id=legacy_steam_id), {"l": "english"}),
+        _build_url(_FRIEND_PAGE_URL.format(steam_id=resolved), {"l": "english"}),
         headers={
             "Accept": "text/html,application/xhtml+xml",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Cookie": cookie,
-            "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{legacy_steam_id}/",
+            "Referer": f"{STEAM_COMMUNITY_BASE}/profiles/{resolved}/",
             "User-Agent": _BROWSER_USER_AGENT,
         },
         method="GET",
     )
-    body, final_url = _request(request)
-    return _validate_and_parse_friends_page(body, final_url, legacy_steam_id)
+    body, final_url = _request(request, cookie_jar=cookie_jar)
+    return _validate_and_parse_friends_page(body, final_url, resolved)
 
 
 def _validate_and_parse_friends_page(
@@ -867,7 +710,7 @@ def _validate_and_parse_friends_page(
     lowered_url = final_url.lower()
     if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
         raise SteamServiceError(
-            "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+            "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
             status_code=502,
         )
 
@@ -890,20 +733,35 @@ def _validate_and_parse_friends_page(
     return _extract_friends_from_html(html, steam_id)
 
 
-def _service_session_id() -> str:
-    """好友请求 AJAX 接口需要 Cookie 中的 sessionid。"""
+# Steam 社区 AddFriendAjax 失败时在 JSON 的 failed_invites_result 中返回的 EResult 映射
+# （参考 steamcommunity profile.js 的 AddFriend().fail 处理分支）。
+_FRIEND_INVITE_ERESULT_ERRORS: dict[int, tuple[str, int, str]] = {
+    25: ("Steam service account friend list is full", 409, "friend_list_full"),
+    15: ("Target Steam account friend list is full", 409, "target_friend_list_full"),
+    84: ("Steam rate limited the friend request; try again later", 429, "rate_limited"),
+    40: (
+        "Communication between the service account and this Steam account is blocked",
+        409,
+        "friend_blocked",
+    ),
+    11: (
+        "Steam service account is blocking communication with this account",
+        409,
+        "friend_blocked",
+    ),
+    24: (
+        "Steam service account is limited and cannot send friend requests",
+        409,
+        "service_account_limited",
+    ),
+}
 
-    sessionid = _parse_cookie_header(_service_cookie_header()).get("sessionid")
-    if not sessionid:
-        raise SteamServiceError(
-            "Steam service cookie is missing sessionid; cannot send friend requests",
-            status_code=503,
-            code="missing_sessionid",
-        )
-    return sessionid
 
-
-def _friend_action_error(message: str) -> SteamServiceError:
+def _friend_action_error(
+    message: str,
+    *,
+    upstream_status: int | None = None,
+) -> SteamServiceError:
     text = re.sub(r"\s+", " ", message).strip()[:300]
     lowered = text.casefold()
 
@@ -911,25 +769,73 @@ def _friend_action_error(message: str) -> SteamServiceError:
         return SteamServiceError(
             "Steam rate limited the friend request; try again later",
             status_code=429,
+            upstream_status=upstream_status,
             code="rate_limited",
         )
     if "already" in lowered and "friend" in lowered:
         return SteamServiceError(
             "Steam says this account is already a friend",
             status_code=409,
+            upstream_status=upstream_status,
             code="already_friends",
         )
     if "full" in lowered or "limit" in lowered:
         return SteamServiceError(
             "Steam service account friend list is full",
             status_code=409,
+            upstream_status=upstream_status,
             code="friend_list_full",
         )
     return SteamServiceError(
         f"Steam rejected the friend request: {text or 'unknown error'}",
         status_code=502,
+        upstream_status=upstream_status,
         code="rejected",
     )
+
+
+def _friend_action_error_from_payload(
+    payload: object | None,
+    raw_text: str,
+    *,
+    upstream_status: int | None = None,
+) -> SteamServiceError:
+    """把 Steam 好友 AJAX 的 JSON/文本失败响应翻译成语义化的 SteamServiceError。"""
+
+    if isinstance(payload, dict):
+        failed_results = payload.get("failed_invites_result")
+        if isinstance(failed_results, list) and failed_results:
+            code_val = parse_optional_int(failed_results[0])
+            mapped = (
+                _FRIEND_INVITE_ERESULT_ERRORS.get(code_val)
+                if code_val is not None
+                else None
+            )
+            if mapped is not None:
+                detail, status_code, error_code = mapped
+                return SteamServiceError(
+                    detail,
+                    status_code=status_code,
+                    upstream_status=upstream_status,
+                    code=error_code,
+                )
+            if code_val is not None:
+                return SteamServiceError(
+                    f"Steam rejected the friend request (EResult {code_val})",
+                    status_code=502,
+                    upstream_status=upstream_status,
+                    code="rejected",
+                )
+        message = (
+            payload.get("message")
+            or payload.get("errmsg")
+            or payload.get("error")
+            or raw_text
+        )
+    else:
+        message = payload if isinstance(payload, str) else raw_text
+
+    return _friend_action_error(str(message or ""), upstream_status=upstream_status)
 
 
 def _post_community_action(
@@ -937,7 +843,7 @@ def _post_community_action(
     form: dict[str, str],
     referer: str,
     *,
-    cookie_jar: CookieJar | None = None,
+    cookie_jar: CookieJar,
 ) -> None:
     """调用 Steam 社区的好友 AJAX 动作；失败时抛出带 code 的异常。"""
 
@@ -950,8 +856,6 @@ def _post_community_action(
         "User-Agent": _BROWSER_USER_AGENT,
         "X-Requested-With": "XMLHttpRequest",
     }
-    if cookie_jar is None:
-        headers["Cookie"] = _service_cookie_header()
     request = Request(
         url,
         data=urlencode(form).encode("utf-8"),
@@ -964,16 +868,30 @@ def _post_community_action(
     except SteamServiceError as exc:
         if exc.upstream_status in (401, 403):
             raise SteamServiceError(
-                "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+                "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
                 status_code=502,
                 upstream_status=exc.upstream_status,
                 code="cookie_expired",
             ) from exc
+        # Steam 的 AddFriendAjax / RemoveFriendAjax 在业务拒绝或会话失效时也会返回
+        # HTTP 400/500 并附带 JSON（如 {"failed_invites_result": [84]} 或 false）。
+        if exc.upstream_status is not None and exc.response_body:
+            err_text = exc.response_body.decode("utf-8", errors="replace").strip()
+            try:
+                err_payload = json.loads(err_text)
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                err_payload = None
+            if err_payload is not None:
+                raise _friend_action_error_from_payload(
+                    err_payload,
+                    err_text,
+                    upstream_status=exc.upstream_status,
+                ) from exc
         raise
 
     if "/login/" in final_url.lower() or "login.steampowered.com" in final_url.lower():
         raise SteamServiceError(
-            "Steam service cookie is invalid or expired; update STEAM_SERVICE_COOKIE",
+            "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
             status_code=502,
             code="cookie_expired",
         )
@@ -988,35 +906,35 @@ def _post_community_action(
     if isinstance(payload, dict):
         if payload.get("success") in (True, 1, "1", "true"):
             return
-        message = (
-            payload.get("message")
-            or payload.get("errmsg")
-            or payload.get("error")
-            or text
-        )
     else:
         if (
             (isinstance(payload, str) and payload.strip().lower() in ("true", "1"))
             or text.strip().lower() in ("true", "1")
         ):
             return
-        message = payload if isinstance(payload, str) else text
 
-    raise _friend_action_error(str(message or ""))
+    raise _friend_action_error_from_payload(payload, text)
 
 
 def send_friend_request(
     target_steam_id: str,
     *,
-    cookie_jar: CookieJar | None = None,
-    session_id: str | None = None,
+    cookie_jar: CookieJar,
+    session_id: str,
 ) -> None:
-    """以服务账号身份向目标 Steam 账号发起好友请求。"""
+    """以指定服务账号身份向目标 Steam 账号发起好友请求。"""
 
+    if not session_id:
+        raise SteamServiceError(
+            "Steam service cookie is missing sessionid; cannot send friend requests",
+            status_code=503,
+            code="missing_sessionid",
+        )
+    # Steam 社区 AddFriendAjax 严格要求驼峰字段名 sessionID（小写 sessionid 会返回 HTTP 400 false）。
     _post_community_action(
         _ADD_FRIEND_ACTION_URL,
         {
-            "sessionid": session_id or _service_session_id(),
+            "sessionID": session_id,
             "steamid": target_steam_id,
             "accept_invite": "0",
         },
@@ -1028,8 +946,8 @@ def send_friend_request(
 def cancel_sent_friend_request(
     target_steam_id: str,
     *,
-    cookie_jar: CookieJar | None = None,
-    session_id: str | None = None,
+    cookie_jar: CookieJar,
+    session_id: str,
 ) -> None:
     """取消服务账号发给目标账号、尚未被处理的好友请求。
 
@@ -1037,11 +955,18 @@ def cancel_sent_friend_request(
     邀请撤回。若 Steam 表示双方已不是待处理关系，则视为撤回成功。
     """
 
+    if not session_id:
+        raise SteamServiceError(
+            "Steam service cookie is missing sessionid; cannot send friend requests",
+            status_code=503,
+            code="missing_sessionid",
+        )
     try:
+        # Steam 社区 RemoveFriendAjax 同样要求驼峰字段名 sessionID。
         _post_community_action(
             _REMOVE_FRIEND_ACTION_URL,
             {
-                "sessionid": session_id or _service_session_id(),
+                "sessionID": session_id,
                 "steamid": target_steam_id,
             },
             referer=f"{STEAM_COMMUNITY_BASE}/profiles/{target_steam_id}/",
@@ -1123,30 +1048,21 @@ def _normalize_inventory(payload: object) -> tuple[list[dict], list[dict], bool,
 def fetch_gift_inventory(
     steam_id: str,
     *,
-    service_account: bool = False,
     cookie_jar: CookieJar | None = None,
 ) -> list[dict]:
     """读取 Steam 账号库存中未拆开的游戏礼物。
 
-    ``service_account=True`` 时附带服务账号 Cookie，这样即使服务账号库存是私密的
-    也能读取；``cookie_jar`` 用于多账号场景，按域名带上对应服务账号的会话。
+    传入 ``cookie_jar`` 时附带该服务账号的域名作用域会话，可读取私密库存。
     """
 
     url = _INVENTORY_URL.format(steam_id=steam_id)
     params: dict[str, object] = {"l": STEAM_STORE_LANGUAGE, "count": 2000}
-    headers: dict[str, str] | None = None
-    if service_account and cookie_jar is None:
-        try:
-            headers = {"Cookie": _service_cookie_header()}
-        except SteamServiceError:
-            # 没有可用的服务账号 Cookie 时退回公开库存读取。
-            headers = None
     gifts: list[dict] = []
     seen_gift_ids: set[str] = set()
 
     for _ in range(_MAX_INVENTORY_PAGES):
         try:
-            payload = _get_json(url, params, headers=headers, cookie_jar=cookie_jar)
+            payload = _get_json(url, params, cookie_jar=cookie_jar)
         except SteamServiceError as exc:
             if exc.upstream_status in (401, 403):
                 raise SteamServiceError(
@@ -1429,55 +1345,27 @@ def send_service_gift(
     message: str | None,
     signature: str | None,
     *,
-    cookie_jar: CookieJar | None = None,
-    session_id: str | None = None,
-    login_secure: str | None = None,
+    cookie_jar: CookieJar,
+    session_id: str,
+    login_secure: str = "",
 ) -> None:
-    """以服务账号的商店会话赠送礼物副本；收礼人须已是服务账号好友。
+    """以指定服务账号的商店会话赠送礼物副本；收礼人须已是该服务账号好友。"""
 
-    ``cookie_jar`` / ``session_id`` 由调用方按选中的服务账号传入；不传时沿用
-    环境变量里单账号的商店会话。
-    """
-
-    if cookie_jar is not None:
-        if not session_id:
-            raise SteamServiceError(
-                "Steam service store session is not configured "
-                "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)",
-                status_code=503,
-            )
-        _send_gift_with_session(
-            gift_id,
-            recipient_steam_id,
-            recipient_name,
-            message,
-            signature,
-            session_id=session_id,
-            login_secure=login_secure or "",
-            session_hint="the configured service account cookies",
-            cookie_jar=cookie_jar,
-        )
-        return
-
-    if not service_store_session_configured():
+    if not session_id:
         raise SteamServiceError(
-            "Steam service store session is not configured "
-            "(STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE or STEAM_SERVICE_COOKIE)",
+            "Steam service store session is not configured; update STEAM_AWARD_ACCOUNT_CONFIG",
             status_code=503,
         )
-
     _send_gift_with_session(
         gift_id,
         recipient_steam_id,
         recipient_name,
         message,
         signature,
-        session_id=service_store_session_id(),
-        login_secure=service_store_login_secure(),
-        session_hint=(
-            "STEAM_SERVICE_STORE_SESSION_ID / STEAM_SERVICE_STORE_LOGIN_SECURE "
-            "or STEAM_SERVICE_COOKIE"
-        ),
+        session_id=session_id,
+        login_secure=login_secure,
+        session_hint="the configured service account cookies",
+        cookie_jar=cookie_jar,
     )
 
 
@@ -2073,13 +1961,3 @@ def normalize_cookie_text(raw: str) -> str:
 
 def parse_cookie_header(header: str) -> dict[str, str]:
     return _parse_cookie_header(header)
-
-
-def read_cookie_file(path: str) -> str:
-    return _read_service_cookie_file(path)
-
-
-def service_cookie_header() -> str:
-    """现有服务账号 Cookie 请求头（未配置时抛出 503）。"""
-
-    return _service_cookie_header()

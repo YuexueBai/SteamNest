@@ -13,6 +13,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from urllib.parse import parse_qs
 from unittest.mock import patch
 
 BACKEND_DIR = Path(__file__).resolve().parents[1]
@@ -414,6 +415,91 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
             ids = friend_requests._fetch_friend_ids(account.steam_id)
 
         self.assertIsNone(ids)
+
+
+class CommunityFriendAjaxPayloadTests(unittest.TestCase):
+    def test_send_and_cancel_friend_request_use_camel_case_sessionID(self) -> None:
+        captured: list[tuple[str, dict[str, list[str]]]] = []
+
+        def fake_request(request, *, cookie_jar=None, **kwargs):
+            form = parse_qs((request.data or b"").decode("utf-8"))
+            captured.append((request.full_url, form))
+            return b'{"success": 1}', request.full_url
+
+        jar = CookieJar()
+        with patch.object(steam_service, "_request", side_effect=fake_request):
+            steam_service.send_friend_request(
+                "76561199867500123",
+                cookie_jar=jar,
+                session_id="abc123session",
+            )
+            steam_service.cancel_sent_friend_request(
+                "76561199867500123",
+                cookie_jar=jar,
+                session_id="abc123session",
+            )
+
+        self.assertEqual(len(captured), 2)
+        add_url, add_form = captured[0]
+        self.assertTrue(add_url.endswith("/actions/AddFriendAjax"))
+        self.assertEqual(add_form.get("sessionID"), ["abc123session"])
+        self.assertNotIn("sessionid", add_form)
+        self.assertEqual(add_form.get("steamid"), ["76561199867500123"])
+        self.assertEqual(add_form.get("accept_invite"), ["0"])
+
+        rm_url, rm_form = captured[1]
+        self.assertTrue(rm_url.endswith("/actions/RemoveFriendAjax"))
+        self.assertEqual(rm_form.get("sessionID"), ["abc123session"])
+        self.assertNotIn("sessionid", rm_form)
+        self.assertEqual(rm_form.get("steamid"), ["76561199867500123"])
+
+    def test_http_400_failed_invites_result_maps_to_semantic_errors(self) -> None:
+        cases = [
+            (25, 409, "friend_list_full"),
+            (15, 409, "target_friend_list_full"),
+            (84, 429, "rate_limited"),
+            (40, 409, "friend_blocked"),
+            (11, 409, "friend_blocked"),
+            (24, 409, "service_account_limited"),
+        ]
+        jar = CookieJar()
+        for eresult, expected_status, expected_code in cases:
+            err = SteamServiceError(
+                "Steam returned HTTP 400",
+                status_code=502,
+                upstream_status=400,
+                response_body=f'{{"failed_invites":["76561199867500123"],"failed_invites_result":[{eresult}]}}'.encode(
+                    "utf-8"
+                ),
+            )
+            with patch.object(steam_service, "_request", side_effect=err):
+                with self.assertRaises(SteamServiceError) as ctx:
+                    steam_service.send_friend_request(
+                        "76561199867500123",
+                        cookie_jar=jar,
+                        session_id="abc123session",
+                    )
+            self.assertEqual(ctx.exception.status_code, expected_status)
+            self.assertEqual(ctx.exception.code, expected_code)
+
+    def test_http_400_false_body_triggers_cached_session_retry(self) -> None:
+        err = SteamServiceError(
+            "Steam returned HTTP 400",
+            status_code=502,
+            upstream_status=400,
+            response_body=b"false",
+        )
+        jar = CookieJar()
+        with patch.object(steam_service, "_request", side_effect=err):
+            with self.assertRaises(SteamServiceError) as ctx:
+                steam_service.send_friend_request(
+                    "76561199867500123",
+                    cookie_jar=jar,
+                    session_id="stale_sid",
+                )
+        self.assertEqual(ctx.exception.code, "rejected")
+        self.assertTrue(ctx.exception.detail.endswith(": false"))
+        self.assertTrue(friend_requests._should_retry_cached_session(ctx.exception))
 
 
 if __name__ == "__main__":
