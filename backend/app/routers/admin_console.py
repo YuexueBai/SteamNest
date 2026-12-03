@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from sqlalchemy.orm import Session
 
-from app import cache
+from app import cache, mail_accounts
 from app.database import get_db
 from app.dependencies import admin_auth_service, get_current_admin
 from app.features import (
@@ -18,6 +18,7 @@ from app.schemas import (
     FeatureListOut,
     FeatureOut,
     FeatureUpdateIn,
+    MailStatusOut,
     TokenOut,
 )
 
@@ -96,3 +97,13 @@ def admin_events(
         "last": summary["last"],
         "recent": summary["recent"],
     }
+
+
+@router.get("/mail/status", response_model=MailStatusOut)
+def admin_mail_status(
+    _current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> MailStatusOut:
+    """查看脱敏后的发信邮箱、服务账号邮箱映射与当日发信计数。"""
+
+    return MailStatusOut(**mail_accounts.mailbox_status_snapshot(db))

@@ -69,14 +69,31 @@ class ServiceCookie:
 
 
 @dataclass(frozen=True)
+class ServiceMailConfig:
+    """服务账号可选的独立绑定邮箱配置（缺省回落 STEAM_SERVICE_MAIL_*，不回落站点发信邮箱）。"""
+
+    address: str
+    auth_code: str
+    from_name: str | None = None
+    smtp_host: str | None = None
+    smtp_port: int | None = None
+    smtp_security: str | None = None
+    daily_send_limit: int = 0
+    allow_outbound: bool = False
+    imap_host: str | None = None
+    imap_port: int | None = None
+
+
+@dataclass(frozen=True)
 class ServiceAccount:
-    """单个 Steam 服务账号的配置快照（含昵称、Cookie 与可选独立 API Key）。"""
+    """单个 Steam 服务账号的配置快照（含昵称、Cookie、可选独立 API Key 与可选邮箱）。"""
 
     steam_id: str
     nickname: str | None
     cookie: str
     cookie_items: tuple[ServiceCookie, ...] = ()
     api_key: str | None = None
+    mail: ServiceMailConfig | None = None
 
 
 # 语义别名，兼容历史模块引用。
@@ -218,6 +235,65 @@ def _cookie_items_from_payload(payload: object) -> tuple[ServiceCookie, ...]:
     return tuple(cookies)
 
 
+def _parse_service_mail(raw: object) -> ServiceMailConfig | None:
+    """解析单个服务账号的可选 mail 配置块；缺省或缺少地址/授权码时返回 None（回落默认邮箱）。"""
+
+    if not isinstance(raw, dict):
+        return None
+    address = str(raw.get("address") or raw.get("email") or "").strip().lower()
+    auth_code = str(
+        raw.get("auth_code") or raw.get("password") or raw.get("smtp_password") or ""
+    ).strip()
+    if not address or not auth_code:
+        return None
+
+    def _opt_str(key: str) -> str | None:
+        value = raw.get(key)
+        if value is None:
+            return None
+        text = str(value).strip()
+        return text or None
+
+    def _opt_int(key: str) -> int | None:
+        value = raw.get(key)
+        if value is None or isinstance(value, bool):
+            return None
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return None
+
+    smtp_security = _opt_str("smtp_security")
+    if smtp_security is not None:
+        smtp_security = smtp_security.lower()
+        if smtp_security not in ("ssl", "starttls"):
+            smtp_security = None
+
+    daily_limit = _opt_int("daily_send_limit")
+    if daily_limit is None or daily_limit < 0:
+        daily_limit = 0
+
+    allow_outbound_raw = raw.get("allow_outbound", False)
+    allow_outbound = (
+        allow_outbound_raw
+        if isinstance(allow_outbound_raw, bool)
+        else str(allow_outbound_raw).strip().lower() in ("1", "true", "yes", "on")
+    )
+
+    return ServiceMailConfig(
+        address=address,
+        auth_code=auth_code,
+        from_name=_opt_str("from_name"),
+        smtp_host=_opt_str("smtp_host"),
+        smtp_port=_opt_int("smtp_port"),
+        smtp_security=smtp_security,
+        daily_send_limit=daily_limit,
+        allow_outbound=allow_outbound,
+        imap_host=_opt_str("imap_host"),
+        imap_port=_opt_int("imap_port"),
+    )
+
+
 def _account_from_config_entry(entry: dict[str, Any]) -> ServiceAccount | None:
     raw_cookies = (
         entry.get("cookie")
@@ -255,6 +331,7 @@ def _account_from_config_entry(entry: dict[str, Any]) -> ServiceAccount | None:
         cookie=cookie,
         cookie_items=_cookie_items_from_payload(raw_cookies),
         api_key=api_key or None,
+        mail=_parse_service_mail(entry.get("mail")),
     )
 
 

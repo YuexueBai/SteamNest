@@ -48,47 +48,46 @@ def ensure_schema_updates() -> None:
             row[1]
             for row in connection.exec_driver_sql("PRAGMA table_info(game_orders)")
         }
-        if not columns:
-            return
-
-        # 逐列补齐，避免只在缺 service_steam_id 时才迁移；新增列必须可空或带默认值。
-        additions = {
-            "service_steam_id": "VARCHAR(17)",
-            "reserved_cents": "INTEGER NOT NULL DEFAULT 0",
-            "reserved_currency": "VARCHAR(8)",
-            "reservation_released_at": "DATETIME",
-            "purchase_status": "VARCHAR(16) NOT NULL DEFAULT 'none'",
-            "purchase_attempts": "INTEGER NOT NULL DEFAULT 0",
-            "purchase_reference": "VARCHAR(64)",
-            "purchase_cents": "INTEGER",
-            "purchase_currency": "VARCHAR(8)",
-            "purchased_at": "DATETIME",
-            "purchase_error": "VARCHAR(512)",
-        }
-        for name, ddl in additions.items():
-            if name not in columns:
-                connection.exec_driver_sql(
-                    f"ALTER TABLE game_orders ADD COLUMN {name} {ddl}"
-                )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_game_orders_service_steam_id "
-            "ON game_orders (service_steam_id)"
-        )
-        connection.exec_driver_sql(
-            "CREATE INDEX IF NOT EXISTS ix_game_orders_purchase_status "
-            "ON game_orders (purchase_status)"
-        )
+        if columns:
+            # 逐列补齐，避免只在缺 service_steam_id 时才迁移；新增列必须可空或带默认值。
+            additions = {
+                "service_steam_id": "VARCHAR(17)",
+                "reserved_cents": "INTEGER NOT NULL DEFAULT 0",
+                "reserved_currency": "VARCHAR(8)",
+                "reservation_released_at": "DATETIME",
+                "purchase_status": "VARCHAR(16) NOT NULL DEFAULT 'none'",
+                "purchase_attempts": "INTEGER NOT NULL DEFAULT 0",
+                "purchase_reference": "VARCHAR(64)",
+                "purchase_cents": "INTEGER",
+                "purchase_currency": "VARCHAR(8)",
+                "purchased_at": "DATETIME",
+                "purchase_error": "VARCHAR(512)",
+            }
+            for name, ddl in additions.items():
+                if name not in columns:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE game_orders ADD COLUMN {name} {ddl}"
+                    )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_game_orders_service_steam_id "
+                "ON game_orders (service_steam_id)"
+            )
+            connection.exec_driver_sql(
+                "CREATE INDEX IF NOT EXISTS ix_game_orders_purchase_status "
+                "ON game_orders (purchase_status)"
+            )
 
     # 同一服务账号只允许一个 purchasing 订单；历史数据若有重复，索引创建失败但
     # 业务层的原子 UPDATE 仍然生效，这里只记录日志，不阻塞启动。
-    try:
-        with engine.begin() as connection:
-            connection.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_game_orders_active_purchase "
-                "ON game_orders (service_steam_id) WHERE purchase_status = 'purchasing'"
-            )
-    except Exception as exc:  # noqa: BLE001 - 迁移不能因历史脏数据阻塞启动
-        logger.warning("Unable to create the active game purchase index: %s", exc)
+    if columns:
+        try:
+            with engine.begin() as connection:
+                connection.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_game_orders_active_purchase "
+                    "ON game_orders (service_steam_id) WHERE purchase_status = 'purchasing'"
+                )
+        except Exception as exc:  # noqa: BLE001 - 迁移不能因历史脏数据阻塞启动
+            logger.warning("Unable to create the active game purchase index: %s", exc)
 
 
     # 补齐 award_orders 高频查询的复合索引（与 models.py 声明一致）。
@@ -116,6 +115,30 @@ def ensure_schema_updates() -> None:
                 )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Unable to create award_orders composite indexes: %s", exc)
+
+
+    # 补齐 users 表新增邮箱绑定列与唯一索引（兼容存量老用户 email 为 NULL）。
+    try:
+        with engine.begin() as connection:
+            user_columns = {
+                row[1]
+                for row in connection.exec_driver_sql("PRAGMA table_info(users)")
+            }
+            if user_columns:
+                if "email" not in user_columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE users ADD COLUMN email VARCHAR(255)"
+                    )
+                if "email_verified_at" not in user_columns:
+                    connection.exec_driver_sql(
+                        "ALTER TABLE users ADD COLUMN email_verified_at DATETIME"
+                    )
+                connection.exec_driver_sql(
+                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email "
+                    "ON users (email)"
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unable to migrate users email columns: %s", exc)
 
 
 def get_db() -> Generator[Session, None, None]:

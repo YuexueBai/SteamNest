@@ -17,6 +17,8 @@ from app.database import Base
 from app.domain_types import (
     AwardOrderItemStatus,
     AwardOrderStatus,
+    EmailVerificationPurpose,
+    EmailVerificationStatus,
     FriendRequestStatus,
     GameOrderStatus,
     GamePurchaseStatus,
@@ -26,11 +28,19 @@ from app.domain_types import (
 
 class User(Base):
     __tablename__ = "users"
-    __table_args__ = (UniqueConstraint("username", name="uq_users_username"),)
+    __table_args__ = (
+        UniqueConstraint("username", name="uq_users_username"),
+        UniqueConstraint("email", name="uq_users_email"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     username: Mapped[str] = mapped_column(String(32), nullable=False)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
+    # 规范化小写邮箱；存量老用户可为 NULL，新注册启用邮箱验证后非空且全局唯一。
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    email_verified_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
     token: Mapped["Token | None"] = relationship(
         back_populates="user",
@@ -474,3 +484,53 @@ class AwardOrderItem(Base):
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     order: Mapped[AwardOrder] = relationship(back_populates="items")
+
+
+class EmailVerificationCode(Base):
+    """邮箱验证码记录；仅存加盐哈希，不存明文，预留注册/换绑/找回密码多用途。"""
+
+    __tablename__ = "email_verification_codes"
+    __table_args__ = (
+        Index("ix_email_codes_purpose_email_created", "purpose", "email", "created_at"),
+        Index("ix_email_codes_ip_created", "request_ip", "created_at"),
+        Index("ix_email_codes_status_expires", "status", "expires_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    purpose: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default=EmailVerificationPurpose.REGISTER.value,
+    )
+    email: Mapped[str] = mapped_column(String(255), nullable=False)
+    code_salt: Mapped[str] = mapped_column(String(32), nullable=False)
+    code_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    sender_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    request_ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # sending / active / consumed / superseded / expired / send_failed
+    status: Mapped[str] = mapped_column(
+        String(16),
+        nullable=False,
+        default=EmailVerificationStatus.SENDING.value,
+    )
+    failed_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=5)
+    error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class MailDailyQuota(Base):
+    """按发信邮箱与自然日统计的发信计数与冷却状态（一期共享邮箱，二期按邮箱独立统计）。"""
+
+    __tablename__ = "mail_daily_quotas"
+
+    sender_address: Mapped[str] = mapped_column(String(255), primary_key=True)
+    quota_date: Mapped[str] = mapped_column(String(10), primary_key=True)
+    sent_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    failed_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

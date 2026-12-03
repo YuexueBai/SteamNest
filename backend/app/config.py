@@ -270,3 +270,126 @@ if not KAFKA_CONSUMER_GROUP:
     raise ValueError("KAFKA_CONSUMER_GROUP must not be empty")
 if not KAFKA_CLIENT_ID:
     raise ValueError("KAFKA_CLIENT_ID must not be empty")
+
+# --- 注册邮箱验证与统一邮件基础设施 ---
+# 默认开启注册邮箱绑定验证；本地或灰度兼容旧无邮箱注册时可设为 false。
+AUTH_EMAIL_VERIFICATION_REQUIRED = os.getenv(
+    "AUTH_EMAIL_VERIFICATION_REQUIRED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+# 6 位注册验证码有效期（秒）。
+EMAIL_CODE_TTL_SECONDS = int(os.getenv("EMAIL_CODE_TTL_SECONDS", "600"))
+# 同一收件邮箱两次发码最小间隔（秒）；0 表示不限制。
+EMAIL_CODE_COOLDOWN_SECONDS = int(os.getenv("EMAIL_CODE_COOLDOWN_SECONDS", "60"))
+# 单个验证码最大输错次数，达到上限立即作废。
+EMAIL_CODE_MAX_ATTEMPTS = int(os.getenv("EMAIL_CODE_MAX_ATTEMPTS", "5"))
+# 同一收件邮箱每日最多发码次数；0 表示暂不设限。
+EMAIL_CODE_DAILY_LIMIT_PER_EMAIL = int(
+    os.getenv("EMAIL_CODE_DAILY_LIMIT_PER_EMAIL", "0")
+)
+# 同一客户端 IP 每小时最多发码次数；0 表示暂不设限。
+EMAIL_CODE_HOURLY_LIMIT_PER_IP = int(
+    os.getenv("EMAIL_CODE_HOURLY_LIMIT_PER_IP", "0")
+)
+# 已过期或已核销历史验证码的保留天数，供后台定期清理。
+EMAIL_CODE_RETENTION_DAYS = int(os.getenv("EMAIL_CODE_RETENTION_DAYS", "7"))
+# 处于 Nginx 等反代之后时开启，允许读取 X-Real-IP / X-Forwarded-For。
+TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
+
+# 邮件发信模式：disabled（关闭）/ console（仅日志输出验证码，供本地联调）/ smtp（真实发信）。
+MAIL_MODE = os.getenv("MAIL_MODE", "disabled").strip().lower()
+MAIL_SMTP_TIMEOUT_SECONDS = float(os.getenv("MAIL_SMTP_TIMEOUT_SECONDS", "15"))
+# 同一发信邮箱两次 SMTP 发信最小间隔（秒），降低触发 QQ 连接数限制的风险。
+MAIL_SMTP_MIN_INTERVAL_SECONDS = float(
+    os.getenv("MAIL_SMTP_MIN_INTERVAL_SECONDS", "1")
+)
+# 日发信计数使用的时区（QQ 邮箱按北京时间 0 点重置）。
+MAIL_QUOTA_TIMEZONE = os.getenv("MAIL_QUOTA_TIMEZONE", "Asia/Shanghai").strip()
+# SMTP 返回限流/认证错误时的自动冷却秒数；0 表示暂不自动冷却。
+MAIL_ERROR_COOLDOWN_SECONDS = int(os.getenv("MAIL_ERROR_COOLDOWN_SECONDS", "0"))
+
+# 站点默认对外发信邮箱凭据（用于注册验证码等系统邮件；授权码属敏感凭据，只放 .env）。
+MAIL_DEFAULT_ADDRESS = os.getenv("MAIL_DEFAULT_ADDRESS", "").strip().lower()
+MAIL_DEFAULT_AUTH_CODE = os.getenv("MAIL_DEFAULT_AUTH_CODE", "").strip()
+MAIL_DEFAULT_FROM_NAME = os.getenv("MAIL_DEFAULT_FROM_NAME", "SteamNest").strip() or "SteamNest"
+MAIL_DEFAULT_SMTP_HOST = os.getenv("MAIL_DEFAULT_SMTP_HOST", "smtp.qq.com").strip()
+MAIL_DEFAULT_SMTP_PORT = int(os.getenv("MAIL_DEFAULT_SMTP_PORT", "465"))
+MAIL_DEFAULT_SMTP_SECURITY = (
+    os.getenv("MAIL_DEFAULT_SMTP_SECURITY", "ssl").strip().lower()
+)
+# 默认发信邮箱每日发送软上限；0 表示暂不设限。
+MAIL_DEFAULT_DAILY_LIMIT = int(os.getenv("MAIL_DEFAULT_DAILY_LIMIT", "0"))
+# 二期 IMAP 默认主机/端口。
+MAIL_DEFAULT_IMAP_HOST = os.getenv("MAIL_DEFAULT_IMAP_HOST", "imap.qq.com").strip()
+MAIL_DEFAULT_IMAP_PORT = int(os.getenv("MAIL_DEFAULT_IMAP_PORT", "993"))
+
+# Steam 服务账号共用绑定邮箱（与站点注册发信邮箱 MAIL_DEFAULT_* 独立，未配置时不回落到后者）。
+# 一期所有服务账号若绑定同一个邮箱，填写此组变量；二期可在 ServiceAccount.json 按账号单独覆盖。
+STEAM_SERVICE_MAIL_ADDRESS = os.getenv("STEAM_SERVICE_MAIL_ADDRESS", "").strip().lower()
+STEAM_SERVICE_MAIL_AUTH_CODE = os.getenv("STEAM_SERVICE_MAIL_AUTH_CODE", "").strip()
+STEAM_SERVICE_MAIL_FROM_NAME = (
+    os.getenv("STEAM_SERVICE_MAIL_FROM_NAME", "").strip() or MAIL_DEFAULT_FROM_NAME
+)
+STEAM_SERVICE_MAIL_SMTP_HOST = (
+    os.getenv("STEAM_SERVICE_MAIL_SMTP_HOST", "").strip() or MAIL_DEFAULT_SMTP_HOST
+)
+STEAM_SERVICE_MAIL_SMTP_PORT = int(
+    os.getenv("STEAM_SERVICE_MAIL_SMTP_PORT", str(MAIL_DEFAULT_SMTP_PORT))
+)
+STEAM_SERVICE_MAIL_SMTP_SECURITY = (
+    os.getenv("STEAM_SERVICE_MAIL_SMTP_SECURITY", MAIL_DEFAULT_SMTP_SECURITY).strip().lower()
+)
+STEAM_SERVICE_MAIL_IMAP_HOST = (
+    os.getenv("STEAM_SERVICE_MAIL_IMAP_HOST", "").strip() or MAIL_DEFAULT_IMAP_HOST
+)
+STEAM_SERVICE_MAIL_IMAP_PORT = int(
+    os.getenv("STEAM_SERVICE_MAIL_IMAP_PORT", str(MAIL_DEFAULT_IMAP_PORT))
+)
+STEAM_SERVICE_MAIL_DAILY_LIMIT = int(
+    os.getenv("STEAM_SERVICE_MAIL_DAILY_LIMIT", "0")
+)
+# 是否允许服务账号邮箱同时参与站点对外发信池（默认 false，仅在后续需要分担发信限额时开启）。
+STEAM_SERVICE_MAIL_ALLOW_OUTBOUND = os.getenv(
+    "STEAM_SERVICE_MAIL_ALLOW_OUTBOUND", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+
+if EMAIL_CODE_TTL_SECONDS <= 0:
+    raise ValueError("EMAIL_CODE_TTL_SECONDS must be greater than zero")
+if EMAIL_CODE_COOLDOWN_SECONDS < 0:
+    raise ValueError("EMAIL_CODE_COOLDOWN_SECONDS must be zero or greater")
+if EMAIL_CODE_MAX_ATTEMPTS < 1:
+    raise ValueError("EMAIL_CODE_MAX_ATTEMPTS must be at least 1")
+if EMAIL_CODE_DAILY_LIMIT_PER_EMAIL < 0:
+    raise ValueError("EMAIL_CODE_DAILY_LIMIT_PER_EMAIL must be zero or greater")
+if EMAIL_CODE_HOURLY_LIMIT_PER_IP < 0:
+    raise ValueError("EMAIL_CODE_HOURLY_LIMIT_PER_IP must be zero or greater")
+if EMAIL_CODE_RETENTION_DAYS < 1:
+    raise ValueError("EMAIL_CODE_RETENTION_DAYS must be at least 1")
+if MAIL_MODE not in ("disabled", "console", "smtp"):
+    raise ValueError("MAIL_MODE must be 'disabled', 'console', or 'smtp'")
+if MAIL_SMTP_TIMEOUT_SECONDS <= 0:
+    raise ValueError("MAIL_SMTP_TIMEOUT_SECONDS must be greater than zero")
+if MAIL_SMTP_MIN_INTERVAL_SECONDS < 0:
+    raise ValueError("MAIL_SMTP_MIN_INTERVAL_SECONDS must be zero or greater")
+if MAIL_ERROR_COOLDOWN_SECONDS < 0:
+    raise ValueError("MAIL_ERROR_COOLDOWN_SECONDS must be zero or greater")
+if MAIL_DEFAULT_SMTP_PORT <= 0 or MAIL_DEFAULT_SMTP_PORT > 65535:
+    raise ValueError("MAIL_DEFAULT_SMTP_PORT must be between 1 and 65535")
+if MAIL_DEFAULT_SMTP_SECURITY not in ("ssl", "starttls"):
+    raise ValueError("MAIL_DEFAULT_SMTP_SECURITY must be 'ssl' or 'starttls'")
+if MAIL_DEFAULT_DAILY_LIMIT < 0:
+    raise ValueError("MAIL_DEFAULT_DAILY_LIMIT must be zero or greater")
+if MAIL_DEFAULT_IMAP_PORT <= 0 or MAIL_DEFAULT_IMAP_PORT > 65535:
+    raise ValueError("MAIL_DEFAULT_IMAP_PORT must be between 1 and 65535")
+if STEAM_SERVICE_MAIL_SMTP_PORT <= 0 or STEAM_SERVICE_MAIL_SMTP_PORT > 65535:
+    raise ValueError("STEAM_SERVICE_MAIL_SMTP_PORT must be between 1 and 65535")
+if STEAM_SERVICE_MAIL_SMTP_SECURITY not in ("ssl", "starttls"):
+    raise ValueError("STEAM_SERVICE_MAIL_SMTP_SECURITY must be 'ssl' or 'starttls'")
+if STEAM_SERVICE_MAIL_IMAP_PORT <= 0 or STEAM_SERVICE_MAIL_IMAP_PORT > 65535:
+    raise ValueError("STEAM_SERVICE_MAIL_IMAP_PORT must be between 1 and 65535")
+if STEAM_SERVICE_MAIL_DAILY_LIMIT < 0:
+    raise ValueError("STEAM_SERVICE_MAIL_DAILY_LIMIT must be zero or greater")

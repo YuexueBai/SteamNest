@@ -134,6 +134,36 @@ class AwardProviderReason(StrEnum):
     POINTS_UNAVAILABLE = "points_unavailable"
 
 
+# --- 邮箱验证与邮件基础设施领域状态 ---
+
+
+class MailMode(StrEnum):
+    """邮件发送运行模式。"""
+
+    DISABLED = "disabled"
+    CONSOLE = "console"
+    SMTP = "smtp"
+
+
+class EmailVerificationPurpose(StrEnum):
+    """邮箱验证码用途（一期实现注册，预留换绑与找回密码）。"""
+
+    REGISTER = "register"
+    BIND_EMAIL = "bind_email"
+    RESET_PASSWORD = "reset_password"
+
+
+class EmailVerificationStatus(StrEnum):
+    """单条邮箱验证码记录的生命周期状态。"""
+
+    SENDING = "sending"
+    ACTIVE = "active"
+    CONSUMED = "consumed"
+    SUPERSEDED = "superseded"
+    EXPIRED = "expired"
+    SEND_FAILED = "send_failed"
+
+
 # --- 跨模块共享错误文案与基础校验 ---
 
 SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL = (
@@ -202,12 +232,15 @@ __all__ = [
     "AwardOrderStatus",
     "AwardProviderReason",
     "BIND_STEAM_FIRST_DETAIL",
+    "EmailVerificationPurpose",
+    "EmailVerificationStatus",
     "FeatureKey",
     "FriendRequestStatus",
     "FriendSinceSource",
     "GameOrderStatus",
     "GamePurchaseStatus",
     "GiftEligibilityReason",
+    "MailMode",
     "SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL",
     "ServiceGiftStatus",
     "WalletBalanceStatus",

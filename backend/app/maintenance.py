@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 
 from app import (
     award_orders,
+    email_verification,
     features,
     friend_requests,
     game_orders,
@@ -128,6 +129,20 @@ def _recover_stalled_award_deliveries(db: Session) -> None:
         db.rollback()
 
 
+def _cleanup_email_verification_codes(db: Session) -> None:
+    try:
+        expired_count, deleted_count = email_verification.cleanup_verification_codes(db)
+        if expired_count or deleted_count:
+            logger.info(
+                "Email verification cleanup: expired=%s deleted=%s",
+                expired_count,
+                deleted_count,
+            )
+    except Exception:
+        logger.exception("Email verification cleanup failed")
+        db.rollback()
+
+
 def run_steam_maintenance_once() -> None:
     """执行一轮全站后台维护：好友缓存刷新、超时清理与奖励异步履约补偿。"""
 
@@ -142,6 +157,7 @@ def run_steam_maintenance_once() -> None:
         _expire_overdue_game_orders(db, game_shop_enabled=game_shop_enabled)
         _expire_overdue_award_orders(db)
         _recover_stalled_award_deliveries(db)
+        _cleanup_email_verification_codes(db)
     except Exception:
         logger.exception("Steam maintenance task failed")
         db.rollback()

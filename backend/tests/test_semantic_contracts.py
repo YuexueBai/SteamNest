@@ -55,6 +55,8 @@ class SemanticContractTests(unittest.TestCase):
             ("GET", "/features"),
             ("GET", "/system/status"),
             ("GET", "/system/metrics"),
+            ("GET", "/auth/config"),
+            ("POST", "/auth/register/email-code"),
             ("POST", "/auth/register"),
             ("POST", "/auth/login"),
             ("POST", "/auth/logout"),
@@ -96,6 +98,7 @@ class SemanticContractTests(unittest.TestCase):
             ("GET", "/admin/features"),
             ("PATCH", "/admin/features/{key}"),
             ("GET", "/admin/events"),
+            ("GET", "/admin/mail/status"),
         }
 
         missing = expected - registered

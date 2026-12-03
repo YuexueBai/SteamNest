@@ -30,6 +30,7 @@ EVENT_VERSION = 1
 USER_REGISTERED = "user.registered"
 USER_LOGGED_IN = "user.logged_in"
 USER_LOGGED_OUT = "user.logged_out"
+EMAIL_VERIFICATION_SENT = "auth.email_verification_sent"
 STEAM_BOUND = "steam.bound"
 STEAM_UNBOUND = "steam.unbound"
 FRIEND_REQUEST_UPDATED = "friend_request.updated"

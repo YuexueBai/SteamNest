@@ -25,11 +25,46 @@ Username = Annotated[
     ),
 ]
 Password = Annotated[str, StringConstraints(min_length=8, max_length=128)]
+EmailInput = Annotated[
+    str,
+    StringConstraints(strip_whitespace=True, min_length=3, max_length=255),
+]
+VerificationCodeInput = Annotated[
+    str,
+    StringConstraints(
+        strip_whitespace=True,
+        min_length=6,
+        max_length=6,
+        pattern=r"^\d{6}$",
+    ),
+]
 
 
 class Credentials(BaseModel):
     username: Username
     password: Password
+
+
+class EmailCodeRequest(BaseModel):
+    email: EmailInput
+
+
+class EmailCodeOut(BaseModel):
+    email: str
+    expires_in_seconds: int
+    cooldown_seconds: int
+
+
+class RegisterRequest(Credentials):
+    email: EmailInput | None = None
+    verification_code: VerificationCodeInput | None = None
+
+
+class AuthConfigOut(BaseModel):
+    email_verification_required: bool
+    code_length: int = 6
+    code_ttl_seconds: int
+    cooldown_seconds: int
 
 
 class SteamAccountOut(BaseModel):
@@ -44,6 +79,8 @@ class UserOut(BaseModel):
 
     id: int
     username: str
+    email: str | None = None
+    email_verified_at: UtcDatetime | None = None
     steam_account: SteamAccountOut | None = None
 
 
@@ -84,6 +121,43 @@ class FeatureStatesOut(BaseModel):
 
 class FeatureUpdateIn(BaseModel):
     enabled: bool
+
+
+class MailOutboundStatusOut(BaseModel):
+    account_key: str
+    source: str
+    address_masked: str | None = None
+    smtp_host: str
+    smtp_port: int
+    smtp_security: str
+    imap_host: str | None = None
+    imap_port: int
+    daily_send_limit: int
+    sent_count: int
+    failed_count: int
+    last_sent_at: UtcDatetime | None = None
+    cooldown_until: UtcDatetime | None = None
+    last_error: str | None = None
+
+
+class ServiceMailboxBindingOut(BaseModel):
+    steam_id: str
+    nickname: str | None = None
+    mailbox_source: str | None = None
+    address_masked: str | None = None
+
+
+class MailStatusOut(BaseModel):
+    mail_mode: str
+    email_verification_required: bool
+    quota_date: str
+    quota_timezone: str
+    default_configured: bool
+    default_address_masked: str | None = None
+    service_default_configured: bool = False
+    service_default_address_masked: str | None = None
+    outbound_mailboxes: list[MailOutboundStatusOut]
+    service_bindings: list[ServiceMailboxBindingOut]
 
 
 SteamIdInput = Annotated[
