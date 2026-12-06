@@ -1445,6 +1445,11 @@ _FRIEND_INVITE_ERESULT_ERRORS: dict[int, tuple[str, int, str]] = {
         409,
         "friend_blocked",
     ),
+    41: (
+        "Target Steam account is ignoring this service account",
+        409,
+        "friend_ignored",
+    ),
     11: (
         "Steam service account is blocking communication with this account",
         409,

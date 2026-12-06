@@ -555,6 +555,7 @@ class CommunityFriendAjaxPayloadTests(unittest.TestCase):
             (15, 409, "target_friend_list_full"),
             (84, 429, "rate_limited"),
             (40, 409, "friend_blocked"),
+            (41, 409, "friend_ignored"),
             (11, 409, "friend_blocked"),
             (24, 409, "service_account_limited"),
         ]
