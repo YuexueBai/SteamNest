@@ -13,18 +13,30 @@ from app.framework.contracts import (
 )
 from app.framework.locks import StripedLock
 from app.framework.metrics import MetricsMiddleware, MetricsRegistry, metrics_registry
+from app.framework.refresh import (
+    RefreshCoordinator,
+    SnapshotMeta,
+    SnapshotStore,
+    refresh_coordinator,
+    snapshot_store,
+)
 
 __all__ = [
     "AppError",
     "CacheResult",
     "MetricsMiddleware",
     "MetricsRegistry",
+    "RefreshCoordinator",
     "Singleflight",
+    "SnapshotMeta",
+    "SnapshotStore",
     "StripedLock",
     "TieredCache",
     "UtcDatetime",
     "app_cache",
     "metrics_registry",
+    "refresh_coordinator",
     "register_exception_handlers",
+    "snapshot_store",
     "verify_payment_callback_secret",
 ]

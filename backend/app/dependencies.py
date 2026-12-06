@@ -34,6 +34,16 @@ def get_current_user(
     return user_auth_service.resolve_principal(credentials, db)
 
 
+def get_optional_user(
+    credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
+    db: Session = Depends(get_db),
+) -> User | None:
+    """可选用户鉴权：未携带凭证时返回 None；携带无效/过期凭证仍返回 401。"""
+    if credentials is None:
+        return None
+    return user_auth_service.resolve_principal(credentials, db)
+
+
 def get_current_admin(
     credentials: HTTPAuthorizationCredentials | None = Security(_bearer_scheme),
     db: Session = Depends(get_db),

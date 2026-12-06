@@ -12,13 +12,16 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.config as config
 import app.steam_service as steam_service
 from app.domain_types import SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL
+from app.framework.cache import Singleflight, app_cache
 from app.models import ServiceFriend, ServiceFriendship, ServiceFriendSync
 from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
+_friend_sync_flight = Singleflight()
 
 
 def cached_service_steam_id(db: Session) -> str | None:
@@ -82,17 +85,19 @@ def record_friendship_accepted(
     return row
 
 
-def _fetch_friend_since_map(service_steam_id: str) -> dict[str, datetime]:
+def _fetch_friend_since_map(
+    service_steam_id: str, *, api_key: str | None = None
+) -> dict[str, datetime]:
     """通过 Steam Web API 读取服务账号好友的精确成为好友时间。
 
     ``GetFriendList`` 要求服务账号的好友列表公开；未配置 API Key 或读取失败时
     返回空字典，调用方会保留此前已知的 ``friend_since`` 并回退到项目内记录。
     """
 
-    if not steam_service.steam_api_configured():
+    if not api_key and not steam_service.steam_api_configured():
         return {}
     try:
-        friends = steam_service.fetch_friends(service_steam_id)
+        friends = steam_service.fetch_friends(service_steam_id, api_key=api_key)
     except SteamServiceError as exc:
         # 好友页可能仍然可读，只是 API Key 缺失/好友列表未公开；回退到项目记录。
         logger.info("Unable to read Steam friend_since values: %s", exc.detail)
@@ -104,6 +109,53 @@ def _fetch_friend_since_map(service_steam_id: str) -> dict[str, datetime]:
         if friend_since is not None:
             result[friend["steam_id"]] = ensure_utc(friend_since)
     return result
+
+
+def _fetch_remote_friends_via_api(
+    service_steam_id: str, *, api_key: str | None = None
+) -> tuple[list[dict], dict[str, datetime]]:
+    """通过 Steam Web API 读取服务账号公开好友列表与玩家资料。
+
+    仅依赖 ``api.steampowered.com``，在国内机房无法直连 ``steamcommunity.com``
+    时依然可用，且一次请求即可拿到精确的 ``friend_since``。
+    """
+
+    api_friends = steam_service.fetch_friends(
+        service_steam_id, api_key=api_key, require_friendslist=True
+    )
+    friend_since_map: dict[str, datetime] = {}
+    friend_ids: list[str] = []
+    for item in api_friends:
+        fid = item["steam_id"]
+        friend_ids.append(fid)
+        friend_since = item.get("friend_since")
+        if friend_since is not None:
+            friend_since_map[fid] = ensure_utc(friend_since)
+
+    summaries: dict[str, dict] = {}
+    if friend_ids:
+        try:
+            summaries = steam_service.fetch_player_summaries(friend_ids, api_key=api_key)
+        except SteamServiceError as exc:
+            logger.info("Unable to enrich service friend summaries via Web API: %s", exc.detail)
+
+    remote_friends: list[dict] = []
+    for fid in friend_ids:
+        summary = summaries.get(fid, {})
+        avatar = (
+            summary.get("avatarfull")
+            or summary.get("avatarmedium")
+            or summary.get("avatar")
+        )
+        remote_friends.append(
+            {
+                "steam_id": fid,
+                "personaname": summary.get("personaname") or None,
+                "profile_url": summary.get("profileurl") or None,
+                "avatar_url": avatar or None,
+            }
+        )
+    return remote_friends, friend_since_map
 
 
 def get_cached_friends(
@@ -120,11 +172,60 @@ def get_cached_friends(
     return friends, (ensure_utc(state.synced_at) if state is not None else None)
 
 
+def has_synced_cache(db: Session, service_steam_id: str) -> bool:
+    """该服务账号是否已经建立过本地好友缓存（即使好友数为 0 也返回 True）。"""
+
+    return db.get(ServiceFriendSync, service_steam_id) is not None
+
+
 def cache_needs_refresh(db: Session, service_steam_id: str, ttl_seconds: float) -> bool:
     state = db.get(ServiceFriendSync, service_steam_id)
     if state is None:
         return True
     return (utc_now() - ensure_utc(state.synced_at)).total_seconds() >= ttl_seconds
+
+
+def sync_service_friends_throttled(
+    db: Session,
+    service_steam_id: str | None = None,
+    *,
+    cooldown_seconds: float | None = None,
+) -> tuple[list[ServiceFriend], str, datetime, bool]:
+    """带服务账号级冷却节流的手动刷新入口，返回 ``(friends, service_steam_id, synced_at, from_upstream)``。"""
+
+    from app import service_accounts
+
+    account = service_accounts.resolve_account(service_steam_id)
+    if account is None:
+        raise SteamServiceError(SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL, status_code=503)
+    resolved_id = account.steam_id
+    cooldown = (
+        config.STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS
+        if cooldown_seconds is None
+        else cooldown_seconds
+    )
+
+    state = db.get(ServiceFriendSync, resolved_id)
+    if (
+        state is not None
+        and cooldown > 0
+        and (utc_now() - ensure_utc(state.synced_at)).total_seconds() < cooldown
+    ):
+        friends, synced_at = get_cached_friends(db, resolved_id)
+        return friends, resolved_id, synced_at or ensure_utc(state.synced_at), False
+
+    if (
+        state is not None
+        and cooldown > 0
+        and not app_cache.try_acquire_cooldown(
+            f"cooldown:service_friends:{resolved_id}", cooldown
+        )
+    ):
+        friends, synced_at = get_cached_friends(db, resolved_id)
+        return friends, resolved_id, synced_at or ensure_utc(state.synced_at), False
+
+    friends, synced_id, synced_at = sync_service_friends(db, resolved_id)
+    return friends, synced_id, synced_at, True
 
 
 def sync_service_friends(
@@ -133,7 +234,8 @@ def sync_service_friends(
     """实时读取指定服务账号的好友并更新长期缓存，返回 (好友, 服务账号ID, 同步时间)。
 
     ``service_steam_id`` 为空时使用启用列表里的第一个账号；每个账号的缓存按
-    SteamID64 分开保存，多个服务账号可以并行维护自己的好友列表。
+    SteamID64 分开保存，多个服务账号可以并行维护自己的好友列表。并发同步通过
+    Singleflight 合并上游拉取。
     """
 
     from app import service_accounts
@@ -143,10 +245,34 @@ def sync_service_friends(
         raise SteamServiceError(SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL, status_code=503)
 
     service_steam_id = account.steam_id
-    remote_friends = steam_service.fetch_service_friends(
-        service_steam_id, cookie_jar=service_accounts.cookie_jar(account)
+    api_key = account.api_key or None
+
+    def _fetch_remote() -> tuple[list[dict], dict[str, datetime]]:
+        fetched_friends: list[dict] | None = None
+        since_map: dict[str, datetime] = {}
+
+        if api_key or steam_service.steam_api_configured():
+            try:
+                fetched_friends, since_map = _fetch_remote_friends_via_api(
+                    service_steam_id, api_key=api_key
+                )
+            except SteamServiceError as exc:
+                logger.info(
+                    "Service friend Web API sync unavailable for %s (%s); falling back to community HTML",
+                    service_steam_id,
+                    exc.detail,
+                )
+
+        if fetched_friends is None:
+            fetched_friends = steam_service.fetch_service_friends(
+                service_steam_id, cookie_jar=service_accounts.cookie_jar(account)
+            )
+            since_map = _fetch_friend_since_map(service_steam_id, api_key=api_key)
+        return fetched_friends, since_map
+
+    remote_friends, friend_since_map = _friend_sync_flight.do(
+        f"service_friends:{service_steam_id}", _fetch_remote
     )
-    friend_since_map = _fetch_friend_since_map(service_steam_id)
     now = utc_now()
 
     existing = {

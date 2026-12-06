@@ -1,0 +1,17 @@
+# SteamNest 可选社区代理叠加配置（与 docker-compose.test.yml 同网段运行）
+# 仅在 /srv/steamnest/secrets/proxy/nodes.yaml 存在时由 jdcloud-deploy.sh 自动启用。
+# 不暴露任何宿主机端口，仅允许同网段内的 steamnest-backend 访问 http://proxy:7890。
+
+services:
+  proxy:
+    image: metacubex/mihomo:latest
+    container_name: steamnest-proxy
+    volumes:
+      - /srv/steamnest/mihomo-community-only.yaml:/root/.config/mihomo/config.yaml:ro
+      - /srv/steamnest/secrets/proxy/nodes.yaml:/root/.config/mihomo/providers/nodes.yaml:ro
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"

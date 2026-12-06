@@ -1,132 +1,33 @@
-"""服务账号好友关系、好友请求与游戏赠送资格路由。
+"""服务账号好友请求与游戏赠送资格路由。
 
 覆盖接口：
-- ``GET /steam/service/friends``：服务账号好友列表与站点用户匹配
 - ``GET / POST / DELETE /steam/friend-requests``：服务账号好友请求状态、发起与撤回
 - ``GET /steam/gift-eligibility``：指定服务账号对当前用户的赠送资格与余额
 - ``GET /steam/gift-providers``：全部可用赠送服务账号及各自资格与余额
 """
 
 from fastapi import APIRouter, Depends, Response, status
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 import app.friend_requests as friend_requests
 import app.gift_eligibility as gift_eligibility
 import app.service_accounts as service_accounts
-import app.service_friends as service_friends
+from app.config import STEAM_GIFT_MIN_FRIEND_DAYS
 from app.database import get_db
-from app.dependencies import get_current_user
+from app.dependencies import get_current_user, get_optional_user
 from app.domain_types import (
     GiftEligibilityReason,
-    SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
     unknown_wallet_balance,
 )
 from app.models import ServiceFriendRequest, SteamAccount, User
 from app.schemas import (
     GiftEligibilityOut,
     GiftProviderOut,
-    ServiceFriendOut,
     ServiceFriendRequestOut,
-    SteamServiceFriendsOut,
 )
 from app.steam_service import SteamServiceError
 
 router = APIRouter(prefix="/steam", tags=["steam"])
-
-
-@router.get("/service/friends", response_model=SteamServiceFriendsOut)
-def list_service_friends(
-    refresh: bool = False,
-    service_steam_id: str | None = None,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> SteamServiceFriendsOut:
-    """读取目标服务账号的好友，并匹配已绑定这些 Steam 账号的站点用户。
-
-    ``service_steam_id`` 指定要查看的服务账号，为空时使用启用列表的第一个。
-    默认读取长期好友缓存；``refresh=true`` 时实时回源并刷新缓存。
-    """
-
-    source = "cache"
-    account = service_accounts.resolve_account(service_steam_id)
-    if account is None:
-        raise SteamServiceError(
-            SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
-            status_code=503,
-        )
-    resolved_service_steam_id = account.steam_id
-    if refresh:
-        cached_friends, resolved_service_steam_id, synced_at = (
-            service_friends.sync_service_friends(db, resolved_service_steam_id)
-        )
-        source = "steam"
-    else:
-        cached_friends, synced_at = service_friends.get_cached_friends(
-            db, resolved_service_steam_id
-        )
-        if synced_at is None:
-            # 从未同步过：首次请求回源并建立缓存。
-            cached_friends, resolved_service_steam_id, synced_at = (
-                service_friends.sync_service_friends(db, resolved_service_steam_id)
-            )
-            source = "steam"
-
-    # 缓存里出现的服务账号好友说明请求已被接受，顺带更新好友请求状态。
-    if cached_friends:
-        friend_requests.reconcile_accepted(
-            db,
-            resolved_service_steam_id,
-            {friend.friend_steam_id for friend in cached_friends},
-        )
-
-    # 只查服务账号好友中确实出现在本站绑定表里的 SteamID64，避免全表扫描。
-    friend_ids = [friend.friend_steam_id for friend in cached_friends]
-    bindings: dict[str, tuple[int, str]] = {}
-    if friend_ids:
-        rows = db.execute(
-            select(SteamAccount.steam_id, User.id, User.username)
-            .join(User, User.id == SteamAccount.user_id)
-            .where(SteamAccount.steam_id.in_(friend_ids))
-        ).all()
-        bindings = {
-            steam_id: (user_id, username) for steam_id, user_id, username in rows
-        }
-
-    items: list[ServiceFriendOut] = []
-    for friend in cached_friends:
-        user_id, username = bindings.get(friend.friend_steam_id, (None, None))
-        items.append(
-            ServiceFriendOut(
-                steam_id=friend.friend_steam_id,
-                personaname=friend.personaname,
-                profile_url=friend.profile_url,
-                avatar_url=friend.avatar_url,
-                user_id=user_id,
-                username=username,
-            )
-        )
-
-    # 已匹配站点账号的好友排在前面，其余按昵称排序，便于核对。
-    items.sort(
-        key=lambda item: (
-            item.user_id is None,
-            (item.personaname or item.steam_id).casefold(),
-        )
-    )
-
-    service_profile = service_accounts.resolve_service_profile(resolved_service_steam_id)
-
-    return SteamServiceFriendsOut(
-        service_steam_id=resolved_service_steam_id,
-        service_personaname=service_profile.get("personaname"),
-        service_avatar_url=service_profile.get("avatar_url"),
-        friend_count=len(items),
-        matched_count=sum(1 for item in items if item.user_id is not None),
-        friends=items,
-        synced_at=synced_at,
-        source=source,
-    )
 
 
 @router.get("/friend-requests", response_model=ServiceFriendRequestOut | None)
@@ -211,12 +112,17 @@ def get_gift_eligibility(
 
 @router.get("/gift-providers", response_model=list[GiftProviderOut])
 def list_gift_providers(
-    current_user: User = Depends(get_current_user),
+    current_user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ) -> list[GiftProviderOut]:
-    """列出可选的赠送服务账号及各自的赠送资格（好友缓存优先，缺缓存时回源一次）。"""
+    """列出可选的赠送服务账号及余额；仅在已登录且已绑定 Steam 时查询好友赠送资格。"""
 
     accounts = service_accounts.list_accounts()
+    has_bound_steam = (
+        current_user is not None
+        and db.get(SteamAccount, current_user.id) is not None
+    )
+    required_days = max(STEAM_GIFT_MIN_FRIEND_DAYS, 0)
 
     providers: list[GiftProviderOut] = []
     for account in accounts:
@@ -226,19 +132,34 @@ def list_gift_providers(
             "nickname": account.nickname or profile.get("personaname"),
             "avatar_url": profile.get("avatar_url"),
         }
+        if not has_bound_steam:
+            # 未登录或未绑定 Steam 时只返回服务账号资料与可用余额，不主动查询好友状态。
+            providers.append(
+                GiftProviderOut(
+                    **base,
+                    eligible=False,
+                    reason=GiftEligibilityReason.UNCHECKED,
+                    friendship_days=None,
+                    required_friend_days=required_days,
+                    error=None,
+                    **service_accounts.cached_wallet_balance(account),
+                )
+            )
+            continue
+        assert current_user is not None
         try:
             eligibility = gift_eligibility.check_service_gift_eligibility(
                 db, current_user.id, service_steam_id=account.steam_id
             )
         except SteamServiceError as exc:
-            # 单个账号的 Cookie 失效不影响其它账号展示。
+            # 单个账号的好友同步/Cookie 异常不影响其它账号，且仍独立读取商店钱包余额。
             providers.append(
                 GiftProviderOut(
                     **base,
                     eligible=False,
                     reason=GiftEligibilityReason.UNAVAILABLE,
                     error=exc.detail,
-                    **unknown_wallet_balance(),
+                    **service_accounts.cached_wallet_balance(account),
                 )
             )
             continue

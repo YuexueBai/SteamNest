@@ -1,3 +1,4 @@
+from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
 
@@ -48,24 +49,119 @@ STEAM_COMMUNITY_BASE = os.getenv("STEAM_COMMUNITY_BASE", "https://steamcommunity
 STEAM_STORE_BASE = os.getenv("STEAM_STORE_BASE", "https://store.steampowered.com").rstrip("/")
 
 STEAM_HTTP_TIMEOUT_SECONDS = float(os.getenv("STEAM_HTTP_TIMEOUT_SECONDS", "10"))
+# 仅针对被阻断的 Steam 域名（默认仅 steamcommunity.com）走可选 HTTP 代理，
+# 避免影响支付宝网关、QQ 邮箱以及可直连的 store/checkout/api.steampowered.com。
+STEAM_HTTP_PROXY = os.getenv("STEAM_HTTP_PROXY", "").strip()
+STEAM_PROXY_HOSTS = tuple(
+    host
+    for host in (
+        item.strip().lower().lstrip(".")
+        for item in os.getenv("STEAM_PROXY_HOSTS", "steamcommunity.com").split(",")
+    )
+    if host
+)
 
 # --- Steam 游戏目录与下单赠送 ---
 # appdetails / storesearch / featuredcategories 使用的商店地区与语言。
 STEAM_STORE_COUNTRY = os.getenv("STEAM_STORE_COUNTRY", "CN").strip().upper()
 STEAM_STORE_LANGUAGE = os.getenv("STEAM_STORE_LANGUAGE", "schinese").strip()
-# 服务账号待履约礼物副本缓存周期；支付后履约时强制回源匹配。
-STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS = float(
-    os.getenv("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS", "300")
-)
-# 服务账号 Steam 钱包余额的缓存周期；余额来自商店账户页，不能每次浏览都回源。
+# 服务账号 Steam 钱包余额的常规缓存周期（30 分钟）；订单活跃期按脏标记 30 秒节流刷新。
 STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS = float(
-    os.getenv("STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS", "60")
+    os.getenv("STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS", "1800")
+)
+STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS", "30")
+)
+# 下单余额/点数校验（方案 A）：本地估算可用余量低于「订单所需 × 该系数」时兜底同步回源防超卖。
+STEAM_ORDER_TIGHT_BALANCE_RATIO = float(
+    os.getenv("STEAM_ORDER_TIGHT_BALANCE_RATIO", "1.2")
+)
+# 每日定时拉取（游戏推荐 / 奖励目录 / 服务账号资料）的基准时区与整点（默认北京时间 04:00）。
+STEAM_DAILY_REFRESH_HOUR = int(os.getenv("STEAM_DAILY_REFRESH_HOUR", "4"))
+STEAM_DAILY_REFRESH_TIMEZONE = (
+    os.getenv("STEAM_DAILY_REFRESH_TIMEZONE", "Asia/Shanghai").strip()
+    or "Asia/Shanghai"
+)
+# 游戏推荐、商店搜索、单页详情/可购项、收礼人报价缓存周期。
+STEAM_FEATURED_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_FEATURED_CACHE_TTL_SECONDS", "86400")
+)
+STEAM_STORE_SEARCH_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_STORE_SEARCH_CACHE_TTL_SECONDS", "1800")
+)
+STEAM_STORE_ITEM_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_STORE_ITEM_CACHE_TTL_SECONDS", "3600")
+)
+STEAM_QUOTE_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_QUOTE_CACHE_TTL_SECONDS", "300")
+)
+STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS", "60")
 )
 # 未支付订单的余额预扣保留时间；超时后释放预扣余额。
 STEAM_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_ORDER_HOLD_SECONDS", "900"))
-# 支付模式：mock（验收环境模拟支付）/ callback（由外部支付系统回调确认）。
-STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "mock").strip().lower()
+# 支付模式：alipay（支付宝扫码支付，支持沙箱与正式环境）/ callback（外部支付回调）。
+STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "alipay").strip().lower()
 STEAM_PAYMENT_CALLBACK_SECRET = os.getenv("STEAM_PAYMENT_CALLBACK_SECRET", "").strip()
+# 游戏实收折扣系数（相对服务账号 Steam 下单价的比例，例如 0.81 表示八一折，最多保留 4 位小数）。
+_STEAM_GAME_DISCOUNT_RATE_RAW = os.getenv("STEAM_GAME_DISCOUNT_RATE", "0.81").strip()
+try:
+    _STEAM_GAME_DISCOUNT_RATE_DECIMAL = Decimal(_STEAM_GAME_DISCOUNT_RATE_RAW)
+except InvalidOperation as exc:
+    raise ValueError(
+        "STEAM_GAME_DISCOUNT_RATE must be a valid decimal number between 0 and 1"
+    ) from exc
+_STEAM_GAME_DISCOUNT_RATE_SCALED = _STEAM_GAME_DISCOUNT_RATE_DECIMAL * Decimal(10000)
+if (
+    _STEAM_GAME_DISCOUNT_RATE_DECIMAL <= 0
+    or _STEAM_GAME_DISCOUNT_RATE_DECIMAL > 1
+    or _STEAM_GAME_DISCOUNT_RATE_SCALED != int(_STEAM_GAME_DISCOUNT_RATE_SCALED)
+):
+    raise ValueError(
+        "STEAM_GAME_DISCOUNT_RATE must be in (0, 1] with at most 4 decimal places"
+    )
+STEAM_GAME_DISCOUNT_RATE_BPS = int(_STEAM_GAME_DISCOUNT_RATE_SCALED)
+STEAM_GAME_DISCOUNT_RATE = float(_STEAM_GAME_DISCOUNT_RATE_DECIMAL)
+
+# --- 最终交货开关（本地沙箱调试用）---
+# 设为 false 时，支付宝付款仍正常入账，但跳过最后一步 Steam 实际交货（订单保留在 paid 状态），
+# 方便本地全流程调试支付而不消耗服务账号 Steam 钱包余额或点数；正式上线请保持 true。
+STEAM_GAME_DELIVERY_ENABLED = os.getenv(
+    "STEAM_GAME_DELIVERY_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+STEAM_AWARD_DELIVERY_ENABLED = os.getenv(
+    "STEAM_AWARD_DELIVERY_ENABLED", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+
+# --- 支付宝支付（电脑网站支付 alipay.trade.page.pay，兼容沙箱与正式环境）---
+ALIPAY_APP_ID = os.getenv("ALIPAY_APP_ID", "").strip()
+ALIPAY_SELLER_ID = os.getenv("ALIPAY_SELLER_ID", "").strip()
+ALIPAY_GATEWAY_URL = os.getenv(
+    "ALIPAY_GATEWAY_URL",
+    "https://openapi-sandbox.dl.alipaydev.com/gateway.do",
+).strip()
+ALIPAY_APP_PRIVATE_KEY = os.getenv("ALIPAY_APP_PRIVATE_KEY", "").strip()
+ALIPAY_PUBLIC_KEY = os.getenv("ALIPAY_PUBLIC_KEY", "").strip()
+ALIPAY_SIGN_TYPE = os.getenv("ALIPAY_SIGN_TYPE", "RSA2").strip().upper() or "RSA2"
+# 异步通知地址（公网可访问或内网穿透时配置；本地联调可留空，依靠同步回跳 + 主动查单闭环）。
+ALIPAY_NOTIFY_URL = os.getenv("ALIPAY_NOTIFY_URL", "").strip()
+# 同步回跳地址（浏览器付完款跳转回本站的后端入口，经前端同源代理或直连后端）。
+ALIPAY_RETURN_URL = os.getenv(
+    "ALIPAY_RETURN_URL",
+    "http://127.0.0.1:5173/payments/alipay/return",
+).strip()
+# 同步回跳校验完成后重定向到的前端基础地址（不含尾部斜杠）。
+ALIPAY_FRONTEND_URL = os.getenv(
+    "ALIPAY_FRONTEND_URL",
+    "http://127.0.0.1:5173",
+).strip().rstrip("/")
+ALIPAY_TIMEOUT_SECONDS = float(os.getenv("ALIPAY_TIMEOUT_SECONDS", "15"))
+_ALIPAY_SANDBOX_RAW = os.getenv("ALIPAY_IS_SANDBOX", "").strip().lower()
+ALIPAY_IS_SANDBOX = (
+    _ALIPAY_SANDBOX_RAW in ("1", "true", "yes", "on")
+    if _ALIPAY_SANDBOX_RAW
+    else ("sandbox" in ALIPAY_GATEWAY_URL.lower() or "alipaydev.com" in ALIPAY_GATEWAY_URL.lower())
+)
 
 # --- 自动购买（服务账号 Steam 钱包扣款）---
 # 默认开启：支付成功后如果没有可赠送的库存副本，后端会用服务账号钱包自动购买。
@@ -97,10 +193,6 @@ STEAM_GAME_AUTO_PURCHASE_COUNTRY = (
 STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS = float(
     os.getenv("STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS", "45")
 )
-# 扣款成功后等待礼物副本进入库存的时间；到点仍未出现则保留订单并等待重试。
-STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS = float(
-    os.getenv("STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS", "10")
-)
 # 同一订单自动扣款的最大尝试次数；达到后需运维核对并重置。0 表示不限制。
 STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS = int(
     os.getenv("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS", "3")
@@ -126,16 +218,31 @@ STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE = os.getenv(
 STEAM_AWARD_ACCOUNT_CONFIG = os.getenv("STEAM_AWARD_ACCOUNT_CONFIG", "").strip()
 # 启用作为社区奖励服务账号的 SteamID64 列表（逗号分隔）；为空时启用配置文件中的全部账号。
 STEAM_AWARD_PROVIDER_STEAM_IDS = os.getenv("STEAM_AWARD_PROVIDER_STEAM_IDS", "").strip()
-# offer 展示的服务账号点数缓存周期；下单与交付会强制回源刷新。
+# 服务账号点数常规缓存周期（30 分钟）；订单活跃期按脏标记 30 秒节流刷新。
 STEAM_AWARD_POINTS_CACHE_TTL_SECONDS = float(
-    os.getenv("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS", "60")
+    os.getenv("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS", "1800")
+)
+STEAM_AWARD_POINTS_DIRTY_INTERVAL_SECONDS = float(
+    os.getenv("STEAM_AWARD_POINTS_DIRTY_INTERVAL_SECONDS", "30")
+)
+# 社区奖励目录与服务账号资料每日定时拉取；用户资料与目标已得奖励按需缓存。
+STEAM_REACTION_CONFIG_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_REACTION_CONFIG_CACHE_TTL_SECONDS", "86400")
+)
+STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS", "86400")
+)
+STEAM_USER_PROFILE_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_USER_PROFILE_CACHE_TTL_SECONDS", "1800")
+)
+STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS = float(
+    os.getenv("STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS", "60")
+)
+STEAM_TARGET_REACTIONS_CACHE_TTL_SECONDS = float(
+    os.getenv("STEAM_TARGET_REACTIONS_CACHE_TTL_SECONDS", "300")
 )
 # 未支付奖励订单占用点数的保留时间。
 STEAM_AWARD_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_AWARD_ORDER_HOLD_SECONDS", "900"))
-# 已弃用：并发交付不再按固定间隔 sleep，仅为兼容旧配置保留（正数校验仍在）。
-STEAM_AWARD_DELIVERY_INTERVAL_SECONDS = float(
-    os.getenv("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS", "1.5")
-)
 # 交付并发：同时在进行的 AddReaction 数量，有空位就补下一个。
 STEAM_AWARD_DELIVERY_CONCURRENCY = int(
     os.getenv("STEAM_AWARD_DELIVERY_CONCURRENCY", "2")
@@ -166,9 +273,16 @@ STEAM_ADMIN_TOKEN = os.getenv("STEAM_ADMIN_TOKEN", "").strip()
 STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS = float(
     os.getenv("STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS", "300")
 )
-# 服务账号好友缓存的后台刷新周期；期间接口直接读数据库缓存。
+# 服务账号好友缓存的后台刷新周期：无 pending 请求时 30 分钟保底，有 pending 请求时 30 秒核销。
 STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS = float(
-    os.getenv("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS", "300")
+    os.getenv("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS", "1800")
+)
+STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS = float(
+    os.getenv("STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS", "30")
+)
+# 手动触发强制刷新的节流冷却窗口（秒），避免高频点击反复穿透上游。
+STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS = float(
+    os.getenv("STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS", "30")
 )
 # 后台维护任务的检查间隔（过期请求取消、缓存刷新）。
 STEAM_MAINTENANCE_INTERVAL_SECONDS = float(
@@ -183,10 +297,28 @@ if STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_MAINTENANCE_INTERVAL_SECONDS <= 0:
     raise ValueError("STEAM_MAINTENANCE_INTERVAL_SECONDS must be greater than zero")
-if STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS <= 0:
-    raise ValueError("STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS <= 0:
+    raise ValueError("STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS must be greater than zero")
+if STEAM_ORDER_TIGHT_BALANCE_RATIO < 1.0:
+    raise ValueError("STEAM_ORDER_TIGHT_BALANCE_RATIO must be 1.0 or greater")
+if STEAM_DAILY_REFRESH_HOUR < 0 or STEAM_DAILY_REFRESH_HOUR > 23:
+    raise ValueError("STEAM_DAILY_REFRESH_HOUR must be between 0 and 23")
+if STEAM_FEATURED_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_FEATURED_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_STORE_SEARCH_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_STORE_SEARCH_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_STORE_ITEM_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_STORE_ITEM_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_QUOTE_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_QUOTE_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS must be greater than zero")
+if STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS < 0:
+    raise ValueError("STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS must be zero or greater")
 if STEAM_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_ORDER_HOLD_SECONDS must be greater than zero")
 if STEAM_GIFT_MIN_FRIEND_DAYS < 0:
@@ -203,10 +335,6 @@ if STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS < 0:
     )
 if STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS <= 0:
     raise ValueError("STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS must be greater than zero")
-if STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS < 0:
-    raise ValueError(
-        "STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS must be zero or greater"
-    )
 if STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS < 0:
     raise ValueError("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS must be zero or greater")
 if STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS <= 0:
@@ -215,10 +343,20 @@ if STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS <= 0:
     )
 if STEAM_AWARD_POINTS_CACHE_TTL_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_POINTS_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_AWARD_POINTS_DIRTY_INTERVAL_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_POINTS_DIRTY_INTERVAL_SECONDS must be greater than zero")
+if STEAM_REACTION_CONFIG_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_REACTION_CONFIG_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_USER_PROFILE_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_USER_PROFILE_CACHE_TTL_SECONDS must be greater than zero")
+if STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS must be greater than zero")
+if STEAM_TARGET_REACTIONS_CACHE_TTL_SECONDS <= 0:
+    raise ValueError("STEAM_TARGET_REACTIONS_CACHE_TTL_SECONDS must be greater than zero")
 if STEAM_AWARD_ORDER_HOLD_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_ORDER_HOLD_SECONDS must be greater than zero")
-if STEAM_AWARD_DELIVERY_INTERVAL_SECONDS <= 0:
-    raise ValueError("STEAM_AWARD_DELIVERY_INTERVAL_SECONDS must be greater than zero")
 if STEAM_AWARD_DELIVERY_CONCURRENCY < 1:
     raise ValueError("STEAM_AWARD_DELIVERY_CONCURRENCY must be at least 1")
 if STEAM_AWARD_DELIVERY_RETRIES < 0:
@@ -229,10 +367,14 @@ if STEAM_AWARD_DELIVERY_WORKERS < 1:
     raise ValueError("STEAM_AWARD_DELIVERY_WORKERS must be at least 1")
 if STEAM_AWARD_DELIVERY_STALE_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_DELIVERY_STALE_SECONDS must be greater than zero")
-if STEAM_PAYMENT_MODE not in ("mock", "callback"):
-    raise ValueError("STEAM_PAYMENT_MODE must be 'mock' or 'callback'")
+if STEAM_PAYMENT_MODE not in ("alipay", "callback"):
+    raise ValueError("STEAM_PAYMENT_MODE must be 'alipay' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:
     raise ValueError("STEAM_PAYMENT_CALLBACK_SECRET is required when STEAM_PAYMENT_MODE=callback")
+if ALIPAY_SIGN_TYPE != "RSA2":
+    raise ValueError("ALIPAY_SIGN_TYPE must be 'RSA2'")
+if ALIPAY_TIMEOUT_SECONDS <= 0:
+    raise ValueError("ALIPAY_TIMEOUT_SECONDS must be greater than zero")
 
 # --- 基础设施：Redis / Kafka（Docker Compose 提供）---
 # 两者均可选：留空时对应集成完全关闭，直接在本机运行 uvicorn 不受影响。

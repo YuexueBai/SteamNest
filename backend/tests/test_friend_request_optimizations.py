@@ -58,25 +58,25 @@ def _make_account(
     login_secure: str = "76561199000000001||old_jwt",
     refresh_token: str = "76561199000000001||refresh_tok",
     api_key: str | None = None,
-) -> award_service.AwardProvider:
+) -> service_accounts.ServiceAccount:
     items = (
-        award_service.AwardCookie(
+        service_accounts.ServiceCookie(
             name="sessionid",
             value="store_sid",
             domain=".steampowered.com",
         ),
-        award_service.AwardCookie(
+        service_accounts.ServiceCookie(
             name="steamLoginSecure",
             value=login_secure,
             domain="steamcommunity.com",
         ),
-        award_service.AwardCookie(
+        service_accounts.ServiceCookie(
             name="steamRefresh_steam",
             value=refresh_token,
             domain="login.steampowered.com",
         ),
     )
-    return award_service.AwardProvider(
+    return service_accounts.ServiceAccount(
         steam_id=steam_id,
         nickname="SvcTest",
         cookie=f"sessionid=store_sid; steamLoginSecure={login_secure}",

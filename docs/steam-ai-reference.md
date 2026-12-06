@@ -1,5 +1,9 @@
 # Steam 好友与游戏赠送 · AI 参考记录
 
+> **Status: Archived（历史记录，已过时）**  
+> 本文档记录的是 2026-11-13 早期版本实现，其中旧购物车（`/cart/addtocart`）、库存副本、`/pay` 接口、`clientjstoken`、`free_mode` 与旧路由文件名（`routers/steam.py`）均已下线或重构。  
+> 现行权威实现请直接查阅 `backend/app/steam_service.py`（`IAccountCartService` 直发礼物）、`backend/app/service_accounts.py`、`backend/app/routers/steam_*.py`、`backend/app/routers/payments.py` 与前端独立仓库 `SteamNestFrontEnd`。
+
 > 生成时间：2026-11-13
 > 关联项目：SteamNest（需求 4）
 > 用途：记录本次 Steam 好友、钱包结账与游戏赠送逻辑的参考实现，供后续复用/对照。

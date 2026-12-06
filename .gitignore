@@ -1,9 +1,7 @@
 .env
-.dev.vars
+.env.*.local
 .idea/
 .venv/
-.cloudflare/
-.wrangler/
 **/__pycache__/
 *.py[cod]
 backend/app.db
@@ -19,3 +17,4 @@ avatars/providers/*
 # 真实服务账号凭据（Cookie + API Key），只放本地，绝不提交
 backend/config/ServiceAccount.json
 backend/app.db-*
+steamnest-release.tar.gz

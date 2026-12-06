@@ -1,19 +1,13 @@
 """Steam 游戏商店浏览与游戏赠送订单路由（``/steam/games*``, ``/steam/orders*``）。"""
 
-import hashlib
-
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 import app.game_orders as game_orders
+import app.game_pricing as game_pricing
 import app.service_accounts as service_accounts
 import app.steam_service as steam_service
-from app import cache as redis_store
-from app.config import (
-    STEAM_PAYMENT_MODE,
-    STEAM_STORE_COUNTRY,
-    STEAM_STORE_LANGUAGE,
-)
+import app.steam_store_cache as steam_store_cache
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.domain_types import FeatureKey, WalletBalanceStatus, unknown_wallet_balance
@@ -23,11 +17,20 @@ from app.models import GameOrder, User
 from app.schemas import (
     GameOrderCreate,
     GameOrderOut,
+    GamePricingOut,
     PaymentCallbackIn,
+    SteamBundleIncludedItemOut,
     SteamGameDetailOut,
     SteamGameListOut,
     SteamGamePriceOut,
     SteamGameSummaryOut,
+    SteamGiftQuoteIn,
+    SteamGiftQuoteOut,
+    SteamPurchaseOptionOut,
+    SteamQuotedPackageOut,
+    SteamStorePageOptionGroupsOut,
+    SteamStorePageOptionsOut,
+    SteamStoreResolveIn,
 )
 from app.steam_service import SteamServiceError
 
@@ -101,33 +104,40 @@ def _build_game_summary(
     balance: dict,
 ) -> SteamGameSummaryOut:
     purchasable, reason = _evaluate_purchasable_state(price, balance)
+    enriched_price = game_pricing.enrich_game_price(price)
     return SteamGameSummaryOut(
         app_id=app_id,
         name=name,
         image_url=image_url,
-        price=SteamGamePriceOut(**price) if price else None,
+        price=SteamGamePriceOut(**enriched_price) if enriched_price else None,
         purchasable=purchasable,
         purchase_block_reason=reason,
         category=category,
     )
 
 
+@router.get("/games/pricing", response_model=GamePricingOut)
+def get_game_pricing() -> GamePricingOut:
+    """公开游戏折扣配置：前端展示当前站内打折系数，无需登录。"""
+
+    snapshot = game_pricing.get_game_pricing()
+    return GamePricingOut(
+        rate_bps=snapshot.rate_bps,
+        rate=snapshot.rate,
+        label=snapshot.label,
+        mode=snapshot.mode,
+    )
+
+
 @router.get("/games/featured", response_model=SteamGameListOut)
 def list_featured_games(
     provider_steam_id: str | None = None,
-    current_user: User = Depends(get_current_user),
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
-    """Steam 商店热销/新品/特惠，作为游戏选择页的默认推荐。"""
+    """Steam 商店热销/新品/特惠（无需登录），每日后台拉取一次，用户访问直接读多级持久化缓存。"""
 
-    cache_key = (
-        f"steamnest:cache:steam:featured:"
-        f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}"
-    )
-    items = redis_store.get_or_set_json(
-        cache_key, steam_service.fetch_featured_games
-    )
+    items = steam_store_cache.get_featured_games(db=db)
     balance = _wallet_availability_for_provider(db, provider_steam_id)
     games = [
         _build_game_summary(
@@ -147,26 +157,17 @@ def list_featured_games(
 def list_games(
     query: str = "",
     provider_steam_id: str | None = None,
-    current_user: User = Depends(get_current_user),
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
-    """按关键词实时搜索 Steam 商店游戏；关键词为空时返回空列表。"""
+    """按关键词搜索 Steam 商店游戏（无需登录，L1+L2+SWR+Singleflight）；关键词为空时返回空列表。"""
 
     term = query.strip()
     if not term:
         return SteamGameListOut(games=[], total=0, source="steam")
 
     balance = _wallet_availability_for_provider(db, provider_steam_id)
-    digest = hashlib.sha256(term.lower().encode("utf-8")).hexdigest()[:16]
-    search_key = (
-        f"steamnest:cache:steam:search:"
-        f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}:{digest}"
-    )
-    items = redis_store.get_or_set_json(
-        search_key,
-        lambda: steam_service.fetch_store_search(term),
-    )
+    items = steam_store_cache.get_store_search(term)
 
     games = [
         _build_game_summary(
@@ -182,36 +183,192 @@ def list_games(
     return SteamGameListOut(games=games, total=len(games), source="steam")
 
 
-@router.get("/games/{app_id}", response_model=SteamGameDetailOut)
-def get_game_detail(
-    app_id: int,
-    provider_steam_id: str | None = None,
+def _build_purchase_option(
+    option: dict, balance: dict
+) -> SteamPurchaseOptionOut:
+    raw_price = option.get("price")
+    is_giftable = bool(option.get("is_giftable", True))
+    if not is_giftable:
+        purchasable: bool | None = False
+        reason: str | None = "not_giftable"
+    else:
+        purchasable, reason = _evaluate_purchasable_state(raw_price, balance)
+    enriched_price = game_pricing.enrich_game_price(raw_price)
+    included_items = [
+        SteamBundleIncludedItemOut(
+            app_id=item.get("app_id"),
+            package_id=item.get("package_id"),
+            name=item["name"],
+        )
+        for item in option.get("included_items") or []
+        if isinstance(item, dict) and item.get("name")
+    ]
+    return SteamPurchaseOptionOut(
+        option_key=str(option["option_key"]),
+        item_type=option["item_type"],
+        option_kind=option["option_kind"],
+        package_id=option.get("package_id"),
+        bundle_id=option.get("bundle_id"),
+        target_app_id=option.get("target_app_id"),
+        parent_app_id=option.get("parent_app_id"),
+        name=str(option["name"]),
+        image_url=option.get("image_url"),
+        price=SteamGamePriceOut(**enriched_price) if enriched_price else None,
+        is_giftable=is_giftable,
+        requires_base_game=bool(option.get("requires_base_game", False)),
+        requires_recipient_quote=bool(option.get("requires_recipient_quote", False)),
+        bundle_type=option.get("bundle_type"),
+        bundle_discount_pct=option.get("bundle_discount_pct"),
+        included_items=included_items,
+        purchasable=purchasable,
+        purchase_block_reason=reason,
+    )
+
+
+def _enrich_store_page_options(
+    raw_page: dict, balance: dict
+) -> SteamStorePageOptionsOut:
+    raw_groups = raw_page.get("groups") if isinstance(raw_page.get("groups"), dict) else {}
+    editions = [
+        _build_purchase_option(item, balance)
+        for item in raw_groups.get("editions") or []
+        if isinstance(item, dict)
+    ]
+    bundles = [
+        _build_purchase_option(item, balance)
+        for item in raw_groups.get("bundles") or []
+        if isinstance(item, dict)
+    ]
+    dlcs = [
+        _build_purchase_option(item, balance)
+        for item in raw_groups.get("dlcs") or []
+        if isinstance(item, dict)
+    ]
+    return SteamStorePageOptionsOut(
+        app_id=int(raw_page.get("app_id") or 0),
+        name=str(raw_page.get("name") or ""),
+        header_image=raw_page.get("header_image"),
+        short_description=raw_page.get("short_description"),
+        store_url=raw_page.get("store_url"),
+        is_multi_option=bool(raw_page.get("is_multi_option")),
+        default_option_key=raw_page.get("default_option_key"),
+        preselected_option_key=raw_page.get("preselected_option_key"),
+        groups=SteamStorePageOptionGroupsOut(
+            editions=editions,
+            bundles=bundles,
+            dlcs=dlcs,
+        ),
+    )
+
+
+@router.post("/games/resolve", response_model=SteamStorePageOptionsOut)
+def resolve_store_input(
+    payload: SteamStoreResolveIn,
+    _feature: None = _require_game_shop,
+    db: Session = Depends(get_db),
+) -> SteamStorePageOptionsOut:
+    """解析用户粘贴的 Steam 商店链接（/app/、/sub/、/bundle/，无需登录）并返回该页全部可购项。"""
+
+    parsed = steam_service.parse_store_input(payload.input)
+    if parsed is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid Steam store link or item identifier",
+        )
+    entity_type, entity_id = parsed
+    raw_page = steam_store_cache.get_store_entity_options(entity_type, entity_id)
+    balance = _wallet_availability_for_provider(db, payload.provider_steam_id)
+    return _enrich_store_page_options(raw_page, balance)
+
+
+@router.post("/games/quote", response_model=SteamGiftQuoteOut)
+def quote_game_option(
+    payload: SteamGiftQuoteIn,
     current_user: User = Depends(get_current_user),
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
-) -> SteamGameDetailOut:
-    """读取单个游戏的详情与实时价格。"""
+) -> SteamGiftQuoteOut:
+    """按当前绑定收礼账号实时试算价格（CTS 捆绑包按库扣减）并预检拥有/本体资格。"""
+
+    quoted = game_orders.quote_gift_option(
+        db,
+        current_user.id,
+        item_type=payload.item_type,
+        package_id=payload.package_id,
+        bundle_id=payload.bundle_id,
+        app_id=payload.app_id,
+        target_app_id=payload.target_app_id,
+        option_name=payload.option_name,
+        list_price_cents=payload.list_price_cents,
+        service_steam_id=payload.provider_steam_id,
+        refresh=payload.refresh,
+    )
+    raw_price = quoted.get("price")
+    raw_packages = quoted.get("included_packages") or []
+    return SteamGiftQuoteOut(
+        giftable=bool(quoted.get("giftable")),
+        block_reason=quoted.get("block_reason"),
+        block_message=quoted.get("block_message"),
+        required_app_id=quoted.get("required_app_id"),
+        quote_id=quoted.get("quote_id"),
+        expires_at=quoted.get("expires_at"),
+        price=SteamGamePriceOut(**raw_price) if isinstance(raw_price, dict) else None,
+        base_cents=quoted.get("base_cents"),
+        discount_cents=quoted.get("discount_cents"),
+        list_price_cents=quoted.get("list_price_cents"),
+        deducted_cents=quoted.get("deducted_cents"),
+        included_packages=[
+            SteamQuotedPackageOut(**pkg)
+            for pkg in raw_packages
+            if isinstance(pkg, dict) and pkg.get("package_id")
+        ],
+        purchasable=quoted.get("purchasable"),
+        purchase_block_reason=quoted.get("purchase_block_reason"),
+    )
+
+
+@router.get("/games/{app_id}/options", response_model=SteamStorePageOptionsOut)
+def get_game_options(
+    app_id: int,
+    provider_steam_id: str | None = None,
+    _feature: None = _require_game_shop,
+    db: Session = Depends(get_db),
+) -> SteamStorePageOptionsOut:
+    """读取单个 Steam 商店页的全部可购项（版本 / 捆绑包 / DLC，无需登录）并附加余额状态。"""
 
     if app_id <= 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid app_id"
         )
 
-    detail_key = (
-        f"steamnest:cache:steam:app:{app_id}:"
-        f"{STEAM_STORE_COUNTRY}:{STEAM_STORE_LANGUAGE}"
-    )
-    details = redis_store.get_or_set_json(
-        detail_key,
-        lambda: steam_service.fetch_game_details(app_id),
-    )
+    raw_page = steam_store_cache.get_store_page_options(app_id)
+    balance = _wallet_availability_for_provider(db, provider_steam_id)
+    return _enrich_store_page_options(raw_page, balance)
+
+
+@router.get("/games/{app_id}", response_model=SteamGameDetailOut)
+def get_game_detail(
+    app_id: int,
+    provider_steam_id: str | None = None,
+    _feature: None = _require_game_shop,
+    db: Session = Depends(get_db),
+) -> SteamGameDetailOut:
+    """读取单个游戏的详情与价格（无需登录，走 L1+L2+SWR 缓存）。"""
+
+    if app_id <= 0:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid app_id"
+        )
+
+    details = steam_store_cache.get_game_details(app_id)
 
     purchasable, reason = _evaluate_purchasable_state(
         details.get("price"),
         _wallet_availability_for_provider(db, provider_steam_id),
     )
+    enriched_price = game_pricing.enrich_game_price(details.get("price"))
     return SteamGameDetailOut(
-        **details,
+        **{**details, "price": enriched_price},
         purchasable=purchasable,
         purchase_block_reason=reason,
     )
@@ -244,10 +401,14 @@ def create_game_order(
     return game_orders.create_order(
         db,
         current_user.id,
-        payload.app_id,
-        payload.message or None,
-        payload.signature or None,
-        payload.provider_steam_id,
+        app_id=payload.app_id,
+        service_steam_id=payload.provider_steam_id,
+        item_type=payload.item_type,
+        package_id=payload.package_id,
+        bundle_id=payload.bundle_id,
+        target_app_id=payload.target_app_id,
+        option_name=payload.option_name,
+        quote_id=payload.quote_id,
     )
 
 
@@ -275,30 +436,11 @@ def game_order_payment_callback(
     order = game_orders.mark_paid(
         db, order, payload.payment_reference, deliver=False
     )
-    background.add_task(game_orders.deliver_order_by_id, order.id)
+    if game_orders.is_delivery_enabled():
+        background.add_task(game_orders.deliver_order_by_id, order.id)
+    else:
+        order = game_orders.record_delivery_disabled(db, order)
     return order
-
-
-@router.post("/orders/{order_id}/pay", response_model=GameOrderOut)
-def pay_game_order(
-    order_id: int,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> GameOrder:
-    """确认支付并立即触发服务账号赠送。
-
-    默认的 mock 模式用于本地验收；生产环境应设置 ``STEAM_PAYMENT_MODE=callback``，
-    由外部支付系统调用 ``/steam/orders/payment-callback`` 确认付款。
-    """
-
-    if STEAM_PAYMENT_MODE != "mock":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Payment must be confirmed by the payment provider",
-        )
-
-    order = game_orders.get_order(db, current_user.id, order_id)
-    return game_orders.mark_paid(db, order, "mock")
 
 
 @router.post("/orders/{order_id}/gift", response_model=GameOrderOut)

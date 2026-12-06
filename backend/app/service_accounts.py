@@ -10,6 +10,8 @@
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Callable
 from dataclasses import dataclass
 import hashlib
 from http.cookiejar import Cookie, CookieJar
@@ -19,20 +21,23 @@ from pathlib import Path
 import threading
 import time
 from typing import Any
+from urllib.parse import unquote
 
-from app import avatar_store, steam_service
+from app import avatar_store, config, game_pricing, steam_service
 from app.config import (
     STEAM_AWARD_ACCOUNT_CONFIG,
     STEAM_AWARD_PROVIDER_STEAM_IDS,
-    STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS,
+    STEAM_STORE_BASE,
 )
 from app.domain_types import (
     WalletBalanceStatus,
     extract_steam_id_from_login_secure,
     is_valid_steam_id64,
+    parse_optional_int,
     unknown_wallet_balance,
 )
 from app.framework.cache import Singleflight, app_cache
+from app.framework.refresh import refresh_coordinator
 from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
@@ -54,7 +59,15 @@ _config_cache_lock = threading.Lock()
 _config_cache_sig: tuple[str, int, int] | None = None
 _config_cache_accounts: list["ServiceAccount"] = []
 
-_PROFILE_CACHE_TTL_SECONDS = 3600.0
+CATEGORY_WALLET_BALANCE = "service_wallet_balance"
+CATEGORY_PROVIDER_PROFILE = "provider_profiles"
+_WALLET_BALANCE_TAG = "service_wallet_balance"
+_PROVIDER_PROFILE_TAG = "provider_profiles"
+_USER_SUMMARY_TAG = "steam_user_summary"
+_PROFILE_STALE_SECONDS = 7 * 86400.0
+_WALLET_STALE_SECONDS = 7 * 86400.0
+_profile_flight = Singleflight()
+_wallet_optimistic_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -94,10 +107,6 @@ class ServiceAccount:
     cookie_items: tuple[ServiceCookie, ...] = ()
     api_key: str | None = None
     mail: ServiceMailConfig | None = None
-
-
-# 语义别名，兼容历史模块引用。
-Account = ServiceAccount
 
 
 # --- 账号配置解析与热加载 ---
@@ -481,6 +490,43 @@ def resolve_account(steam_id: str | None = None) -> ServiceAccount | None:
     )
 
 
+def make_cookie(
+    *,
+    name: str,
+    value: str,
+    domain: str,
+    domain_initial_dot: bool | None = None,
+    path: str = "/",
+    secure: bool = True,
+    expires: int | None = None,
+    discard: bool | None = None,
+    rest: dict[str, Any] | None = None,
+) -> Cookie:
+    """统一构造 http.cookiejar.Cookie，避免多处重复填写样板参数。"""
+
+    return Cookie(
+        version=0,
+        name=name,
+        value=value,
+        port=None,
+        port_specified=False,
+        domain=domain,
+        domain_specified=True,
+        domain_initial_dot=(
+            domain.startswith(".") if domain_initial_dot is None else domain_initial_dot
+        ),
+        path=path or "/",
+        path_specified=True,
+        secure=secure,
+        expires=expires,
+        discard=(expires is None) if discard is None else discard,
+        comment=None,
+        comment_url=None,
+        rest={} if rest is None else rest,
+        rfc2109=False,
+    )
+
+
 def cookie_jar(account: ServiceAccount) -> CookieJar:
     """把账号配置还原成带域名作用域的 CookieJar。
 
@@ -498,24 +544,14 @@ def cookie_jar(account: ServiceAccount) -> CookieJar:
     for spec in specs:
         domain = spec.domain or ".steampowered.com"
         jar.set_cookie(
-            Cookie(
-                version=0,
+            make_cookie(
                 name=spec.name,
                 value=spec.value,
-                port=None,
-                port_specified=False,
                 domain=domain,
-                domain_specified=True,
-                domain_initial_dot=domain.startswith("."),
                 path=spec.path or "/",
-                path_specified=True,
                 secure=spec.secure,
-                expires=None,
                 discard=False,
-                comment=None,
-                comment_url=None,
                 rest={"HttpOnly": None},
-                rfc2109=False,
             )
         )
     return jar
@@ -578,46 +614,224 @@ def _fetch_player_summaries_with_account_keys(
     return summaries
 
 
+def provider_profile_cache_key(steam_id: str) -> str:
+    return f"profile:{avatar_store.KIND_PROVIDERS}:{steam_id}"
+
+
+def fetch_cached_user_summary(
+    steam_id: str, *, force: bool = False
+) -> dict[str, Any] | None:
+    """读取单个 Steam 用户的完整公开资料摘要（含 communityvisibilitystate）。
+
+    - 公开资料缓存 ``STEAM_USER_PROFILE_CACHE_TTL_SECONDS``（默认 30 分钟）；
+    - 私密资料或未找到短缓存 ``STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS``（默认 60 秒）；
+    - 走 Singleflight + L1/L2，供社区荣誉公开性校验与绑定预览共用。
+    """
+
+    cache_key = f"steam:player_summary:{steam_id}"
+    public_ttl = config.STEAM_USER_PROFILE_CACHE_TTL_SECONDS
+    negative_ttl = config.STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS
+
+    def _load() -> dict[str, Any]:
+        summaries = steam_service.fetch_player_summaries([steam_id])
+        summary = summaries.get(steam_id)
+        if not isinstance(summary, dict):
+            return {"found": False, "public": False, "summary": None}
+        try:
+            visibility = int(summary.get("communityvisibilitystate") or 0)
+        except (TypeError, ValueError):
+            visibility = 0
+        return {"found": True, "public": visibility == 3, "summary": summary}
+
+    envelope = app_cache.get_or_load(
+        cache_key,
+        _load,
+        ttl=public_ttl,
+        ttl_fn=lambda data: public_ttl if data.get("public") else negative_ttl,
+        tags=(_USER_SUMMARY_TAG,),
+        use_redis=True,
+        force=force,
+        clone=True,
+    ).value
+    summary = envelope.get("summary") if isinstance(envelope, dict) else None
+    return dict(summary) if isinstance(summary, dict) else None
+
+
 def fetch_cached_profiles(
     kind: str,
     steam_ids: list[str],
     *,
     api_keys: dict[str, str] | None = None,
+    force: bool = False,
 ) -> dict[str, dict[str, str | None]]:
-    """读取玩家资料（头像 + 昵称），先查多级缓存，缺失时批量回源。"""
+    """读取玩家资料（头像 + 昵称），先查 L1/L2/L3 多级缓存，缺失时单飞批量回源。
 
+    - 服务账号资料（``providers``）按 ``DailySchedule`` 24h 持久化到 L3，重启不丢失；
+    - 普通用户资料（``users``）走 L1+L2 30 分钟缓存。
+    """
+
+    is_provider = kind == avatar_store.KIND_PROVIDERS
+    ttl = (
+        config.STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS
+        if is_provider
+        else config.STEAM_USER_PROFILE_CACHE_TTL_SECONDS
+    )
     result: dict[str, dict[str, str | None]] = {}
     missing: list[str] = []
 
     for steam_id in dict.fromkeys(steam_ids):
-        cached = app_cache.get(f"profile:{kind}:{steam_id}")
-        if isinstance(cached, dict):
-            result[steam_id] = dict(cached)
-        else:
-            missing.append(steam_id)
+        cache_key = f"profile:{kind}:{steam_id}"
+        if not force:
+            cached = app_cache.get_with_status(
+                cache_key, clone=True, allow_stale=is_provider
+            )
+            if cached is not None and isinstance(cached[0], dict):
+                result[steam_id] = dict(cached[0])
+                continue
+            if is_provider:
+                meta = refresh_coordinator.store.get(cache_key)
+                if meta is not None and meta.has_payload and isinstance(meta.payload, dict):
+                    app_cache.set(
+                        cache_key,
+                        dict(meta.payload),
+                        ttl=ttl,
+                        swr_ttl=_PROFILE_STALE_SECONDS,
+                        tags=(_PROVIDER_PROFILE_TAG,),
+                        use_redis=True,
+                    )
+                    result[steam_id] = dict(meta.payload)
+                    continue
+        missing.append(steam_id)
 
     if missing:
-        summaries = _fetch_player_summaries_with_account_keys(
-            kind, missing, api_keys=api_keys
-        )
-        for steam_id in missing:
-            summary = summaries.get(steam_id)
-            if summary:
-                profile = _profile_from_summary(summary)
-                app_cache.set(
-                    f"profile:{kind}:{steam_id}",
-                    profile,
-                    ttl=_PROFILE_CACHE_TTL_SECONDS,
-                    use_redis=True,
-                )
-                result[steam_id] = dict(profile)
-            else:
-                result[steam_id] = {
-                    "avatar_url": avatar_store.cached_url(kind, steam_id),
-                    "personaname": avatar_store.cached_name(kind, steam_id),
-                }
+        flight_key = f"profiles:{kind}:{','.join(sorted(missing))}:{'f' if force else 'm'}"
+
+        def _batch_load() -> dict[str, dict[str, str | None]]:
+            summaries = _fetch_player_summaries_with_account_keys(
+                kind, missing, api_keys=api_keys
+            )
+            batch: dict[str, dict[str, str | None]] = {}
+            for steam_id in missing:
+                cache_key = f"profile:{kind}:{steam_id}"
+                summary = summaries.get(steam_id)
+                if summary:
+                    profile = _profile_from_summary(summary)
+                    if is_provider:
+                        refresh_coordinator.put_snapshot(
+                            cache_key,
+                            CATEGORY_PROVIDER_PROFILE,
+                            profile,
+                            ttl_seconds=ttl,
+                            stale_seconds=_PROFILE_STALE_SECONDS,
+                            tags=(_PROVIDER_PROFILE_TAG,),
+                            use_redis=True,
+                        )
+                    else:
+                        app_cache.set(
+                            cache_key,
+                            profile,
+                            ttl=ttl,
+                            tags=(_USER_SUMMARY_TAG,),
+                            use_redis=True,
+                        )
+                    batch[steam_id] = dict(profile)
+                else:
+                    fallback = {
+                        "avatar_url": avatar_store.cached_url(kind, steam_id),
+                        "personaname": avatar_store.cached_name(kind, steam_id),
+                    }
+                    if fallback["avatar_url"] or fallback["personaname"]:
+                        app_cache.set(
+                            cache_key,
+                            fallback,
+                            ttl=config.STEAM_USER_PROFILE_NEGATIVE_TTL_SECONDS,
+                            tags=(_PROVIDER_PROFILE_TAG if is_provider else _USER_SUMMARY_TAG,),
+                            use_redis=False,
+                        )
+                    batch[steam_id] = fallback
+            return batch
+
+        loaded = _profile_flight.do(flight_key, _batch_load)
+        result.update(loaded)
 
     return result
+
+
+def _localize_profile_entry(
+    kind: str,
+    steam_id: str,
+    profile: dict[str, str | None],
+    *,
+    preferred_name: str | None = None,
+    fill_cached_name: bool = False,
+    fallback_to_cached_url: bool = True,
+) -> tuple[str | None, str | None]:
+    """统一解析昵称、写入名字缓存并将远端头像异步本地化。"""
+
+    if fill_cached_name and not profile.get("personaname"):
+        cached_name = avatar_store.cached_name(kind, steam_id)
+        if cached_name:
+            profile["personaname"] = cached_name
+    resolved_name = preferred_name or profile.get("personaname")
+    avatar_store.save_name(kind, steam_id, resolved_name)
+    source_avatar = profile.get("avatar_url")
+    if source_avatar and source_avatar.startswith(f"{avatar_store.PUBLIC_BASE}/"):
+        avatar_url: str | None = source_avatar
+    else:
+        avatar_url = avatar_store.localize_url(kind, steam_id, source_avatar, resolved_name)
+        if not avatar_url and fallback_to_cached_url:
+            avatar_url = avatar_store.cached_url(kind, steam_id)
+    profile["avatar_url"] = avatar_url
+    return resolved_name, avatar_url
+
+
+def refresh_provider_profiles_if_due(
+    *, force: bool = False, db: Any = None
+) -> tuple[bool, str]:
+    """每日北京时间 04:00 后台刷新全部启用服务账号的昵称与本地化头像。"""
+
+    accounts = list_accounts()
+    if not accounts:
+        return False, "no_accounts"
+
+    marker_key = "profile:providers:__daily__"
+
+    def _refresh_all() -> dict[str, dict[str, str | None]]:
+        api_keys = {
+            account.steam_id: account.api_key
+            for account in accounts
+            if account.api_key
+        }
+        profiles = fetch_cached_profiles(
+            avatar_store.KIND_PROVIDERS,
+            [account.steam_id for account in accounts],
+            api_keys=api_keys,
+            force=True,
+        )
+        for account in accounts:
+            profile = profiles.get(account.steam_id) or {}
+            _localize_profile_entry(
+                avatar_store.KIND_PROVIDERS,
+                account.steam_id,
+                profile,
+                preferred_name=account.nickname,
+                fallback_to_cached_url=False,
+            )
+        return profiles
+
+    return refresh_coordinator.refresh_if_daily_due(
+        marker_key,
+        CATEGORY_PROVIDER_PROFILE,
+        _refresh_all,
+        ttl_seconds=config.STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS,
+        tz_name=config.STEAM_DAILY_REFRESH_TIMEZONE,
+        refresh_hour=config.STEAM_DAILY_REFRESH_HOUR,
+        stale_seconds=_PROFILE_STALE_SECONDS,
+        tags=(_PROVIDER_PROFILE_TAG,),
+        use_redis=True,
+        force=force,
+        db=db,
+    )
 
 
 def remember_steam_profile(
@@ -630,19 +844,23 @@ def remember_steam_profile(
     """写入资料缓存并触发非阻塞头像本地化（绝不阻塞请求主路径）。"""
 
     profile = _profile_from_summary(summary)
+    ttl = (
+        config.STEAM_PROVIDER_PROFILE_CACHE_TTL_SECONDS
+        if kind == avatar_store.KIND_PROVIDERS
+        else config.STEAM_USER_PROFILE_CACHE_TTL_SECONDS
+    )
     app_cache.set(
         f"profile:{kind}:{steam_id}",
         profile,
-        ttl=_PROFILE_CACHE_TTL_SECONDS,
+        ttl=ttl,
         use_redis=True,
     )
-    resolved_name = name or profile.get("personaname")
-    avatar_store.save_name(kind, steam_id, resolved_name)
-    profile["avatar_url"] = avatar_store.localize_url(
+    _localize_profile_entry(
         kind,
         steam_id,
-        profile.get("avatar_url"),
-        resolved_name,
+        profile,
+        preferred_name=name,
+        fallback_to_cached_url=False,
     )
     return profile
 
@@ -666,26 +884,14 @@ def resolve_service_profiles(
         profile = profiles.setdefault(
             account.steam_id, {"avatar_url": None, "personaname": None}
         )
-        if not profile.get("personaname"):
-            cached_name = avatar_store.cached_name(
-                avatar_store.KIND_PROVIDERS, account.steam_id
-            )
-            if cached_name:
-                profile["personaname"] = cached_name
-        resolved_name = account.nickname or profile.get("personaname")
-        avatar_store.save_name(
-            avatar_store.KIND_PROVIDERS, account.steam_id, resolved_name
+        _localize_profile_entry(
+            avatar_store.KIND_PROVIDERS,
+            account.steam_id,
+            profile,
+            preferred_name=account.nickname,
+            fill_cached_name=True,
+            fallback_to_cached_url=True,
         )
-        source_avatar = profile.get("avatar_url")
-        if source_avatar and source_avatar.startswith(f"{avatar_store.PUBLIC_BASE}/"):
-            profile["avatar_url"] = source_avatar
-        else:
-            profile["avatar_url"] = avatar_store.localize_url(
-                avatar_store.KIND_PROVIDERS,
-                account.steam_id,
-                source_avatar,
-                resolved_name,
-            ) or avatar_store.cached_url(avatar_store.KIND_PROVIDERS, account.steam_id)
     return profiles
 
 
@@ -699,21 +905,14 @@ def resolve_service_profile(steam_id: str | None) -> dict[str, str | None]:
     profiles = fetch_cached_profiles(
         avatar_store.KIND_PROVIDERS, [steam_id], api_keys=api_keys
     )
-    profile = profiles.get(steam_id) or {"avatar_url": None, "personaname": None}
-    name = profile.get("personaname") or avatar_store.cached_name(
-        avatar_store.KIND_PROVIDERS, steam_id
+    profile = dict(profiles.get(steam_id) or {"avatar_url": None, "personaname": None})
+    name, avatar_url = _localize_profile_entry(
+        avatar_store.KIND_PROVIDERS,
+        steam_id,
+        profile,
+        fill_cached_name=True,
+        fallback_to_cached_url=True,
     )
-    avatar_store.save_name(avatar_store.KIND_PROVIDERS, steam_id, name)
-    source_avatar = profile.get("avatar_url")
-    if source_avatar and source_avatar.startswith(f"{avatar_store.PUBLIC_BASE}/"):
-        avatar_url = source_avatar
-    else:
-        avatar_url = avatar_store.localize_url(
-            avatar_store.KIND_PROVIDERS,
-            steam_id,
-            source_avatar,
-            name,
-        ) or avatar_store.cached_url(avatar_store.KIND_PROVIDERS, steam_id)
     return {"personaname": name, "avatar_url": avatar_url}
 
 
@@ -796,71 +995,17 @@ def _extract_community_cookies(
     jar: CookieJar,
     before: dict[tuple[str, str, str], str] | None = None,
 ) -> tuple[_CachedCommunityCookie, ...]:
-    """提取 steamcommunity.com 域下的会话 Cookie（同名去重，优先保留本次刷新产生的新值）。"""
+    """提取 steamcommunity.com 域下的会话 Cookie（复用通用按域提取）。"""
 
-    chosen: dict[str, tuple[bool, _CachedCommunityCookie]] = {}
-    for cookie in jar:
-        domain = (cookie.domain or "").lower().lstrip(".")
-        if domain != "steamcommunity.com":
-            continue
-        key = (cookie.domain or "", cookie.path or "/", cookie.name)
-        value = cookie.value or ""
-        is_updated = before is not None and before.get(key) != value
-        item = _CachedCommunityCookie(
-            name=cookie.name,
-            value=value,
-            domain=cookie.domain or "steamcommunity.com",
-            domain_initial_dot=bool(cookie.domain_initial_dot),
-            path=cookie.path or "/",
-            secure=bool(cookie.secure),
-            expires=cookie.expires,
-        )
-        existing = chosen.get(cookie.name)
-        if existing is None or (is_updated and not existing[0]):
-            chosen[cookie.name] = (is_updated, item)
-    return tuple(entry[1] for entry in chosen.values())
+    return _extract_domain_cookies(jar, "steamcommunity.com", before=before)
 
 
 def _apply_community_cookies(
     jar: CookieJar, cookies: tuple[_CachedCommunityCookie, ...]
 ) -> None:
-    """把缓存的 steamcommunity.com Cookie 注入新 CookieJar，先清除同名旧值避免重复头。"""
+    """把缓存的 steamcommunity.com Cookie 注入新 CookieJar（复用通用按域注入）。"""
 
-    names = {item.name for item in cookies}
-    to_remove = [
-        (cookie.domain, cookie.path, cookie.name)
-        for cookie in jar
-        if (cookie.domain or "").lower().lstrip(".") == "steamcommunity.com"
-        and cookie.name in names
-    ]
-    for domain, path, name in to_remove:
-        try:
-            jar.clear(domain, path, name)
-        except KeyError:
-            pass
-
-    for item in cookies:
-        jar.set_cookie(
-            Cookie(
-                version=0,
-                name=item.name,
-                value=item.value,
-                port=None,
-                port_specified=False,
-                domain=item.domain,
-                domain_specified=True,
-                domain_initial_dot=item.domain_initial_dot,
-                path=item.path,
-                path_specified=True,
-                secure=item.secure,
-                expires=item.expires,
-                discard=item.expires is None,
-                comment=None,
-                comment_url=None,
-                rest={},
-                rfc2109=False,
-            )
-        )
+    _apply_domain_cookies(jar, "steamcommunity.com", cookies)
 
 
 def invalidate_community_session(profile_steam_id: str) -> None:
@@ -1043,90 +1188,541 @@ def add_domain_cookies(jar: CookieJar, domain: str, pairs: dict[str, str]) -> No
     normalized = domain.lower().lstrip(".")
     for name, value in pairs.items():
         jar.set_cookie(
-            Cookie(
-                version=0,
+            make_cookie(
                 name=name,
                 value=value,
-                port=None,
-                port_specified=False,
                 domain=normalized,
-                domain_specified=True,
                 domain_initial_dot=False,
                 path="/",
-                path_specified=True,
                 secure=True,
-                expires=None,
                 discard=False,
-                comment=None,
-                comment_url=None,
-                rest={},
-                rfc2109=False,
             )
         )
 
 
-_balance_lock = threading.Lock()
-_balance_cache: dict[str, tuple[float, dict[str, Any]]] = {}
-_BALANCE_ERROR_TTL_SECONDS = min(15.0, STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS)
+def wallet_balance_cache_key(steam_id: str) -> str:
+    return f"service:wallet_balance:{steam_id}"
 
 
-def cached_wallet_balance(
-    account: ServiceAccount, *, refresh: bool = False
-) -> dict[str, Any]:
-    """服务账号 Steam 钱包余额，带短 TTL 缓存。
+def _balance_error_cache_key(steam_id: str) -> str:
+    return f"service:wallet_balance_err:{steam_id}"
 
-    余额读取失败不会抛给调用方：返回 ``balance_status=unknown``，路由照常返回
-    其它字段，前端会隐藏余额行。失败结果只缓存十几秒，避免 Cookie 修好后仍被
-    锁在长缓存里，也避免每次浏览都回源。
-    """
+
+def _format_wallet_amount(cents: int, currency: str | None) -> str:
+    return game_pricing.format_price_cents(cents, currency, thousands=True)
+
+
+def _fetch_wallet_balance_upstream(account: ServiceAccount) -> dict[str, Any]:
+    """实时向 Steam 商店账户页拉取钱包余额；失败抛 SteamServiceError 交由编排器记录退避。"""
 
     steam_id = account.steam_id
-    now = time.monotonic()
-    if not refresh:
-        with _balance_lock:
-            entry = _balance_cache.get(steam_id)
-        if entry is not None and now - entry[0] < (
-            STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS
-            if entry[1].get("balance_status") == WalletBalanceStatus.READY
-            else _BALANCE_ERROR_TTL_SECONDS
-        ):
-            return entry[1]
-
     session_id, login_secure = store_credentials(account)
     if not session_id or not login_secure:
-        result = unknown_wallet_balance("Steam service store session is not configured")
-        with _balance_lock:
-            _balance_cache[steam_id] = (now, result)
-        return result
+        raise SteamServiceError(
+            "Steam service store session is not configured",
+            status_code=503,
+            code="service_session_missing",
+        )
 
     session_steam_id = extract_steam_id_from_login_secure(login_secure)
     if session_steam_id is not None and session_steam_id != steam_id:
-        result = unknown_wallet_balance(
-            "Steam service store session does not belong to the service account"
+        raise SteamServiceError(
+            "Steam service store session does not belong to the service account",
+            status_code=503,
+            code="service_session_mismatch",
         )
-        with _balance_lock:
-            _balance_cache[steam_id] = (now, result)
-        return result
 
-    try:
-        raw = steam_service.fetch_wallet_balance(
-            session_id,
-            login_secure,
-            cookie_jar=cookie_jar(account),
-        )
-    except SteamServiceError as exc:
-        result = unknown_wallet_balance(exc.detail)
-        with _balance_lock:
-            _balance_cache[steam_id] = (now, result)
-        return result
-
-    result = {
+    raw = steam_service.fetch_wallet_balance(
+        session_id,
+        login_secure,
+        cookie_jar=cookie_jar(account),
+    )
+    return {
         "balance_status": WalletBalanceStatus.READY.value,
         "balance_cents": raw.get("balance_cents"),
         "balance_currency": raw.get("balance_currency"),
         "balance_formatted": raw.get("balance_formatted"),
         "balance_error": None,
     }
-    with _balance_lock:
-        _balance_cache[steam_id] = (now, result)
-    return result
+
+
+def cached_wallet_balance(
+    account: ServiceAccount, *, refresh: bool = False
+) -> dict[str, Any]:
+    """服务账号 Steam 钱包余额（L1+L2+L3 持久化 + Singleflight + 30m 常规 / 30s 脏刷新）。
+
+    - ``refresh=False``（浏览与默认读）：优先读 L1/L2/L3 缓存，不阻塞请求回源；
+      仅冷启动无任何历史快照时通过 Singleflight 首拉一次，失败短缓存 60s 防止狂刷；
+    - ``refresh=True``（方案 A 余量吃紧兜底 / 后台调度 / 管理端手动刷新）：单飞回源并更新三层快照。
+    """
+
+    steam_id = account.steam_id
+    cache_key = wallet_balance_cache_key(steam_id)
+    err_key = _balance_error_cache_key(steam_id)
+    ttl = config.STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS
+
+    if not refresh:
+        cached_err = app_cache.get(err_key, clone=True)
+        if isinstance(cached_err, dict):
+            return cached_err
+
+    try:
+        value, _ = refresh_coordinator.read_snapshot(
+            cache_key,
+            CATEGORY_WALLET_BALANCE,
+            lambda: _fetch_wallet_balance_upstream(account),
+            ttl_seconds=ttl,
+            stale_seconds=_WALLET_STALE_SECONDS,
+            tags=(_WALLET_BALANCE_TAG,),
+            use_redis=True,
+            force=refresh,
+            cache_only=not refresh,
+            clone=True,
+        )
+        app_cache.invalidate(err_key)
+        return dict(value) if isinstance(value, dict) else unknown_wallet_balance()
+    except SteamServiceError as exc:
+        result = unknown_wallet_balance(exc.detail)
+        if not refresh:
+            app_cache.set(
+                err_key,
+                result,
+                ttl=min(60.0, ttl),
+                tags=(_WALLET_BALANCE_TAG,),
+                use_redis=False,
+            )
+        return result
+
+
+def mark_wallet_balance_dirty(
+    steam_id: str | None, reason: str, *, db: Any = None
+) -> None:
+    """标记指定服务账号钱包余额为脏，由后台 30 秒节流窗口合并主动刷新。"""
+
+    if not steam_id:
+        return
+    refresh_coordinator.mark_dirty(
+        wallet_balance_cache_key(steam_id),
+        CATEGORY_WALLET_BALANCE,
+        reason,
+        db=db,
+    )
+
+
+def optimistic_deduct_wallet_balance(
+    steam_id: str | None,
+    spent_cents: int | None,
+    *,
+    reason: str = "game_order_purchased",
+    db: Any = None,
+) -> None:
+    """自动购买扣款成功后立即乐观扣减本地缓存余额，并标脏待 30 秒窗口回源校平。"""
+
+    if not steam_id:
+        return
+    cache_key = wallet_balance_cache_key(steam_id)
+    ttl = config.STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS
+
+    with _wallet_optimistic_lock:
+        current: dict[str, Any] | None = None
+        hit = app_cache.get_with_status(cache_key, clone=True, allow_stale=True)
+        if hit is not None and isinstance(hit[0], dict):
+            current = dict(hit[0])
+        else:
+            meta = refresh_coordinator.store.get(cache_key, db=db)
+            if meta is not None and meta.has_payload and isinstance(meta.payload, dict):
+                current = dict(meta.payload)
+
+        if (
+            current is not None
+            and current.get("balance_status") == WalletBalanceStatus.READY
+            and current.get("balance_cents") is not None
+            and spent_cents is not None
+            and int(spent_cents) > 0
+        ):
+            new_cents = max(0, int(current["balance_cents"]) - int(spent_cents))
+            updated = {
+                **current,
+                "balance_cents": new_cents,
+                "balance_formatted": _format_wallet_amount(
+                    new_cents, current.get("balance_currency")
+                ),
+            }
+            refresh_coordinator.update_optimistic(
+                cache_key,
+                CATEGORY_WALLET_BALANCE,
+                updated,
+                ttl_seconds=ttl,
+                stale_seconds=_WALLET_STALE_SECONDS,
+                tags=(_WALLET_BALANCE_TAG,),
+                use_redis=True,
+                dirty_reason=reason,
+                db=db,
+            )
+            return
+
+        mark_wallet_balance_dirty(steam_id, reason, db=db)
+
+
+def refresh_wallet_balance_if_due(
+    account: ServiceAccount, *, force: bool = False, db: Any = None
+) -> tuple[bool, str]:
+    """后台调度入口：常规 30 分钟保底，有订单脏标记时按 30 秒节流刷新。"""
+
+    cache_key = wallet_balance_cache_key(account.steam_id)
+    refreshed, reason = refresh_coordinator.refresh_if_periodic_or_dirty(
+        cache_key,
+        CATEGORY_WALLET_BALANCE,
+        lambda: _fetch_wallet_balance_upstream(account),
+        base_interval=config.STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS,
+        dirty_interval=config.STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS,
+        stale_seconds=_WALLET_STALE_SECONDS,
+        tags=(_WALLET_BALANCE_TAG,),
+        use_redis=True,
+        force=force,
+        db=db,
+    )
+    if refreshed:
+        app_cache.invalidate(_balance_error_cache_key(account.steam_id))
+    return refreshed, reason
+
+
+# --- 商店 WebAPI Token（web:store JWT）与结账域会话缓存 ---
+
+_JWT_EXPIRY_LEEWAY_SECONDS = 60
+_TOKEN_DYNAMIC_TTL_LEEWAY_SECONDS = 300
+_TOKEN_MAX_CACHE_SECONDS = 43200.0
+_STORE_TOKEN_CACHE_SECONDS = 1800.0
+_CHECKOUT_HOST = "checkout.steampowered.com"
+_CHECKOUT_SESSION_TTL_SECONDS = 1800.0
+
+_checkout_session_lock = threading.Lock()
+_checkout_session_cache: dict[str, _CachedCommunitySession] = {}
+_checkout_session_flight: Singleflight[tuple[tuple[_CachedCommunityCookie, ...], str]] = (
+    Singleflight()
+)
+
+
+def _decode_jwt_payload(token: str) -> dict[str, Any] | None:
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    padding = "=" * (-len(parts[1]) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(parts[1] + padding)
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def jwt_cache_ttl_seconds(
+    token: str,
+    *,
+    default_ttl: float = _STORE_TOKEN_CACHE_SECONDS,
+    leeway_seconds: int = _TOKEN_DYNAMIC_TTL_LEEWAY_SECONDS,
+    max_ttl: float = _TOKEN_MAX_CACHE_SECONDS,
+) -> float:
+    """按 JWT ``exp`` 动态计算缓存时长：``min(max(exp - now - 300, 60), 43200)``。"""
+
+    payload = _decode_jwt_payload(token)
+    if payload is None:
+        return default_ttl
+    exp = parse_optional_int(payload.get("exp"))
+    if exp is None:
+        return default_ttl
+    remaining = float(exp - int(time.time()) - leeway_seconds)
+    return min(max(remaining, 60.0), max_ttl)
+
+
+def _extract_domain_jwt_from_jar(
+    jar: CookieJar,
+    expected_steam_id: str,
+    domains: tuple[str, ...],
+    *,
+    min_ttl_seconds: int = _JWT_EXPIRY_LEEWAY_SECONDS,
+) -> str | None:
+    """从 CookieJar 指定域名的 steamLoginSecure 中提取未过期 JWT，按 exp 取最新。"""
+
+    wanted = {d.lower().lstrip(".") for d in domains}
+    now = int(time.time())
+    best_exp = -1
+    best_token: str | None = None
+
+    for cookie in jar:
+        if cookie.name != "steamLoginSecure":
+            continue
+        domain = (cookie.domain or "").lower().lstrip(".")
+        if domain not in wanted:
+            continue
+        raw_value = unquote(cookie.value or "")
+        if "||" not in raw_value:
+            continue
+        steam_id, token = raw_value.split("||", 1)
+        if steam_id.strip() != expected_steam_id:
+            continue
+        token = token.strip()
+        payload = _decode_jwt_payload(token)
+        if payload is None:
+            continue
+        sub = str(payload.get("sub") or "").strip()
+        if sub and sub != expected_steam_id:
+            continue
+        exp = parse_optional_int(payload.get("exp"))
+        if exp is None or exp <= now + min_ttl_seconds:
+            continue
+        if exp > best_exp:
+            best_exp = exp
+            best_token = token
+
+    return best_token
+
+
+def invalidate_store_webapi_token(steam_id: str) -> None:
+    """主动失效指定服务账号缓存的 web:store JWT。"""
+
+    app_cache.invalidate(f"award:token:{steam_id}")
+
+
+def store_webapi_token(
+    account: ServiceAccount,
+    *,
+    force: bool = False,
+    timeout: float | None = None,
+    max_attempts: int = 3,
+    html_fallback: Callable[[str], str | None] | None = None,
+    invalid_detail: str = "Steam store session is invalid or expired; update the service account cookies",
+    invalid_code: str = "service_session_invalid",
+    unavailable_detail: str | None = None,
+    unavailable_code: str | None = None,
+) -> str:
+    """获取服务账号的商店 webapi_token（web:store JWT），供 IAccountCartService 与社区奖励共用。
+
+    缓存键统一归口于 ``award:token:{steam_id}``；配置中商店域 JWT 未过期时
+    零外部 HTTP 请求直接复用，否则访问商店页跟随 ``jwt/refresh`` 换发新 JWT。
+    """
+
+    def _load() -> str:
+        jar = cookie_jar(account)
+        store_domains = ("store.steampowered.com", "steampowered.com")
+        if not force:
+            direct = _extract_domain_jwt_from_jar(jar, account.steam_id, store_domains)
+            if direct:
+                return direct
+
+        headers = {
+            "Referer": f"{STEAM_STORE_BASE}/points/shop/",
+            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        }
+        html = ""
+        final_url = ""
+        attempts = max(1, max_attempts)
+        for attempt in range(attempts):
+            request_jar = jar if attempt == 0 else cookie_jar(account)
+            try:
+                html, final_url = steam_service.request_text_get_with_jar(
+                    f"{STEAM_STORE_BASE}/points/shop/c/awards/",
+                    request_jar,
+                    {"l": "schinese"},
+                    headers=headers,
+                    timeout=timeout,
+                )
+                jar = request_jar
+                break
+            except SteamServiceError as exc:
+                if exc.upstream_status in (302, 401, 403):
+                    raise SteamServiceError(
+                        invalid_detail,
+                        status_code=502,
+                        code=invalid_code,
+                    ) from exc
+                if exc.upstream_status is None and attempt < attempts - 1:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                if unavailable_detail is not None:
+                    raise SteamServiceError(
+                        unavailable_detail,
+                        status_code=502,
+                        code=unavailable_code,
+                    ) from exc
+                raise
+
+        lowered_url = (final_url or "").lower()
+        if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
+            raise SteamServiceError(
+                invalid_detail,
+                status_code=502,
+                code=invalid_code,
+            )
+
+        token = _extract_domain_jwt_from_jar(jar, account.steam_id, store_domains)
+        if not token and html_fallback is not None:
+            token = html_fallback(html)
+        if token:
+            return token
+
+        raise SteamServiceError(
+            invalid_detail,
+            status_code=502,
+            code=invalid_code,
+        )
+
+    return app_cache.get_or_load(
+        f"award:token:{account.steam_id}",
+        _load,
+        ttl=_STORE_TOKEN_CACHE_SECONDS,
+        ttl_fn=jwt_cache_ttl_seconds,
+        tags=("service_accounts", "award_service"),
+        force=force,
+    ).value
+
+
+def _extract_domain_cookies(
+    jar: CookieJar,
+    target_domain: str,
+    before: dict[tuple[str, str, str], str] | None = None,
+) -> tuple[_CachedCommunityCookie, ...]:
+    wanted = target_domain.lower().lstrip(".")
+    chosen: dict[str, tuple[bool, _CachedCommunityCookie]] = {}
+    for cookie in jar:
+        domain = (cookie.domain or "").lower().lstrip(".")
+        if domain != wanted:
+            continue
+        key = (cookie.domain or "", cookie.path or "/", cookie.name)
+        value = cookie.value or ""
+        is_updated = before is not None and before.get(key) != value
+        item = _CachedCommunityCookie(
+            name=cookie.name,
+            value=value,
+            domain=cookie.domain or wanted,
+            domain_initial_dot=bool(cookie.domain_initial_dot),
+            path=cookie.path or "/",
+            secure=bool(cookie.secure),
+            expires=cookie.expires,
+        )
+        existing = chosen.get(cookie.name)
+        if existing is None or (is_updated and not existing[0]):
+            chosen[cookie.name] = (is_updated, item)
+    return tuple(entry[1] for entry in chosen.values())
+
+
+def _apply_domain_cookies(
+    jar: CookieJar,
+    target_domain: str,
+    cookies: tuple[_CachedCommunityCookie, ...],
+) -> None:
+    wanted = target_domain.lower().lstrip(".")
+    names = {item.name for item in cookies}
+    to_remove = [
+        (cookie.domain, cookie.path, cookie.name)
+        for cookie in jar
+        if (cookie.domain or "").lower().lstrip(".") == wanted
+        and cookie.name in names
+    ]
+    for domain, path, name in to_remove:
+        try:
+            jar.clear(domain, path, name)
+        except KeyError:
+            pass
+    for item in cookies:
+        jar.set_cookie(
+            make_cookie(
+                name=item.name,
+                value=item.value,
+                domain=item.domain,
+                domain_initial_dot=item.domain_initial_dot,
+                path=item.path,
+                secure=item.secure,
+                expires=item.expires,
+            )
+        )
+
+
+def checkout_session(
+    account: ServiceAccount,
+    *,
+    force: bool = False,
+    timeout: float | None = None,
+) -> tuple[CookieJar, str]:
+    """返回持有有效 ``checkout.steampowered.com`` 会话的 ``(CookieJar, checkout_session_id)``。
+
+    ``checkout.steampowered.com`` 使用独立的 ``sessionid`` 与 ``steamLoginSecure``；
+    热态（缓存或配置里已带未过期 JWT + sessionid）零额外 HTTP 请求，
+    冷态或过期时访问一次 ``/checkout/?accountcart=1`` 跟随 ``jwt/refresh`` 并缓存。
+    """
+
+    jar = cookie_jar(account)
+    fingerprint = _community_cookie_fingerprint(jar)
+    now = time.monotonic()
+
+    if not force:
+        with _checkout_session_lock:
+            entry = _checkout_session_cache.get(account.steam_id)
+        if (
+            entry is not None
+            and entry.fingerprint == fingerprint
+            and now - entry.cached_at < _CHECKOUT_SESSION_TTL_SECONDS
+        ):
+            _apply_domain_cookies(jar, _CHECKOUT_HOST, entry.cookies)
+            if _extract_domain_jwt_from_jar(jar, account.steam_id, (_CHECKOUT_HOST,)):
+                return jar, entry.session_id
+
+        # 配置文件自身已经带了有效的 checkout 域 JWT 与 sessionid 时，直接复用零请求。
+        existing_sid = _jar_session_id(jar, (_CHECKOUT_HOST,))
+        if existing_sid and _extract_domain_jwt_from_jar(
+            jar, account.steam_id, (_CHECKOUT_HOST,)
+        ):
+            return jar, existing_sid
+
+    def _bootstrap() -> tuple[tuple[_CachedCommunityCookie, ...], str]:
+        boot_jar = cookie_jar(account)
+        before = {
+            (c.domain or "", c.path or "/", c.name): (c.value or "")
+            for c in boot_jar
+            if (c.domain or "").lower().lstrip(".") == _CHECKOUT_HOST
+        }
+        final_url = ""
+        for attempt in range(3):
+            request_jar = boot_jar if attempt == 0 else cookie_jar(account)
+            try:
+                _, final_url = steam_service.request_text_get_with_jar(
+                    f"https://{_CHECKOUT_HOST}/checkout/?accountcart=1",
+                    request_jar,
+                    headers={"Referer": f"{STEAM_STORE_BASE}/cart/"},
+                    timeout=timeout,
+                )
+                boot_jar = request_jar
+                break
+            except SteamServiceError as exc:
+                if exc.upstream_status is None and attempt < 2:
+                    time.sleep(0.25 * (attempt + 1))
+                    continue
+                raise
+        lowered = (final_url or "").lower()
+        if "/login/" in lowered or "login.steampowered.com" in lowered:
+            raise SteamServiceError(
+                "Steam checkout session is invalid or expired; update the service account cookies",
+                status_code=502,
+                code="service_session_invalid",
+            )
+        sid = _jar_session_id(boot_jar, (_CHECKOUT_HOST,))
+        if not sid:
+            raise SteamServiceError(
+                "Steam checkout did not issue a sessionid; update the service account cookies",
+                status_code=502,
+                code="service_session_invalid",
+            )
+        cookies = _extract_domain_cookies(boot_jar, _CHECKOUT_HOST, before=before)
+        with _checkout_session_lock:
+            _checkout_session_cache[account.steam_id] = _CachedCommunitySession(
+                cached_at=time.monotonic(),
+                fingerprint=fingerprint,
+                session_id=sid,
+                cookies=cookies,
+            )
+        return cookies, sid
+
+    flight_key = f"{account.steam_id}:{fingerprint}:{'force' if force else 'miss'}"
+    cookies, sid = _checkout_session_flight.do(flight_key, _bootstrap)
+    _apply_domain_cookies(jar, _CHECKOUT_HOST, cookies)
+    return jar, sid

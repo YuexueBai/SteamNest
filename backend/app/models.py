@@ -7,6 +7,7 @@ from sqlalchemy import (
     Index,
     Integer,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -22,7 +23,6 @@ from app.domain_types import (
     FriendRequestStatus,
     GameOrderStatus,
     GamePurchaseStatus,
-    ServiceGiftStatus,
 )
 
 
@@ -216,34 +216,6 @@ class ServiceFriendRequest(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
-class ServiceGift(Base):
-    """服务账号库存中未拆开的礼物副本，用于自动匹配用户下单的游戏。"""
-
-    __tablename__ = "service_gifts"
-
-    gift_id: Mapped[str] = mapped_column(String(32), primary_key=True)
-    service_steam_id: Mapped[str] = mapped_column(String(17), nullable=False, index=True)
-    app_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    game_name: Mapped[str | None] = mapped_column(String(256), nullable=True)
-    # available / reserved / sent
-    status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default=ServiceGiftStatus.AVAILABLE.value, index=True
-    )
-    order_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
-    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    reserved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
-
-
-class ServiceGiftSync(Base):
-    """服务账号礼物库存缓存状态；即使库存为 0 也能表示已经同步过。"""
-
-    __tablename__ = "service_gift_syncs"
-
-    service_steam_id: Mapped[str] = mapped_column(String(17), primary_key=True)
-    synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
-    gift_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
-
-
 class GameOrder(Base):
     """游戏购买订单：下单按服务账号钱包余额预扣，支付后由该账号采购并赠送。"""
 
@@ -268,6 +240,12 @@ class GameOrder(Base):
     )
     app_id: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     game_name: Mapped[str] = mapped_column(String(512), nullable=False)
+    # 精准购买标的：package（游戏版本/DLC/子包）或 bundle（捆绑包）。
+    item_type: Mapped[str] = mapped_column(String(16), nullable=False, default="package")
+    package_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    bundle_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    target_app_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    option_name: Mapped[str | None] = mapped_column(String(512), nullable=True)
     # 下单时绑定的 SteamID64 快照；赠送前会再次核对绑定关系。
     recipient_steam_id: Mapped[str] = mapped_column(String(17), nullable=False)
     # 下单时选中的服务账号（SteamID64）；赠送时使用该账号的库存与会话。
@@ -275,7 +253,12 @@ class GameOrder(Base):
     service_steam_id: Mapped[str | None] = mapped_column(
         String(17), nullable=True, index=True
     )
+    # 客户实付金额（分，按折扣系数对 Steam 价格折算并向下取整）。
     price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    # 下单时 Steam 商店实际结账价快照（分，服务账号钱包实际扣款金额）；旧订单为空时回退取 reserved_cents/price_cents。
+    steam_price_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # 下单时锁定的折扣系数快照（万分比，如 8100 = 8.1 折）。
+    discount_rate_bps: Mapped[int | None] = mapped_column(Integer, nullable=True)
     currency: Mapped[str] = mapped_column(String(8), nullable=False)
     price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
     # 下单时从该服务账号钱包预扣的金额与币种；非空且未释放才占用可用余额。
@@ -385,8 +368,6 @@ class AwardPricing(Base):
     __tablename__ = "award_pricing"
 
     product_key: Mapped[str] = mapped_column(String(32), primary_key=True)
-    # 测试期默认免费：订单实收 0 元，但保留按定价计算的原价快照。
-    free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     currency: Mapped[str] = mapped_column(String(8), nullable=False, default="CNY")
     # 每 1000 Steam 点数对应的价格（分）；默认 100 分即 1 元。
     price_cents_per_1000_points: Mapped[int] = mapped_column(
@@ -428,7 +409,6 @@ class AwardOrder(Base):
     list_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
     required_points: Mapped[int] = mapped_column(Integer, nullable=False)
-    free_mode: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     # pending_payment / paid / delivering / delivered / partially_delivered / failed / cancelled
     status: Mapped[str] = mapped_column(
         String(24),
@@ -533,4 +513,40 @@ class MailDailyQuota(Base):
     last_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cooldown_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class CacheSnapshot(Base):
+    """通用 L3 持久化缓存快照表（支持无 Redis 跨重启持久化与跨进程脏标记同步）。"""
+
+    __tablename__ = "cache_snapshots"
+    __table_args__ = (
+        Index("ix_cache_snapshots_category", "category"),
+        Index("ix_cache_snapshots_dirty_at", "dirty_at"),
+    )
+
+    cache_key: Mapped[str] = mapped_column(String(255), primary_key=True)
+    category: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_json: Mapped[str | None] = mapped_column(Text, nullable=True)
+    fetched_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    stale_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dirty_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    dirty_reason: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    error_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    last_error_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    backoff_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

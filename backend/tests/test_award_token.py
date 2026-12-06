@@ -23,7 +23,7 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import award_service, steam_service
+from app import award_service, service_accounts, steam_service
 from app.steam_service import SteamServiceError
 
 
@@ -62,18 +62,18 @@ def _make_account(
     steam_id: str = "76561199385361456",
     *,
     store_jwt: str,
-) -> award_service.AwardProvider:
-    return award_service.AwardProvider(
+) -> service_accounts.ServiceAccount:
+    return service_accounts.ServiceAccount(
         steam_id=steam_id,
         nickname="AwardSvc",
         cookie=f"sessionid=store_sid; steamLoginSecure={steam_id}||{store_jwt}",
         cookie_items=(
-            award_service.AwardCookie(
+            service_accounts.ServiceCookie(
                 name="steamLoginSecure",
                 value=f"{steam_id}||{store_jwt}",
                 domain="store.steampowered.com",
             ),
-            award_service.AwardCookie(
+            service_accounts.ServiceCookie(
                 name="steamRefresh_steam",
                 value=f"{steam_id}||refresh_jwt",
                 domain="login.steampowered.com",
@@ -151,7 +151,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
             patch.object(
                 steam_service, "request_text_get_with_jar", side_effect=fake_get_with_jar
             ),
-            patch.object(award_service.time, "sleep"),
+            patch.object(service_accounts.time, "sleep"),
         ):
             token = award_service._get_webapi_token(account, force=True)
 

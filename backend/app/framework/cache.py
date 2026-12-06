@@ -146,6 +146,41 @@ class TieredCache:
                 return copy.deepcopy(entry.value) if clone else entry.value
         return None
 
+    def get_with_status(
+        self, key: str, *, clone: bool = False, allow_stale: bool = False
+    ) -> tuple[Any, bool] | None:
+        """读取 L1 缓存并返回 ``(value, is_stale)``；``allow_stale=True`` 允许命中过期但未清理的旧快照。"""
+
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None or entry.is_error:
+                return None
+            if now < entry.expires_at:
+                val = copy.deepcopy(entry.value) if clone else entry.value
+                return val, False
+            if allow_stale and (entry.stale_until <= entry.expires_at or now < entry.stale_until):
+                val = copy.deepcopy(entry.value) if clone else entry.value
+                return val, True
+        return None
+
+    def try_acquire_cooldown(self, key: str, cooldown_seconds: float) -> bool:
+        """原子检查并写入冷却窗口；处于冷却期内返回 False，允许执行返回 True。"""
+
+        if cooldown_seconds <= 0:
+            return True
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is not None and now < entry.expires_at:
+                return False
+            self._entries[key] = _Entry(
+                value=True,
+                expires_at=now + cooldown_seconds,
+                stale_until=now + cooldown_seconds,
+            )
+            return True
+
     def set(
         self,
         key: str,
@@ -174,8 +209,9 @@ class TieredCache:
         force: bool = False,
         clone: bool = False,
         bg_loader: Callable[[], T] | None = None,
+        ttl_fn: Callable[[T], float] | None = None,
     ) -> CacheResult[T]:
-        """读取缓存；支持 Singleflight、SWR 后台刷新与可选 Redis L2。"""
+        """读取缓存；支持 Singleflight、SWR 后台刷新、动态 TTL 与可选 Redis L2。"""
 
         effective_l1_ttl = ttl if l1_ttl is None else min(l1_ttl, ttl)
         now = time.monotonic()
@@ -202,6 +238,7 @@ class TieredCache:
                     swr_ttl=swr_ttl,
                     tags=tags,
                     use_redis=use_redis,
+                    ttl_fn=ttl_fn,
                 )
                 val = (
                     copy.deepcopy(stale_candidate.value)
@@ -213,10 +250,20 @@ class TieredCache:
             if use_redis and redis_cache.configured():
                 cached_remote = redis_cache.get_json(self._redis_key(key))
                 if cached_remote is not None:
+                    resolved_ttl = (
+                        max(float(ttl_fn(cached_remote)), 1.0)
+                        if ttl_fn is not None
+                        else ttl
+                    )
+                    resolved_l1_ttl = (
+                        resolved_ttl
+                        if l1_ttl is None
+                        else min(l1_ttl, resolved_ttl)
+                    )
                     self._put_l1(
                         key,
                         cached_remote,
-                        ttl=effective_l1_ttl,
+                        ttl=resolved_l1_ttl,
                         swr_ttl=swr_ttl,
                         tags=tags,
                     )
@@ -251,15 +298,21 @@ class TieredCache:
                     )
                 raise
 
+            resolved_ttl = max(float(ttl_fn(loaded)), 1.0) if ttl_fn is not None else ttl
+            resolved_l1_ttl = (
+                resolved_ttl if l1_ttl is None else min(l1_ttl, resolved_ttl)
+            )
             self._put_l1(
                 key,
                 loaded,
-                ttl=effective_l1_ttl,
+                ttl=resolved_l1_ttl,
                 swr_ttl=swr_ttl,
                 tags=tags,
             )
             if use_redis and redis_cache.configured():
-                redis_cache.set_json(self._redis_key(key), loaded, ttl_seconds=ttl)
+                redis_cache.set_json(
+                    self._redis_key(key), loaded, ttl_seconds=resolved_ttl
+                )
             return loaded
 
         value = self._flight.do(key, _load_once)
@@ -276,6 +329,7 @@ class TieredCache:
         swr_ttl: float,
         tags: tuple[str, ...],
         use_redis: bool,
+        ttl_fn: Callable[[Any], float] | None = None,
     ) -> None:
         with self._lock:
             if key in self._swr_inflight:
@@ -285,9 +339,21 @@ class TieredCache:
         def _run() -> None:
             try:
                 loaded = loader()
-                self._put_l1(key, loaded, ttl=l1_ttl, swr_ttl=swr_ttl, tags=tags)
+                resolved_ttl = (
+                    max(float(ttl_fn(loaded)), 1.0) if ttl_fn is not None else ttl
+                )
+                resolved_l1_ttl = min(l1_ttl, resolved_ttl)
+                self._put_l1(
+                    key,
+                    loaded,
+                    ttl=resolved_l1_ttl,
+                    swr_ttl=swr_ttl,
+                    tags=tags,
+                )
                 if use_redis and redis_cache.configured():
-                    redis_cache.set_json(self._redis_key(key), loaded, ttl_seconds=ttl)
+                    redis_cache.set_json(
+                        self._redis_key(key), loaded, ttl_seconds=resolved_ttl
+                    )
             except Exception as exc:  # noqa: BLE001 - 后台 SWR 失败保留旧快照
                 logger.warning("Background SWR refresh failed for %s: %s", key, exc)
                 with self._lock:

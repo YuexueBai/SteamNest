@@ -27,6 +27,7 @@ from app.routers.auth import router as auth_router
 from app.routers.award_admin import router as award_admin_router
 from app.routers.awards import router as awards_router
 from app.routers.features import router as features_router
+from app.routers.payments import router as payments_router
 from app.routers.steam_binding import router as steam_binding_router
 from app.routers.steam_friends import router as steam_friends_router
 from app.routers.steam_games import router as steam_games_router
@@ -47,14 +48,20 @@ async def lifespan(_app: FastAPI):
     finally:
         db.close()
 
-    # 启动全站常规维护循环（好友缓存、超时清理、奖励履约补偿）与游戏订单补偿循环。
+    # 非阻塞预热 L3 SQLite 已有快照到进程内 L1 内存（零上游请求），再启动常规后台维护循环。
+    warmup_task = asyncio.create_task(
+        asyncio.to_thread(maintenance.warmup_cached_snapshots)
+    )
     steam_maintenance_task = asyncio.create_task(maintenance.steam_maintenance_loop())
     game_retry_task = asyncio.create_task(maintenance.game_order_retry_loop())
     try:
         yield
     finally:
+        warmup_task.cancel()
         steam_maintenance_task.cancel()
         game_retry_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await warmup_task
         with suppress(asyncio.CancelledError):
             await steam_maintenance_task
         with suppress(asyncio.CancelledError):
@@ -89,6 +96,7 @@ app.include_router(steam_binding_router)
 app.include_router(steam_friends_router)
 app.include_router(steam_games_router)
 app.include_router(awards_router)
+app.include_router(payments_router)
 
 # 管理后台与运维观测路由
 app.include_router(award_admin_router)

@@ -5,6 +5,8 @@ Steam 官方只提供好友列表/玩家资料的 Web API；余额读取、自�
 本模块把这些外部调用集中在一起，方便业务层做参数校验与持久化。
 """
 
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 import json
 import re
 import time
@@ -30,7 +32,7 @@ from app.domain_types import (
     parse_optional_int,
 )
 from app.framework.contracts import AppError
-from app.framework.http_client import HttpTransportError, http_gateway
+from app.framework.http_client import HttpTransportError, build_url as _build_url, http_gateway
 
 # Steam 商店/社区页面会校验 UA，使用常见浏览器标识避免被当作爬虫拦截。
 _BROWSER_USER_AGENT = (
@@ -39,7 +41,6 @@ _BROWSER_USER_AGENT = (
 )
 _FRIEND_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetFriendList/v1/"
 _PLAYER_SUMMARIES_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
-_INVENTORY_URL = f"{STEAM_COMMUNITY_BASE}/inventory/{{steam_id}}/753/1"
 _STORE_HOST = urlparse(STEAM_STORE_BASE).hostname or "store.steampowered.com"
 # 结账页面与商店页分开部署；自动购买同时兼容 checkout 与 store 两个入口。
 _STEAM_CHECKOUT_BASE = "https://checkout.steampowered.com"
@@ -49,13 +50,53 @@ _STEAM_CHECKOUT_BASE = "https://checkout.steampowered.com"
 _STORE_SEARCH_URL = f"{STEAM_STORE_BASE}/api/storesearch/"
 _STORE_FEATURED_URL = f"{STEAM_STORE_BASE}/api/featuredcategories"
 _STORE_APP_DETAILS_URL = f"{STEAM_STORE_BASE}/api/appdetails"
+_STORE_BROWSE_GET_ITEMS_URL = f"{STEAM_WEB_API_BASE}/IStoreBrowseService/GetItems/v1/"
+_STORE_BROWSE_BATCH_SIZE = 80
+_STORE_ASSET_CDN_BASE = "https://shared.fastly.steamstatic.com/store_item_assets/"
 _FEATURED_CATEGORIES = ("top_sellers", "new_releases", "specials")
 
-# 礼物在 Steam 库存中属于 app 753、context 1，详情里带有 sendgift 链接。
-_GIFT_ID_RE = re.compile(r"(?:/checkout/sendgift/|gift_id=)(\d+)", re.IGNORECASE)
-_GIFT_NAME_PREFIX_RE = re.compile(r"^\s*(?:Gift|礼物)\s*[:：]\s*", re.IGNORECASE)
-_INVENTORY_ICON_BASE = "https://steamcommunity-a.akamaihd.net/economy/image/"
-_MAX_INVENTORY_PAGES = 20
+_STORE_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?store\.steampowered\.com/(app|sub|bundle)/(\d+)",
+    re.IGNORECASE,
+)
+_STORE_PREFIX_RE = re.compile(
+    r"^\s*(app|sub|package|bundle)\s*[:/\s]+\s*(\d+)\s*$",
+    re.IGNORECASE,
+)
+
+_COUNTRY_CURRENCY_MAP: dict[str, str] = {
+    "CN": "CNY",
+    "US": "USD",
+    "GB": "GBP",
+    "UK": "GBP",
+    "DE": "EUR",
+    "FR": "EUR",
+    "IT": "EUR",
+    "ES": "EUR",
+    "NL": "EUR",
+    "JP": "JPY",
+    "HK": "HKD",
+    "TW": "TWD",
+    "KR": "KRW",
+    "CA": "CAD",
+    "AU": "AUD",
+    "NZ": "NZD",
+    "SG": "SGD",
+    "MY": "MYR",
+    "TH": "THB",
+    "ID": "IDR",
+    "PH": "PHP",
+    "VN": "VND",
+    "IN": "INR",
+    "RU": "RUB",
+    "UA": "UAH",
+    "BR": "BRL",
+    "MX": "MXN",
+    "PL": "PLN",
+    "CH": "CHF",
+    "NO": "NOK",
+    "TR": "TRY",
+}
 
 # 目标服务账号好友页：Steam 社区页面直接输出好友块，data-steamid 是稳定的好友标识。
 _FRIEND_PAGE_URL = f"{STEAM_COMMUNITY_BASE}/profiles/{{steam_id}}/friends/"
@@ -75,44 +116,6 @@ _FRIEND_AVATAR_RE = re.compile(r'<img\b[^>]*\bsrc="([^"]+)"', re.IGNORECASE)
 # 服务账号好友操作：Steam 社区页面使用的内部 AJAX 接口（非官方 Web API）。
 _ADD_FRIEND_ACTION_URL = f"{STEAM_COMMUNITY_BASE}/actions/AddFriendAjax"
 _REMOVE_FRIEND_ACTION_URL = f"{STEAM_COMMUNITY_BASE}/actions/RemoveFriendAjax"
-
-# 判断赠送结果时使用的页面标记（Steam 会按账号语言返回不同文案）。
-_GIFT_SUCCESS_MARKERS = ("sendgiftsuccess", "gift has been sent", "礼物已送出", "礼物已经送出")
-_GIFT_FAILURE_MARKERS = (
-    "there was a problem",
-    "an error has occurred",
-    "unable to send",
-    "cannot send",
-    "could not send",
-    "无法赠送",
-    "无法发送",
-    "礼物发送失败",
-)
-# Steam 对好友时长有限制时页面没有稳定的错误码，只能按文案做尽力而为的识别。
-# 命中后订单保持 paid，便于人工重试或后续接入自动退款。
-_GIFT_FRIEND_DURATION_PHRASES = (
-    "friends for at least",
-    "friend list for at least",
-    "on your friends list for",
-    "have been friends for",
-    "30 days before sending",
-    "friends for 30",
-    "成为好友满",
-    "好友满30",
-    "好友满 30",
-    "好友已满30",
-    "好友已满 30",
-)
-# 这些文案单独出现可能是页面上的其它说明，需要附近同时出现 friend/好友 才认定。
-_GIFT_FRIEND_DURATION_MARKERS = (
-    "at least 30 days",
-    "thirty (30) days",
-    "30天",
-    "30 天",
-    "三十天",
-    "一个月",
-    "1个月",
-)
 
 
 class SteamServiceError(AppError):
@@ -139,13 +142,6 @@ class SteamServiceError(AppError):
 
 def steam_api_configured() -> bool:
     return bool(STEAM_API_KEY)
-
-
-def _build_url(url: str, params: dict[str, object] | None = None) -> str:
-    if not params:
-        return url
-    query = urlencode({key: value for key, value in params.items() if value is not None})
-    return f"{url}?{query}" if query else url
 
 
 def _extract_cookie_jar(opener: object) -> CookieJar | None:
@@ -315,34 +311,6 @@ def fetch_player_summaries(
         for player in players or []:
             if isinstance(player, dict) and player.get("steamid"):
                 result[str(player["steamid"])] = player
-    return result
-
-
-def fetch_steam_friends(steam_id: str) -> list[dict]:
-    """读取好友列表并补齐玩家资料，返回可直接入库的结构。"""
-
-    friends = fetch_friends(steam_id)
-    summaries = fetch_player_summaries([friend["steam_id"] for friend in friends])
-
-    result: list[dict] = []
-    for friend in friends:
-        summary = summaries.get(friend["steam_id"], {})
-        avatar = (
-            summary.get("avatarfull")
-            or summary.get("avatarmedium")
-            or summary.get("avatar")
-        )
-        result.append(
-            {
-                **friend,
-                "personaname": summary.get("personaname") or None,
-                "profile_url": summary.get("profileurl") or None,
-                "avatar_url": avatar or None,
-                "persona_state": summary.get("personastate"),
-                "game_id": str(summary["gameid"]) if summary.get("gameid") else None,
-                "game_name": summary.get("gameextrainfo") or None,
-            }
-        )
     return result
 
 
@@ -539,6 +507,17 @@ def fetch_game_details(app_id: int) -> dict:
             {"package_id": package_id, "final_cents": None, "currency": currency}
         )
 
+    dlc_ids: list[int] = []
+    seen_dlc: set[int] = set()
+    for raw_dlc in data.get("dlc") or []:
+        dlc_id = _as_int(raw_dlc)
+        if dlc_id is not None and dlc_id > 0 and dlc_id not in seen_dlc:
+            seen_dlc.add(dlc_id)
+            dlc_ids.append(dlc_id)
+
+    fullgame = data.get("fullgame") if isinstance(data.get("fullgame"), dict) else {}
+    fullgame_app_id = _as_int(fullgame.get("appid"))
+
     return {
         "app_id": app_id,
         "name": str(data.get("name") or "").strip() or f"App {app_id}",
@@ -551,7 +530,729 @@ def fetch_game_details(app_id: int) -> dict:
         "release_date": release_date.get("date") or None,
         "price": price,
         "packages": packages,
+        "dlc": dlc_ids,
+        "fullgame_app_id": fullgame_app_id,
     }
+
+
+def parse_store_input(raw: str) -> tuple[str, int] | None:
+    """解析用户输入的 Steam 商店链接或显式标识，普通搜索词返回 None。"""
+
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    match = _STORE_URL_RE.search(text)
+    if match is None:
+        match = _STORE_PREFIX_RE.match(text)
+    if match is None:
+        return None
+    kind = match.group(1).lower()
+    entity_id = _as_int(match.group(2))
+    if entity_id is None or entity_id <= 0:
+        return None
+    if kind in ("sub", "package"):
+        return ("package", entity_id)
+    if kind == "bundle":
+        return ("bundle", entity_id)
+    return ("app", entity_id)
+
+
+def _infer_browse_currency(formatted: object = None) -> str:
+    country = (STEAM_STORE_COUNTRY or "CN").strip().upper()
+    if country in _COUNTRY_CURRENCY_MAP:
+        return _COUNTRY_CURRENCY_MAP[country]
+    text = str(formatted or "").strip()
+    if "HK$" in text:
+        return "HKD"
+    if "NT$" in text:
+        return "TWD"
+    if "€" in text:
+        return "EUR"
+    if "£" in text:
+        return "GBP"
+    if "¥" in text or "￥" in text:
+        return "CNY"
+    if "$" in text:
+        return "USD"
+    return "CNY"
+
+
+def _browse_item_image_url(item: dict) -> str | None:
+    assets = item.get("assets") if isinstance(item.get("assets"), dict) else {}
+    fmt = str(assets.get("asset_url_format") or "").strip()
+    if fmt:
+        if not fmt.startswith(("http://", "https://")):
+            fmt = f"{_STORE_ASSET_CDN_BASE}{fmt.lstrip('/')}"
+        for key in ("header", "main_capsule", "small_capsule", "library_capsule", "capsule"):
+            filename = str(assets.get(key) or "").strip()
+            if filename:
+                return fmt.replace("${FILENAME}", filename)
+    app_id = _as_int(item.get("appid"))
+    if app_id is not None and app_id > 0:
+        return f"{_STORE_ASSET_CDN_BASE}steam/apps/{app_id}/header.jpg"
+    return None
+
+
+def _browse_purchase_option_price(po: dict) -> dict | None:
+    if not isinstance(po, dict):
+        return None
+    final_cents = _as_int(po.get("final_price_in_cents"))
+    if final_cents is None:
+        return None
+    original_cents = _as_int(po.get("original_price_in_cents"))
+    before_bundle_cents = _as_int(po.get("price_before_bundle_discount"))
+    initial_cents = (
+        original_cents if original_cents is not None else before_bundle_cents
+    )
+    if initial_cents is None:
+        initial_cents = final_cents
+    final_formatted = po.get("formatted_final_price")
+    initial_formatted = (
+        po.get("formatted_original_price")
+        or po.get("formatted_price_before_bundle_discount")
+    )
+    discount = _as_int(po.get("combined_discount_pct"))
+    if discount is None:
+        discount = _as_int(po.get("discount_pct"))
+    if discount is None:
+        discount = _as_int(po.get("bundle_discount_pct"))
+    return _normalize_price(
+        currency=_infer_browse_currency(final_formatted),
+        initial=initial_cents,
+        final=final_cents,
+        discount=discount,
+        initial_formatted=initial_formatted,
+        final_formatted=final_formatted,
+    )
+
+
+def _extract_browse_included_items(item: dict) -> list[dict]:
+    raw_included = item.get("included_items")
+    entries: list[dict] = []
+    if isinstance(raw_included, dict):
+        for bucket_key in ("included_apps", "included_packages"):
+            bucket = raw_included.get(bucket_key)
+            if isinstance(bucket, list):
+                entries.extend(x for x in bucket if isinstance(x, dict))
+    elif isinstance(raw_included, list):
+        entries.extend(x for x in raw_included if isinstance(x, dict))
+
+    result: list[dict] = []
+    seen: set[tuple[int | None, int | None, str]] = set()
+    for entry in entries:
+        app_id = _as_int(entry.get("appid"))
+        package_id = _as_int(entry.get("packageid"))
+        name = str(entry.get("name") or "").strip()
+        if not name:
+            if app_id:
+                name = f"App {app_id}"
+            elif package_id:
+                name = f"Package {package_id}"
+            else:
+                continue
+        dedupe_key = (app_id, package_id, name)
+        if dedupe_key in seen:
+            continue
+        seen.add(dedupe_key)
+        result.append(
+            {
+                "app_id": app_id,
+                "package_id": package_id,
+                "name": name,
+            }
+        )
+    return result
+
+
+def fetch_store_browse_items(
+    ids: list[dict[str, int]],
+    *,
+    include_basic_info: bool = True,
+    include_assets: bool = True,
+    include_all_purchase_options: bool = True,
+    include_included_items: bool = False,
+    include_release: bool = False,
+    included_data_request: dict[str, object] | None = None,
+) -> list[dict]:
+    """调用 ``IStoreBrowseService/GetItems/v1/`` 批量获取商店条目与全部购买项。"""
+
+    if not ids:
+        return []
+
+    data_request: dict[str, object] = {
+        "include_basic_info": include_basic_info,
+        "include_assets": include_assets,
+        "include_all_purchase_options": include_all_purchase_options,
+        "include_included_items": include_included_items,
+        "include_release": include_release,
+    }
+    if included_data_request:
+        data_request["included_data_request"] = included_data_request
+
+    items: list[dict] = []
+    for index in range(0, len(ids), _STORE_BROWSE_BATCH_SIZE):
+        chunk = ids[index : index + _STORE_BROWSE_BATCH_SIZE]
+        input_payload = {
+            "ids": chunk,
+            "context": {
+                "language": STEAM_STORE_LANGUAGE,
+                "country_code": STEAM_STORE_COUNTRY,
+                "steam_realm": 1,
+            },
+            "data_request": data_request,
+        }
+        payload = _get_json(
+            _STORE_BROWSE_GET_ITEMS_URL,
+            {
+                "input_json": json.dumps(
+                    input_payload, ensure_ascii=False, separators=(",", ":")
+                )
+            },
+        )
+        if not isinstance(payload, dict):
+            raise SteamServiceError(
+                "Steam returned an invalid store browse response", status_code=502
+            )
+        response = payload.get("response")
+        store_items = (
+            response.get("store_items") if isinstance(response, dict) else None
+        )
+        if isinstance(store_items, list):
+            items.extend(entry for entry in store_items if isinstance(entry, dict))
+    return items
+
+
+def _pick_default_option_key(
+    editions: list[dict], bundles: list[dict], dlcs: list[dict]
+) -> str | None:
+    for group in (editions, bundles, dlcs):
+        for option in group:
+            if option.get("is_giftable"):
+                return str(option["option_key"])
+    for group in (editions, bundles, dlcs):
+        if group:
+            return str(group[0]["option_key"])
+    return None
+
+
+def _build_bundle_option_from_po(
+    po: dict,
+    *,
+    parent_app_id: int | None,
+    fallback_name: str,
+    image_url: str | None,
+    included_items: list[dict] | None = None,
+) -> dict | None:
+    bundle_id = _as_int(po.get("bundleid"))
+    if bundle_id is None or bundle_id <= 0:
+        return None
+    price = _browse_purchase_option_price(po)
+    final_cents = (price or {}).get("final_cents")
+    if price is None or final_cents is None or final_cents <= 0:
+        return None
+    must_as_set = bool(po.get("must_purchase_as_set"))
+    bundle_type = "must_purchase_together" if must_as_set else "complete_the_set"
+    option_kind = "bundle_mpt" if must_as_set else "bundle_cts"
+    name = str(po.get("purchase_option_name") or fallback_name).strip() or f"Bundle {bundle_id}"
+    return {
+        "option_key": f"bundle:{bundle_id}",
+        "item_type": "bundle",
+        "option_kind": option_kind,
+        "package_id": None,
+        "bundle_id": bundle_id,
+        "target_app_id": None,
+        "parent_app_id": parent_app_id,
+        "name": name,
+        "image_url": image_url,
+        "price": price,
+        "is_giftable": bool(po.get("user_can_purchase_as_gift", True)),
+        "requires_base_game": False,
+        "requires_recipient_quote": True,
+        "bundle_type": bundle_type,
+        "bundle_discount_pct": _as_int(po.get("bundle_discount_pct")),
+        "included_items": list(included_items or []),
+    }
+
+
+def fetch_store_page_options(app_id: int) -> dict:
+    """聚合 Steam 商店单页全部可购项（游戏版本 / 捆绑包 / 页内 DLC）。"""
+
+    if app_id <= 0:
+        raise SteamServiceError("Invalid app_id", status_code=400, code="invalid_app_id")
+
+    browse_error: SteamServiceError | None = None
+    browse_items: list[dict] = []
+    details: dict | None = None
+
+    def _load_browse() -> list[dict]:
+        return fetch_store_browse_items(
+            [{"appid": app_id}],
+            include_basic_info=True,
+            include_assets=True,
+            include_all_purchase_options=True,
+            include_included_items=True,
+            include_release=True,
+        )
+
+    def _load_details() -> dict | None:
+        from app import steam_store_cache
+
+        try:
+            return steam_store_cache.get_game_details(app_id)
+        except SteamServiceError:
+            return None
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        browse_future = pool.submit(_load_browse)
+        details_future = pool.submit(_load_details)
+        try:
+            browse_items = browse_future.result()
+        except SteamServiceError as exc:
+            browse_error = exc
+        details = details_future.result()
+
+    main_item = next(
+        (item for item in browse_items if _as_int(item.get("appid")) == app_id),
+        browse_items[0] if browse_items else None,
+    )
+    if main_item is None and details is None:
+        if browse_error is not None:
+            raise browse_error
+        raise SteamServiceError(
+            "Steam game details are not available for this app",
+            status_code=404,
+            code="app_unavailable",
+        )
+    if main_item is not None and not main_item.get("name") and not main_item.get("purchase_options") and details is None:
+        raise SteamServiceError(
+            "Steam game details are not available for this app",
+            status_code=404,
+            code="app_unavailable",
+        )
+
+    main_name = (
+        str((main_item or {}).get("name") or (details or {}).get("name") or "").strip()
+        or f"App {app_id}"
+    )
+    main_header_image = (
+        (details or {}).get("header_image")
+        or (_browse_item_image_url(main_item) if main_item else None)
+    )
+    basic_info = (
+        main_item.get("basic_info")
+        if main_item and isinstance(main_item.get("basic_info"), dict)
+        else {}
+    )
+    short_description = (
+        (details or {}).get("short_description")
+        or basic_info.get("short_description")
+        or None
+    )
+
+    is_direct_dlc = (
+        (_as_int((main_item or {}).get("type")) == 4)
+        or ((details or {}).get("type") == "dlc")
+    )
+    direct_parent_app_id = (
+        (details or {}).get("fullgame_app_id") if is_direct_dlc else app_id
+    )
+
+    editions: list[dict] = []
+    bundles: list[dict] = []
+    edition_package_ids: set[int] = set()
+    seen_bundle_ids: set[int] = set()
+    bundle_ids_to_fetch: list[int] = []
+
+    raw_purchase_options = (
+        main_item.get("purchase_options") if main_item else None
+    ) or []
+    if not raw_purchase_options and main_item and isinstance(main_item.get("best_purchase_option"), dict):
+        raw_purchase_options = [main_item["best_purchase_option"]]
+
+    for po in raw_purchase_options:
+        if not isinstance(po, dict):
+            continue
+        pkg_id = _as_int(po.get("packageid"))
+        bnd_id = _as_int(po.get("bundleid"))
+        if pkg_id is not None and pkg_id > 0:
+            if pkg_id in edition_package_ids:
+                continue
+            price = _browse_purchase_option_price(po)
+            final_cents = (price or {}).get("final_cents")
+            if price is None or final_cents is None or final_cents <= 0:
+                continue
+            edition_package_ids.add(pkg_id)
+            option_name = str(po.get("purchase_option_name") or main_name).strip() or main_name
+            editions.append(
+                {
+                    "option_key": f"package:{pkg_id}",
+                    "item_type": "package",
+                    "option_kind": "dlc" if is_direct_dlc else "game_edition",
+                    "package_id": pkg_id,
+                    "bundle_id": None,
+                    "target_app_id": app_id,
+                    "parent_app_id": direct_parent_app_id,
+                    "name": option_name,
+                    "image_url": main_header_image,
+                    "price": price,
+                    "is_giftable": bool(po.get("user_can_purchase_as_gift", True)),
+                    "requires_base_game": is_direct_dlc,
+                    "requires_recipient_quote": False,
+                    "bundle_type": None,
+                    "bundle_discount_pct": None,
+                    "included_items": [],
+                }
+            )
+        elif bnd_id is not None and bnd_id > 0:
+            if bnd_id in seen_bundle_ids:
+                continue
+            bundle_option = _build_bundle_option_from_po(
+                po,
+                parent_app_id=app_id,
+                fallback_name=main_name,
+                image_url=main_header_image,
+            )
+            if bundle_option is not None:
+                seen_bundle_ids.add(bnd_id)
+                bundle_ids_to_fetch.append(bnd_id)
+                bundles.append(bundle_option)
+
+    # 若 IStoreBrowseService 未返回选项但 appdetails 有价格与 package，则做兜底回退。
+    if not editions and not bundles and details and not details.get("is_free") and details.get("price"):
+        fallback_pkgs = details.get("packages") or []
+        if fallback_pkgs:
+            pkg_id = _as_int(fallback_pkgs[0].get("package_id"))
+            if pkg_id is not None and pkg_id > 0:
+                edition_package_ids.add(pkg_id)
+                editions.append(
+                    {
+                        "option_key": f"package:{pkg_id}",
+                        "item_type": "package",
+                        "option_kind": "dlc" if is_direct_dlc else "game_edition",
+                        "package_id": pkg_id,
+                        "bundle_id": None,
+                        "target_app_id": app_id,
+                        "parent_app_id": direct_parent_app_id,
+                        "name": main_name,
+                        "image_url": main_header_image,
+                        "price": details["price"],
+                        "is_giftable": True,
+                        "requires_base_game": is_direct_dlc,
+                        "requires_recipient_quote": False,
+                        "bundle_type": None,
+                        "bundle_discount_pct": None,
+                        "included_items": [],
+                    }
+                )
+
+    dlc_ids = list((details or {}).get("dlc") or [])
+    dlc_browse_items: list[dict] = []
+    bundle_browse_items: list[dict] = []
+
+    if dlc_ids or bundle_ids_to_fetch:
+        def _load_dlcs() -> list[dict]:
+            if not dlc_ids:
+                return []
+            try:
+                return fetch_store_browse_items(
+                    [{"appid": d} for d in dlc_ids],
+                    include_basic_info=True,
+                    include_assets=True,
+                    include_all_purchase_options=True,
+                    include_included_items=False,
+                    include_release=False,
+                )
+            except SteamServiceError:
+                return []
+
+        def _load_bundles() -> list[dict]:
+            if not bundle_ids_to_fetch:
+                return []
+            try:
+                return fetch_store_browse_items(
+                    [{"bundleid": b} for b in bundle_ids_to_fetch],
+                    include_basic_info=True,
+                    include_assets=True,
+                    include_all_purchase_options=True,
+                    include_included_items=True,
+                    include_release=False,
+                    included_data_request={"include_basic_info": True},
+                )
+            except SteamServiceError:
+                return []
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            dlc_future = pool.submit(_load_dlcs)
+            bundle_future = pool.submit(_load_bundles)
+            dlc_browse_items = dlc_future.result()
+            bundle_browse_items = bundle_future.result()
+
+    if bundle_browse_items:
+        bundle_map: dict[int, dict] = {}
+        for item in bundle_browse_items:
+            bid = _as_int(item.get("id")) or _as_int(item.get("bundleid"))
+            if bid is not None and bid > 0:
+                bundle_map[bid] = item
+        for bundle_option in bundles:
+            bid = bundle_option.get("bundle_id")
+            detail_item = bundle_map.get(bid) if bid is not None else None
+            if detail_item is not None:
+                bundle_option["included_items"] = _extract_browse_included_items(detail_item)
+                bundle_img = _browse_item_image_url(detail_item)
+                if bundle_img:
+                    bundle_option["image_url"] = bundle_img
+
+    dlc_by_id: dict[int, dict] = {}
+    for item in dlc_browse_items:
+        did = _as_int(item.get("appid")) or _as_int(item.get("id"))
+        if did is not None and did > 0:
+            dlc_by_id[did] = item
+
+    dlcs: list[dict] = []
+    seen_dlc_package_ids: set[int] = set()
+    ordered_dlc_ids = [d for d in dlc_ids if d in dlc_by_id] + [
+        d for d in dlc_by_id if d not in dlc_ids
+    ]
+    for dlc_appid in ordered_dlc_ids:
+        dlc_item = dlc_by_id[dlc_appid]
+        if dlc_item.get("is_free") is True:
+            continue
+        candidates: list[dict] = []
+        best_po = dlc_item.get("best_purchase_option")
+        if isinstance(best_po, dict):
+            candidates.append(best_po)
+        for po in dlc_item.get("purchase_options") or []:
+            if isinstance(po, dict):
+                candidates.append(po)
+
+        chosen_po: dict | None = None
+        chosen_pkg_id: int | None = None
+        chosen_price: dict | None = None
+        for po in candidates:
+            pkg_id = _as_int(po.get("packageid"))
+            if pkg_id is None or pkg_id <= 0:
+                continue
+            # 排除已在主游戏版本中出现过的 packageid（如主游戏豪华版/Dark Arisen 版）。
+            if pkg_id in edition_package_ids or pkg_id in seen_dlc_package_ids:
+                continue
+            price = _browse_purchase_option_price(po)
+            final_cents = (price or {}).get("final_cents")
+            if price is None or final_cents is None or final_cents <= 0:
+                continue
+            chosen_po = po
+            chosen_pkg_id = pkg_id
+            chosen_price = price
+            break
+
+        if chosen_po is None or chosen_pkg_id is None or chosen_price is None:
+            continue
+        seen_dlc_package_ids.add(chosen_pkg_id)
+        dlc_name = (
+            str(
+                dlc_item.get("name")
+                or chosen_po.get("purchase_option_name")
+                or f"DLC {dlc_appid}"
+            ).strip()
+        )
+        dlcs.append(
+            {
+                "option_key": f"package:{chosen_pkg_id}",
+                "item_type": "package",
+                "option_kind": "dlc",
+                "package_id": chosen_pkg_id,
+                "bundle_id": None,
+                "target_app_id": dlc_appid,
+                "parent_app_id": app_id,
+                "name": dlc_name,
+                "image_url": _browse_item_image_url(dlc_item),
+                "price": chosen_price,
+                "is_giftable": bool(chosen_po.get("user_can_purchase_as_gift", True)),
+                "requires_base_game": True,
+                "requires_recipient_quote": False,
+                "bundle_type": None,
+                "bundle_discount_pct": None,
+                "included_items": [],
+            }
+        )
+
+    total_options = len(editions) + len(bundles) + len(dlcs)
+    default_option_key = _pick_default_option_key(editions, bundles, dlcs)
+    return {
+        "app_id": app_id,
+        "name": main_name,
+        "header_image": main_header_image,
+        "short_description": short_description,
+        "store_url": f"{STEAM_STORE_BASE}/app/{app_id}/",
+        "is_multi_option": total_options > 1,
+        "default_option_key": default_option_key,
+        "preselected_option_key": None,
+        "groups": {
+            "editions": editions,
+            "bundles": bundles,
+            "dlcs": dlcs,
+        },
+    }
+
+
+def fetch_store_entity_options(entity_type: str, entity_id: int) -> dict:
+    """按解析后的实体类型（app / package / bundle）返回商店可购项目录。"""
+
+    if entity_id <= 0:
+        raise SteamServiceError(
+            "Invalid Steam store link or item identifier",
+            status_code=400,
+            code="invalid_store_input",
+        )
+
+    if entity_type == "app":
+        return fetch_store_page_options(entity_id)
+
+    if entity_type == "package":
+        items = fetch_store_browse_items(
+            [{"packageid": entity_id}],
+            include_basic_info=True,
+            include_assets=True,
+            include_all_purchase_options=True,
+            include_included_items=True,
+            included_data_request={"include_basic_info": True},
+        )
+        item = items[0] if items else None
+        if not isinstance(item, dict) or not item.get("name"):
+            raise SteamServiceError(
+                "Steam package details are not available",
+                status_code=404,
+                code="package_unavailable",
+            )
+        included = _extract_browse_included_items(item)
+        first_app_id = next(
+            (entry["app_id"] for entry in included if entry.get("app_id")),
+            0,
+        )
+        po = item.get("best_purchase_option") if isinstance(item.get("best_purchase_option"), dict) else None
+        if po is None:
+            for candidate in item.get("purchase_options") or []:
+                if isinstance(candidate, dict) and _as_int(candidate.get("packageid")) == entity_id:
+                    po = candidate
+                    break
+        if po is None and (item.get("purchase_options") or []):
+            first_po = item["purchase_options"][0]
+            if isinstance(first_po, dict):
+                po = first_po
+        price = _browse_purchase_option_price(po) if po else None
+        name = str(item.get("name") or f"Package {entity_id}").strip()
+        image_url = _browse_item_image_url(item)
+        if not image_url and first_app_id:
+            image_url = f"{_STORE_ASSET_CDN_BASE}steam/apps/{first_app_id}/header.jpg"
+        option_key = f"package:{entity_id}"
+        editions: list[dict] = []
+        if price is not None and (price.get("final_cents") or 0) > 0:
+            editions.append(
+                {
+                    "option_key": option_key,
+                    "item_type": "package",
+                    "option_kind": "package",
+                    "package_id": entity_id,
+                    "bundle_id": None,
+                    "target_app_id": first_app_id or None,
+                    "parent_app_id": first_app_id or None,
+                    "name": str((po or {}).get("purchase_option_name") or name).strip(),
+                    "image_url": image_url,
+                    "price": price,
+                    "is_giftable": bool((po or {}).get("user_can_purchase_as_gift", True)),
+                    "requires_base_game": False,
+                    "requires_recipient_quote": False,
+                    "bundle_type": None,
+                    "bundle_discount_pct": None,
+                    "included_items": included,
+                }
+            )
+        return {
+            "app_id": first_app_id,
+            "name": name,
+            "header_image": image_url,
+            "short_description": None,
+            "store_url": f"{STEAM_STORE_BASE}/sub/{entity_id}/",
+            "is_multi_option": False,
+            "default_option_key": option_key if editions else None,
+            "preselected_option_key": option_key if editions else None,
+            "groups": {
+                "editions": editions,
+                "bundles": [],
+                "dlcs": [],
+            },
+        }
+
+    if entity_type == "bundle":
+        items = fetch_store_browse_items(
+            [{"bundleid": entity_id}],
+            include_basic_info=True,
+            include_assets=True,
+            include_all_purchase_options=True,
+            include_included_items=True,
+            included_data_request={"include_basic_info": True},
+        )
+        item = items[0] if items else None
+        if not isinstance(item, dict) or not item.get("name"):
+            raise SteamServiceError(
+                "Steam bundle details are not available",
+                status_code=404,
+                code="bundle_unavailable",
+            )
+        included = _extract_browse_included_items(item)
+        first_app_id = next(
+            (entry["app_id"] for entry in included if entry.get("app_id")),
+            0,
+        )
+        po = item.get("best_purchase_option") if isinstance(item.get("best_purchase_option"), dict) else None
+        if po is None:
+            for candidate in item.get("purchase_options") or []:
+                if isinstance(candidate, dict) and _as_int(candidate.get("bundleid")) == entity_id:
+                    po = candidate
+                    break
+        if po is None and (item.get("purchase_options") or []):
+            first_po = item["purchase_options"][0]
+            if isinstance(first_po, dict):
+                po = first_po
+        if po is not None and _as_int(po.get("bundleid")) is None:
+            po = {**po, "bundleid": entity_id}
+        name = str(item.get("name") or f"Bundle {entity_id}").strip()
+        image_url = _browse_item_image_url(item)
+        if not image_url and first_app_id:
+            image_url = f"{_STORE_ASSET_CDN_BASE}steam/apps/{first_app_id}/header.jpg"
+        bundle_option = (
+            _build_bundle_option_from_po(
+                po,
+                parent_app_id=first_app_id or None,
+                fallback_name=name,
+                image_url=image_url,
+                included_items=included,
+            )
+            if po is not None
+            else None
+        )
+        option_key = f"bundle:{entity_id}"
+        bundles = [bundle_option] if bundle_option is not None else []
+        return {
+            "app_id": first_app_id,
+            "name": name,
+            "header_image": image_url,
+            "short_description": None,
+            "store_url": f"{STEAM_STORE_BASE}/bundle/{entity_id}/",
+            "is_multi_option": False,
+            "default_option_key": option_key if bundles else None,
+            "preselected_option_key": option_key if bundles else None,
+            "groups": {
+                "editions": [],
+                "bundles": bundles,
+                "dlcs": [],
+            },
+        }
+
+    raise SteamServiceError(
+        "Invalid Steam store link or item identifier",
+        status_code=400,
+        code="invalid_store_input",
+    )
 
 
 def _json_cookie_pairs(payload: object) -> dict[str, str]:
@@ -983,132 +1684,6 @@ def cancel_sent_friend_request(
         raise
 
 
-def _mentions_gift_friend_duration_restriction(text: str) -> bool:
-    """尽力识别 Steam 的「好友时长不足」文案，避免把普通失败误判成成功。"""
-
-    lowered = text.lower()
-    if any(phrase in lowered for phrase in _GIFT_FRIEND_DURATION_PHRASES):
-        return True
-    for marker in _GIFT_FRIEND_DURATION_MARKERS:
-        start = 0
-        while (index := lowered.find(marker, start)) != -1:
-            window = lowered[max(0, index - 200) : index + len(marker) + 200]
-            if "friend" in window or "好友" in window:
-                return True
-            start = index + len(marker)
-    return False
-
-
-def _extract_gift_id(description: dict) -> str | None:
-    # 不同版本的库存接口把赠送链接放在 actions / owner_actions 中，
-    # 直接在整个描述里搜索最稳妥。
-    try:
-        serialized = json.dumps(description, ensure_ascii=False)
-    except (TypeError, ValueError):
-        return None
-    match = _GIFT_ID_RE.search(serialized)
-    return match.group(1) if match else None
-
-
-def _clean_gift_name(name: object) -> str | None:
-    if not isinstance(name, str) or not name.strip():
-        return None
-    return _GIFT_NAME_PREFIX_RE.sub("", name).strip() or None
-
-
-def _inventory_icon_url(icon: object) -> str | None:
-    if not isinstance(icon, str) or not icon:
-        return None
-    if icon.startswith(("http://", "https://")):
-        return icon
-    return f"{_INVENTORY_ICON_BASE}{icon}"
-
-
-def _normalize_inventory(payload: object) -> tuple[list[dict], list[dict], bool, str | None]:
-    if not isinstance(payload, dict):
-        raise SteamServiceError("Steam returned an invalid inventory response", status_code=502)
-
-    success = payload.get("success")
-    if success is False or success == 0:
-        raise SteamServiceError(
-            "Steam inventory is not accessible; it may be private",
-            status_code=403,
-        )
-
-    assets = payload.get("assets") or []
-    descriptions = payload.get("descriptions") or []
-    if not isinstance(assets, list) or not isinstance(descriptions, list):
-        raise SteamServiceError("Steam returned an invalid inventory response", status_code=502)
-
-    last_assetid = payload.get("last_assetid")
-    more_items = bool(payload.get("more_items"))
-    return assets, descriptions, more_items, str(last_assetid) if last_assetid else None
-
-
-def fetch_gift_inventory(
-    steam_id: str,
-    *,
-    cookie_jar: CookieJar | None = None,
-) -> list[dict]:
-    """读取 Steam 账号库存中未拆开的游戏礼物。
-
-    传入 ``cookie_jar`` 时附带该服务账号的域名作用域会话，可读取私密库存。
-    """
-
-    url = _INVENTORY_URL.format(steam_id=steam_id)
-    params: dict[str, object] = {"l": STEAM_STORE_LANGUAGE, "count": 2000}
-    gifts: list[dict] = []
-    seen_gift_ids: set[str] = set()
-
-    for _ in range(_MAX_INVENTORY_PAGES):
-        try:
-            payload = _get_json(url, params, cookie_jar=cookie_jar)
-        except SteamServiceError as exc:
-            if exc.upstream_status in (401, 403):
-                raise SteamServiceError(
-                    "Steam inventory is not accessible; it may be private",
-                    status_code=403,
-                    upstream_status=exc.upstream_status,
-                ) from exc
-            raise
-
-        assets, descriptions, more_items, last_assetid = _normalize_inventory(payload)
-        description_map = {
-            f"{description.get('appid')}_{description.get('classid')}_{description.get('instanceid')}": description
-            for description in descriptions
-            if isinstance(description, dict)
-        }
-
-        for asset in assets:
-            if not isinstance(asset, dict):
-                continue
-            key = f"{asset.get('appid')}_{asset.get('classid')}_{asset.get('instanceid')}"
-            description = description_map.get(key)
-            if not description:
-                continue
-            gift_id = _extract_gift_id(description)
-            if not gift_id or gift_id in seen_gift_ids:
-                continue
-            seen_gift_ids.add(gift_id)
-
-            market_fee_app = description.get("market_fee_app")
-            app_id = int(market_fee_app) if str(market_fee_app).isdigit() else 0
-            gifts.append(
-                {
-                    "gift_id": gift_id,
-                    "app_id": app_id if app_id > 0 else None,
-                    "game_name": _clean_gift_name(description.get("market_name") or description.get("name")),
-                    "icon_url": _inventory_icon_url(description.get("icon_url")),
-                }
-            )
-
-        if not more_items or not last_assetid:
-            break
-        params["start_assetid"] = last_assetid
-
-    return gifts
-
-
 _STORE_CURRENCY_SYMBOLS = {
     "¥": "CNY",
     "￥": "CNY",
@@ -1248,137 +1823,59 @@ def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
     return jar
 
 
-def _send_gift_with_session(
-    gift_id: str,
-    recipient_steam_id: str,
-    recipient_name: str | None,
-    message: str | None,
-    signature: str | None,
-    *,
-    session_id: str,
-    login_secure: str,
-    session_hint: str,
-    cookie_jar: CookieJar | None = None,
-) -> None:
-    form = {
-        "GiftRecipient": recipient_steam_id,
-        "GiftRecipientName": recipient_name or "",
-        "GiftRecipientEmail": "",
-        "GiftMessage": message or "",
-        "GiftSignature": signature or "",
-        "GiftSentiment": "0",
-        "sessionid": session_id,
-    }
-    request = Request(
-        f"{STEAM_STORE_BASE}/checkout/sendgift/{gift_id}",
-        data=urlencode(form, encoding="utf-8").encode("utf-8"),
-        headers={
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Origin": STEAM_STORE_BASE,
-            "Referer": f"{STEAM_STORE_BASE}/",
-            "User-Agent": _BROWSER_USER_AGENT,
-        },
-        method="POST",
-    )
+# --- 自动购买（现代 Steam 购物车 IAccountCartService + 直发礼物结账） ---
+# Steam 已下线旧版 /api/getcart/ 与库存礼物副本流程；现行直发礼物流使用：
+#   1. POST IAccountCartService/DeleteCart/v1/        清空服务账号购物车（1 次调用）
+#   2. POST IAccountCartService/AddItemsToCart/v1/    加购并绑定收礼人（响应直接带实时价格）
+#   3. POST checkout.steampowered.com/checkout/inittransaction  初始化钱包直发礼物交易
+#   4. GET  checkout.steampowered.com/checkout/getfinalprice/   复核最终实扣金额与可支付状态
+#   5. POST checkout.steampowered.com/checkout/finalizetransaction  完成钱包扣款并直接送出礼物
+#   6. GET  store.steampowered.com/api/gettransactionstatus/    校验交易状态（审计）
+# 调用方必须把提交后无法确认的失败视为「未完成」，保留订单与预扣，绝不自动重复扣款。
 
-    jar = (
-        cookie_jar
-        if cookie_jar is not None
-        else _store_cookie_jar(session_id, login_secure)
-    )
-    try:
-        raw_body, final_url = _request(
-            request,
-            timeout=STEAM_HTTP_TIMEOUT_SECONDS,
-            cookie_jar=jar,
-        )
-        body = raw_body.decode("utf-8", errors="replace")
-    except SteamServiceError as exc:
-        if exc.upstream_status in (401, 403):
-            raise SteamServiceError(
-                f"Steam store session is invalid or expired; update {session_hint}",
-                status_code=502,
-                upstream_status=exc.upstream_status,
-            ) from exc
-        if exc.upstream_status is not None:
-            raise SteamServiceError(
-                f"Steam gift request failed with HTTP {exc.upstream_status}",
-                status_code=502,
-                upstream_status=exc.upstream_status,
-            ) from exc
-        raise
+_ACCOUNT_CART_BASE = f"{STEAM_WEB_API_BASE}/IAccountCartService"
+_STEAM_ID64_BASE = 76561197960265728
 
-    lowered_url = final_url.lower()
-    lowered_body = body.lower()
-
-    if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
-        raise SteamServiceError(
-            f"Steam store session is invalid or expired; update {session_hint}",
-            status_code=502,
-        )
-
-    if any(marker in lowered_url or marker in lowered_body for marker in _GIFT_SUCCESS_MARKERS):
-        return
-
-    # 好友时长限制是赠送失败中最需要区分的一类：它不代表礼物 ID/会话有问题，
-    # 而是收礼人的好友关系还不够老。单独返回 code，业务层可保留 paid 订单待退款/重试。
-    if _mentions_gift_friend_duration_restriction(lowered_body):
-        raise SteamServiceError(
-            "Steam requires a longer friendship before this gift can be sent",
-            status_code=409,
-            code="friend_duration_restricted",
-        )
-
-    if any(marker in lowered_body for marker in _GIFT_FAILURE_MARKERS):
-        raise SteamServiceError("Steam rejected the gift request", status_code=502)
-
-    # 没拿到明确的成功页时不要误报成功，避免重复赠送。
-    raise SteamServiceError("Steam did not confirm the gift was sent", status_code=502)
-
-
-def send_service_gift(
-    gift_id: str,
-    recipient_steam_id: str,
-    recipient_name: str | None,
-    message: str | None,
-    signature: str | None,
-    *,
-    cookie_jar: CookieJar,
-    session_id: str,
-    login_secure: str = "",
-) -> None:
-    """以指定服务账号的商店会话赠送礼物副本；收礼人须已是该服务账号好友。"""
-
-    if not session_id:
-        raise SteamServiceError(
-            "Steam service store session is not configured; update STEAM_AWARD_ACCOUNT_CONFIG",
-            status_code=503,
-        )
-    _send_gift_with_session(
-        gift_id,
-        recipient_steam_id,
-        recipient_name,
-        message,
-        signature,
-        session_id=session_id,
-        login_secure=login_secure,
-        session_hint="the configured service account cookies",
-        cookie_jar=cookie_jar,
-    )
-
-
-# --- 自动购买（Steam 商店结账，内部接口） ---
-# Steam 没有公开的「购买游戏」Web API；以下复用商店网页自身的结账接口：
-#   POST /cart/addtocart           加购（isgift=1，购买成礼物副本）
-#   GET  /api/getcart/             读取账户购物车与 gid
-#   POST /checkout/inittransaction 用 Steam 钱包初始化交易，返回 transid
-#   GET  /checkout/getfinalprice/  获取最终价格与可支付状态
-#   POST /checkout/finalizetransaction 完成扣款
-#   GET  /api/gettransactionstatus/    校验交易状态
-# 这些接口不属于官方 API，Steam 页面结构或字段变化时可能随时失效；调用方必须把
-# 失败视为「未完成」，保留订单与预扣，不能重复扣款。
+# Steam ECurrencyCode -> ISO 4217 币种代码（用于核对现代购物车与 getfinalprice 币种）。
+_STEAM_CURRENCY_CODES: dict[int, str] = {
+    1: "USD",
+    2: "GBP",
+    3: "EUR",
+    4: "CHF",
+    5: "RUB",
+    6: "PLN",
+    7: "BRL",
+    8: "JPY",
+    9: "NOK",
+    10: "IDR",
+    11: "MYR",
+    12: "PHP",
+    13: "SGD",
+    14: "THB",
+    15: "VND",
+    16: "KRW",
+    17: "TRY",
+    18: "UAH",
+    19: "MXN",
+    20: "CAD",
+    21: "AUD",
+    22: "NZD",
+    23: "CNY",
+    24: "INR",
+    25: "CLP",
+    26: "PEN",
+    27: "COP",
+    28: "ZAR",
+    29: "HKD",
+    30: "TWD",
+    31: "SAR",
+    32: "AED",
+    37: "KZT",
+    38: "KWD",
+    39: "QAR",
+    40: "CRC",
+    41: "UYU",
+}
 
 
 class SteamPurchaseUnconfirmed(SteamServiceError):
@@ -1398,6 +1895,34 @@ def _success_flag(value: object) -> bool:
         return False
 
 
+def _currency_code_to_iso(value: object) -> str | None:
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        if stripped.isdigit():
+            return _STEAM_CURRENCY_CODES.get(int(stripped))
+        return stripped.upper()
+    code = _as_int(value)
+    if code is None:
+        return None
+    return _STEAM_CURRENCY_CODES.get(code)
+
+
+def _steam_id64_to_account_id(steam_id: str) -> int:
+    raw = str(steam_id or "").strip()
+    if not is_valid_steam_id64(raw):
+        raise SteamServiceError(
+            "Invalid recipient SteamID64", status_code=400, code="invalid_recipient"
+        )
+    account_id = int(raw) - _STEAM_ID64_BASE
+    if account_id <= 0:
+        raise SteamServiceError(
+            "Invalid recipient SteamID64", status_code=400, code="invalid_recipient"
+        )
+    return account_id
+
+
 # Steam 结账返回的常见结果码；未收录的保留数字，便于人工对照。
 _PURCHASE_RESULT_MESSAGES = {
     2: "Steam rejected the checkout because the account data is incomplete",
@@ -1406,16 +1931,20 @@ _PURCHASE_RESULT_MESSAGES = {
     10: "Steam does not allow this game to be purchased as a gift",
     13: "The Steam wallet currency does not match the game price",
     14: "The Steam wallet country does not support this purchase",
+    24: "Recipient does not own the required base game for this DLC",
     25: "Steam wallet country mismatch; the gift cannot be purchased in this region",
     26: "The Steam wallet balance is not enough to complete the purchase",
-    73: "The Steam wallet currency does not match the game price",
+    70: "Recipient already owns this item or part of this bundle",
+    73: "Steam rejected the gift checkout parameters or currency",
 }
 
 
 def _purchase_detail(payload: dict, fallback: str) -> str:
     text = payload.get("specificerrortext") or payload.get("error")
     if isinstance(text, str) and text.strip():
-        return text.strip()
+        cleaned = _html_text(text)
+        if cleaned:
+            return cleaned
     detail = _as_int(payload.get("purchaseresultdetail"))
     if detail is not None and detail != 0:
         return _PURCHASE_RESULT_MESSAGES.get(
@@ -1424,23 +1953,87 @@ def _purchase_detail(payload: dict, fallback: str) -> str:
     return fallback
 
 
+def _classify_checkout_error(
+    payload: dict, fallback: str, *, default_code: str = "purchase_init_failed"
+) -> SteamServiceError:
+    """将 Steam checkout 错误码分类为语义化的 SteamServiceError（透传 detail=24/70/10/26）。"""
+
+    detail_code = _as_int(payload.get("purchaseresultdetail"))
+    if detail_code == 24:
+        required_app_id = _as_int(payload.get("appcausingerror"))
+        params: dict[str, object] | None = (
+            {"required_app_id": required_app_id}
+            if required_app_id is not None and required_app_id > 0
+            else None
+        )
+        return SteamServiceError(
+            _PURCHASE_RESULT_MESSAGES[24],
+            status_code=409,
+            code="missing_base_game",
+            params=params,
+        )
+    if detail_code == 70:
+        return SteamServiceError(
+            _PURCHASE_RESULT_MESSAGES[70],
+            status_code=409,
+            code="recipient_already_owns",
+        )
+    if detail_code == 10:
+        return SteamServiceError(
+            _PURCHASE_RESULT_MESSAGES[10],
+            status_code=409,
+            code="not_giftable",
+        )
+    if detail_code == 26:
+        return SteamServiceError(
+            _PURCHASE_RESULT_MESSAGES[26],
+            status_code=409,
+            code="insufficient_balance",
+        )
+    return SteamServiceError(
+        _purchase_detail(payload, fallback),
+        status_code=502,
+        code=default_code,
+    )
+
+
 def _money_to_cents(value: object) -> int | None:
-    """Steam 结账金额是十进制字符串（如 ``"19.99"``），转换为最小货币单位。"""
+    """解析 Steam 结账金额为最小货币单位（分）。
+
+    ``checkout/getfinalprice`` 返回的 ``total`` / ``base`` / ``steamAccountTotal``
+    本身就是整型分（如 ``3500`` 或 ``"3500"``）；仅在字符串包含小数点（如 ``"35.00"``）
+    时才按主货币单位乘以 100。
+    """
 
     if value in (None, "", 0, "0", False):
         return 0
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    text = str(value).strip().replace(",", "")
+    if not text:
+        return 0
     try:
-        return int(round(float(str(value).replace(",", "")) * 100))
+        if "." in text:
+            return int(round(float(text) * 100))
+        return int(text)
     except (TypeError, ValueError):
         return None
 
 
 def _quoted_total_cents(payload: dict) -> int | None:
-    """base + tax + shipping + importfee − discount；无法解析时返回 None。"""
+    """优先取 Steam 返回的 ``total`` / ``steamAccountTotal``，否则按分项求和。"""
+
+    for direct_key in ("total", "steamAccountTotal"):
+        if direct_key in payload and payload.get(direct_key) not in (None, ""):
+            parsed = _money_to_cents(payload.get(direct_key))
+            if parsed is not None:
+                return parsed
 
     parts = [
         _money_to_cents(payload.get(key))
-        for key in ("base", "tax", "shipping", "importfee")
+        for key in ("base", "tax", "shipping", "importfee", "recyclingfee")
     ]
     if any(part is None for part in parts):
         return None
@@ -1459,7 +2052,7 @@ def _purchase_request_json(
     jar: CookieJar,
     timeout: float | None = None,
 ) -> dict:
-    """带商店 CookieJar 的 JSON 请求；登录跳转与非 JSON 响应统一视为失败。"""
+    """带结账/商店 CookieJar 的 JSON 请求；登录跳转与非 JSON 响应统一视为失败。"""
 
     host = urlparse(url).hostname or _STORE_HOST
     headers = {
@@ -1467,7 +2060,9 @@ def _purchase_request_json(
         "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8",
         "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
         "Origin": f"https://{host}",
-        "Referer": f"{STEAM_STORE_BASE}/",
+        "Referer": f"https://{host}/checkout/?accountcart=1"
+        if host == urlparse(_STEAM_CHECKOUT_BASE).hostname
+        else f"{STEAM_STORE_BASE}/",
         "X-Requested-With": "XMLHttpRequest",
         "User-Agent": _BROWSER_USER_AGENT,
     }
@@ -1507,82 +2102,231 @@ def _purchase_request_json(
     return payload
 
 
-def _get_checkout_cart(jar: CookieJar, country: str, language: str) -> dict:
-    payload = _purchase_request_json(
-        f"{STEAM_STORE_BASE}/api/getcart/",
-        method="GET",
-        params={"cc": country, "l": language},
-        jar=jar,
+def _account_cart_post(
+    endpoint: str,
+    access_token: str,
+    input_obj: dict[str, object] | None = None,
+    *,
+    timeout: float | None = None,
+) -> dict:
+    """调用 Steam 现代账户购物车接口 ``IAccountCartService/<endpoint>/v1/``。"""
+
+    form: dict[str, object] = {"access_token": access_token}
+    if input_obj is not None:
+        form["input_json"] = json.dumps(
+            input_obj, ensure_ascii=False, separators=(",", ":")
+        )
+    request = Request(
+        f"{_ACCOUNT_CART_BASE}/{endpoint}/v1/",
+        data=urlencode(form, encoding="utf-8").encode("utf-8"),
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "User-Agent": _BROWSER_USER_AGENT,
+        },
+        method="POST",
     )
-    cart = payload.get("cart") if _success_flag(payload.get("success")) else None
+    raw, _ = _request(request, timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SteamServiceError(
+            "Steam account cart returned an invalid JSON response",
+            status_code=502,
+            code="checkout_invalid_response",
+        ) from exc
+    if not isinstance(payload, dict):
+        raise SteamServiceError(
+            "Steam account cart returned an unexpected response",
+            status_code=502,
+            code="checkout_invalid_response",
+        )
+    response = payload.get("response")
+    return response if isinstance(response, dict) else {}
+
+
+def delete_account_cart(
+    access_token: str, *, timeout: float | None = None
+) -> None:
+    """清空服务账号的现代 Steam 账户购物车（单次 WebAPI 调用）。"""
+
+    _account_cart_post("DeleteCart", access_token, timeout=timeout)
+
+
+def add_gift_to_account_cart(
+    access_token: str,
+    *,
+    package_id: int | None = None,
+    bundle_id: int | None = None,
+    recipient_steam_id: str,
+    recipient_name: str | None = None,
+    country: str = "CN",
+    timeout: float | None = None,
+) -> dict:
+    """向现代账户购物车加入一份指定收礼人的礼物项，并返回最新购物车快照。"""
+
+    if package_id is None and bundle_id is None:
+        raise SteamServiceError(
+            "Automatic purchase requires a package_id or bundle_id",
+            status_code=400,
+            code="purchase_item_required",
+        )
+    account_id_giftee = _steam_id64_to_account_id(recipient_steam_id)
+    item: dict[str, object] = {
+        "flags": {"is_gift": True},
+        "gift_info": {
+            "accountid_giftee": account_id_giftee,
+            "gift_message": {
+                "gifteename": (recipient_name or "").strip(),
+                "message": "",
+                "sentiment": "",
+                "signature": "",
+            },
+        },
+    }
+    if package_id is not None:
+        item["packageid"] = package_id
+    if bundle_id is not None:
+        item["bundleid"] = bundle_id
+
+    response = _account_cart_post(
+        "AddItemsToCart",
+        access_token,
+        {
+            "user_country": country,
+            "items": [item],
+        },
+        timeout=timeout,
+    )
+    cart = response.get("cart")
     return cart if isinstance(cart, dict) else {}
 
 
-def _remove_checkout_package(
-    jar: CookieJar, session_id: str, package_id: int | None = None, bundle_id: int | None = None
-) -> None:
-    form: dict[str, object] = {"sessionid": session_id}
-    if package_id is not None:
-        form["packageid"] = package_id
-    if bundle_id is not None:
-        form["bundleid"] = bundle_id
-    _purchase_request_json(
-        f"{STEAM_STORE_BASE}/api/removefromcart",
-        form=form,
-        jar=jar,
+def _jar_checkout_session_id(jar: CookieJar) -> str | None:
+    checkout_host = urlparse(_STEAM_CHECKOUT_BASE).hostname or "checkout.steampowered.com"
+    for cookie in jar:
+        if (
+            cookie.name == "sessionid"
+            and (cookie.domain or "").lower().lstrip(".") == checkout_host
+            and cookie.value
+        ):
+            return cookie.value
+    return None
+
+
+def _bootstrap_checkout_session(
+    jar: CookieJar, *, timeout: float | None = None
+) -> str:
+    """访问 checkout/?accountcart=1 刷新 checkout 域 Cookie 并提取 sessionid。"""
+
+    _, final_url = request_text_get_with_jar(
+        f"{_STEAM_CHECKOUT_BASE}/checkout/?accountcart=1",
+        jar,
+        headers={"Referer": f"{STEAM_STORE_BASE}/cart/"},
+        timeout=timeout,
     )
+    lowered = (final_url or "").lower()
+    if "/login/" in lowered or "login.steampowered.com" in lowered:
+        raise SteamServiceError(
+            "Steam checkout session is invalid or expired; update the service account cookies",
+            status_code=502,
+            code="service_session_invalid",
+        )
+    sid = _jar_checkout_session_id(jar)
+    if not sid:
+        raise SteamServiceError(
+            "Steam checkout did not issue a sessionid; update the service account cookies",
+            status_code=502,
+            code="service_session_invalid",
+        )
+    return sid
 
 
-def _clear_checkout_cart(jar: CookieJar, session_id: str, country: str, language: str) -> None:
-    """自动购买前清空账户购物车，避免把别人的商品一起结账。"""
+def _extract_quoted_packages(price_payload: dict) -> list[dict]:
+    """从 getfinalprice 的 alllineitems/lineitems 提取本次将实际补齐的子包清单。"""
 
-    cart = _get_checkout_cart(jar, country, language)
-    for item in cart.get("packages") or []:
-        package_id = _as_int(item.get("packageid")) if isinstance(item, dict) else None
-        if package_id is not None:
-            _remove_checkout_package(jar, session_id, package_id=package_id)
-    for item in cart.get("bundles") or []:
-        bundle_id = _as_int(item.get("bundleid")) if isinstance(item, dict) else None
-        if bundle_id is not None:
-            _remove_checkout_package(jar, session_id, bundle_id=bundle_id)
-    if cart.get("packages") or cart.get("bundles"):
-        cart = _get_checkout_cart(jar, country, language)
-        if cart.get("packages") or cart.get("bundles"):
-            raise SteamServiceError(
-                "The service account shopping cart is not empty; automatic purchase aborted",
-                status_code=409,
-                code="purchase_cart_not_empty",
-            )
+    raw_items = price_payload.get("alllineitems") or price_payload.get("lineitems") or []
+    if not isinstance(raw_items, list):
+        return []
+    packages: list[dict] = []
+    seen: set[int] = set()
+    for line in raw_items:
+        if not isinstance(line, dict):
+            continue
+        pkg_id = _as_int(line.get("packageid"))
+        if pkg_id is None or pkg_id <= 0 or pkg_id in seen:
+            continue
+        seen.add(pkg_id)
+        base_cents = _money_to_cents(line.get("base")) or 0
+        discount_cents = _money_to_cents(line.get("discount")) or 0
+        packages.append(
+            {
+                "package_id": pkg_id,
+                "base_cents": base_cents,
+                "discount_cents": discount_cents,
+                "final_cents": max(0, base_cents - discount_cents),
+            }
+        )
+    return packages
 
 
 def purchase_gift_copy(
     app_id: int,
-    package_id: int,
+    package_id: int | None = None,
     *,
-    session_id: str,
-    login_secure: str,
+    bundle_id: int | None = None,
+    recipient_steam_id: str,
+    recipient_name: str | None = None,
+    access_token: str,
+    refresh_access_token: Callable[[], str] | None = None,
+    checkout_session_loader: Callable[[bool], tuple[CookieJar, str]] | None = None,
+    session_id: str = "",
+    login_secure: str = "",
     cookie_jar: CookieJar | None = None,
     country: str = "CN",
     language: str = "english",
     expected_cents: int | None = None,
     expected_currency: str | None = None,
     dry_run: bool = False,
+    allow_price_discovery: bool = False,
     timeout: float | None = None,
 ) -> dict:
-    """用服务账号 Steam 钱包购买一款游戏作为礼物副本。
+    """通过现代 Steam 账户购物车（IAccountCartService）用钱包直接购买并赠送游戏/DLC/捆绑包。
 
-    返回 ``{"transid", "total_cents", "currency", "verified", "dry_run"}``。
-    ``dry_run=True`` 时只加购并核对价格，然后移除购物车商品，不创建交易、不扣款。
+    返回 ``{"transid", "total_cents", "base_cents", "discount_cents", "currency",
+    "formatted_total", "cart_subtotal_cents", "quoted_packages", "verified",
+    "dry_run", "direct_gift"}``。
+    ``dry_run=True`` 时会完整走完 ``DeleteCart -> AddItemsToCart -> inittransaction ->
+    getfinalprice``（到最终扣款提交前一步），核对真实金额与收礼人后清空购物车，不扣款。
     结账提交后无法确认结果时抛出 ``SteamPurchaseUnconfirmed``，调用方不得重试扣款。
     """
 
-    jar = cookie_jar if cookie_jar is not None else _store_cookie_jar(session_id, login_secure)
-    if expected_cents is None:
+    del app_id  # 当前购买粒度按 package_id 或 bundle_id 结账，保留签名便于日志/调用方对称。
+
+    if (package_id is None) == (bundle_id is None):
+        raise SteamServiceError(
+            "Automatic purchase requires exactly one of package_id or bundle_id",
+            status_code=400,
+            code="purchase_item_required",
+        )
+    if allow_price_discovery:
+        # 试算模式绝对不允许进入最终扣款。
+        dry_run = True
+    elif expected_cents is None:
         raise SteamServiceError(
             "Automatic purchase requires the order price",
             status_code=409,
             code="purchase_price_required",
         )
+    if not access_token:
+        raise SteamServiceError(
+            "Steam store webapi token is required for account cart checkout",
+            status_code=502,
+            code="service_session_invalid",
+        )
+
+    giftee_account_id = _steam_id64_to_account_id(recipient_steam_id)
+    clean_recipient_name = (recipient_name or "").strip()
 
     # 整笔自动购买共享一个时间预算；超时前能安全退出的位置直接失败，已经提交结账
     # 之后超时则按「未确认」处理，绝不自动再扣一次。
@@ -1600,273 +2344,441 @@ def purchase_gift_copy(
         )
         return SteamServiceError(detail, status_code=504, code="purchase_timeout")
 
-    _clear_checkout_cart(jar, session_id, country, language)
+    current_token = access_token
 
-    added = _purchase_request_json(
-        f"{STEAM_STORE_BASE}/cart/addtocart",
-        form={
-            "action": "add_to_cart",
-            "subid": package_id,
-            "quantity": 1,
-            "isgift": 1,
-            "sessionid": session_id,
-        },
-        jar=jar,
-        timeout=remaining(),
-    )
-    if not _success_flag(added.get("success")):
-        raise SteamServiceError(
-            _purchase_detail(added, "Steam could not add the game to the cart"),
-            status_code=502,
-            code="purchase_add_failed",
-        )
-
-    cart = _get_checkout_cart(jar, country, language)
-    entry = next(
-        (
-            item
-            for item in cart.get("packages") or []
-            if isinstance(item, dict) and _as_int(item.get("packageid")) == package_id
-        ),
-        None,
-    )
-    if entry is None:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "Steam did not expose the game in the account cart",
-            status_code=502,
-            code="purchase_cart_unavailable",
-        )
-
-    price = entry.get("price") if isinstance(entry.get("price"), dict) else {}
-    total_cents = _as_int(price.get("final"))
-    currency = price.get("currency") or expected_currency
-    if total_cents is None or total_cents != expected_cents:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "The Steam cart price changed; automatic purchase aborted",
-            status_code=409,
-            code="purchase_price_changed",
-        )
-    if (
-        expected_currency
-        and isinstance(currency, str)
-        and currency.strip().upper() != expected_currency.strip().upper()
-    ):
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "The Steam cart currency does not match the order",
-            status_code=409,
-            code="purchase_currency_changed",
-        )
-
-    if dry_run:
-        _remove_checkout_package(jar, session_id, package_id)
-        return {
-            "transid": None,
-            "total_cents": total_cents,
-            "currency": currency,
-            "verified": False,
-            "dry_run": True,
-        }
-
-    cart_gid = cart.get("gid")
-    if not cart_gid:
-        raise SteamServiceError(
-            "Steam did not return a shopping cart id",
-            status_code=502,
-            code="purchase_cart_unavailable",
-        )
-    if remaining() <= 1.0:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise timeout_error()
-
-    init_form = {
-        "gidShoppingCart": cart_gid,
-        "gidReplayOfTransID": -1,
-        "bUseAccountCart": 1,
-        "PaymentMethod": "steamaccount",
-        "Country": country,
-        "bUseRemainingSteamAccount": 1,
-        "bIsGift": 1,
-        "abortPendingTransactions": 1,
-        "sessionid": session_id,
-    }
-    init_payload: dict | None = None
-    last_error: SteamServiceError | None = None
-    for base in (_STEAM_CHECKOUT_BASE, STEAM_STORE_BASE):
+    def run_cart_call(fn: Callable[[str], object]) -> object:
+        nonlocal current_token
         try:
+            return fn(current_token)
+        except SteamServiceError as exc:
+            if exc.upstream_status in (401, 403) and refresh_access_token is not None:
+                current_token = refresh_access_token()
+                return fn(current_token)
+            raise
+
+    def safe_cleanup_cart() -> None:
+        try:
+            delete_account_cart(current_token, timeout=min(5.0, remaining()))
+        except SteamServiceError:
+            pass
+
+    def load_checkout(force: bool) -> tuple[CookieJar, str]:
+        if checkout_session_loader is not None:
+            return checkout_session_loader(force)
+        jar_local = (
+            cookie_jar
+            if cookie_jar is not None
+            else _store_cookie_jar(session_id, login_secure)
+        )
+        sid = None if force else _jar_checkout_session_id(jar_local)
+        if not sid:
+            sid = _bootstrap_checkout_session(jar_local, timeout=remaining())
+        return jar_local, sid
+
+    # 1. 清空服务账号购物车（单次 WebAPI 调用）
+    run_cart_call(lambda tok: delete_account_cart(tok, timeout=remaining()))
+
+    cart_dirty = False
+    try:
+        # 2. 加入指定收礼人的礼物项（响应直接包含最新价格，省去 GetCart）
+        cart = run_cart_call(
+            lambda tok: add_gift_to_account_cart(
+                tok,
+                package_id=package_id,
+                bundle_id=bundle_id,
+                recipient_steam_id=recipient_steam_id,
+                recipient_name=clean_recipient_name,
+                country=country,
+                timeout=remaining(),
+            )
+        )
+        cart_dirty = True
+        if not isinstance(cart, dict):
+            raise SteamServiceError(
+                "Steam could not add the game to the account cart",
+                status_code=502,
+                code="purchase_add_failed",
+            )
+
+        line_items = cart.get("line_items") or []
+        if package_id is not None:
+            entry = next(
+                (
+                    item
+                    for item in line_items
+                    if isinstance(item, dict)
+                    and _as_int(item.get("packageid")) == package_id
+                ),
+                None,
+            )
+        else:
+            entry = next(
+                (
+                    item
+                    for item in line_items
+                    if isinstance(item, dict)
+                    and _as_int(item.get("bundleid")) == bundle_id
+                ),
+                None,
+            )
+        if entry is None or entry.get("is_valid") is False:
+            raise SteamServiceError(
+                "Steam did not expose a valid gift item in the account cart",
+                status_code=502,
+                code="purchase_cart_unavailable",
+            )
+        flags = entry.get("flags") if isinstance(entry.get("flags"), dict) else {}
+        if not flags.get("is_gift"):
+            raise SteamServiceError(
+                "Steam did not mark the cart item as a gift",
+                status_code=502,
+                code="purchase_cart_unavailable",
+            )
+
+        subtotal_block = (
+            cart.get("subtotal") if isinstance(cart.get("subtotal"), dict) else {}
+        )
+        cart_subtotal_cents = _money_to_cents(subtotal_block.get("amount_in_cents"))
+        price_block = (
+            entry.get("price_when_added")
+            if isinstance(entry.get("price_when_added"), dict)
+            else subtotal_block
+        )
+        total_cents = _money_to_cents(price_block.get("amount_in_cents"))
+        if total_cents is None:
+            total_cents = cart_subtotal_cents
+        currency = (
+            _currency_code_to_iso(price_block.get("currency_code"))
+            or _currency_code_to_iso(subtotal_block.get("currency_code"))
+            or expected_currency
+        )
+        if not allow_price_discovery:
+            assert expected_cents is not None
+            # 仅在涨价时中止；若因促销或 CTS 收礼人期间新购项导致更低价格则允许继续并如实记录扣款。
+            if total_cents is None or total_cents > expected_cents:
+                raise SteamServiceError(
+                    "The Steam cart price changed; automatic purchase aborted",
+                    status_code=409,
+                    code="purchase_price_changed",
+                )
+            if (
+                expected_currency
+                and isinstance(currency, str)
+                and currency.strip().upper() != expected_currency.strip().upper()
+            ):
+                raise SteamServiceError(
+                    "The Steam cart currency does not match the order",
+                    status_code=409,
+                    code="purchase_currency_changed",
+                )
+
+        if remaining() <= 1.0:
+            raise timeout_error()
+
+        # 3. 初始化钱包直发礼物交易（缓存热态零额外 HTML 请求；会话过期自动刷新一次）
+        jar, checkout_sid = load_checkout(False)
+        init_form: dict[str, object] = {
+            "gidShoppingCart": -1,
+            "gidReplayOfTransID": -1,
+            "bUseAccountCart": 1,
+            "PaymentMethod": "steamaccount",
+            "Country": country,
+            "bUseRemainingSteamAccount": 1,
+            "bIsGift": 1,
+            "GifteeAccountID": giftee_account_id,
+            "GifteeName": clean_recipient_name,
+            "GiftMessage": "",
+            "GiftSentiment": "",
+            "GiftSignature": "",
+            "abortPendingTransactions": 1,
+            "sessionid": checkout_sid,
+        }
+        init_payload = _purchase_request_json(
+            f"{_STEAM_CHECKOUT_BASE}/checkout/inittransaction",
+            form=init_form,
+            jar=jar,
+            timeout=remaining(),
+        )
+        if (
+            not _success_flag(init_payload.get("success"))
+            and _as_int(init_payload.get("purchaseresultdetail")) in (0, None)
+            and not init_payload.get("transid")
+        ):
+            # checkout.steampowered.com 会话可能刚过期：强制刷新一次结账域会话并重试。
+            jar, checkout_sid = load_checkout(True)
+            init_form["sessionid"] = checkout_sid
             init_payload = _purchase_request_json(
-                f"{base}/checkout/inittransaction",
+                f"{_STEAM_CHECKOUT_BASE}/checkout/inittransaction",
                 form=init_form,
                 jar=jar,
                 timeout=remaining(),
             )
-            break
-        except SteamServiceError as exc:
-            last_error = exc
-    if init_payload is None:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise last_error or SteamServiceError(
-            "Steam checkout could not be initialized",
-            status_code=502,
-            code="purchase_init_failed",
-        )
 
-    transid = str(init_payload.get("transid") or "").strip()
-    if not _success_flag(init_payload.get("success")) or not transid:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            _purchase_detail(init_payload, "Steam could not initialize the wallet transaction"),
-            status_code=502,
-            code="purchase_init_failed",
-        )
-
-    price_payload: dict | None = None
-    for base in (_STEAM_CHECKOUT_BASE, STEAM_STORE_BASE):
-        try:
-            price_payload = _purchase_request_json(
-                f"{base}/checkout/getfinalprice/",
-                method="GET",
-                params={
-                    "count": 1,
-                    "transid": transid,
-                    "purchasetype": "gift",
-                    "microtxnid": -1,
-                    "cart": cart_gid,
-                    "gidReplayOfTransID": -1,
-                },
-                jar=jar,
-                timeout=remaining(),
+        transid = str(init_payload.get("transid") or "").strip()
+        if not _success_flag(init_payload.get("success")) or not transid:
+            raise _classify_checkout_error(
+                init_payload,
+                "Steam could not initialize the wallet transaction",
+                default_code="purchase_init_failed",
             )
-            break
-        except SteamServiceError as exc:
-            last_error = exc
-    if price_payload is None:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise last_error or SteamServiceError(
-            "Steam checkout could not quote the final price",
-            status_code=502,
-            code="purchase_quote_failed",
-        )
-    if not _success_flag(price_payload.get("success")) or price_payload.get(
-        "purchaseresultdetail"
-    ) not in (0, "0", None):
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            _purchase_detail(price_payload, "Steam could not quote the final price"),
-            status_code=502,
-            code="purchase_quote_failed",
-        )
 
-    if _as_int(price_payload.get("requirecvv")) not in (None, 0):
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "Steam requires card verification; automatic wallet purchase is unavailable",
-            status_code=409,
-            code="purchase_payment_verification_required",
-        )
-    if price_payload.get("useexternalredirect") not in (None, 0, "0", False):
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "Steam requires an external payment provider; automatic wallet purchase is unavailable",
-            status_code=409,
-            code="purchase_external_payment_required",
-        )
-    if price_payload.get("hitminprovideramount") not in (None, 0, "0", False):
-        _remove_checkout_package(jar, session_id, package_id)
-        raise SteamServiceError(
-            "Steam requires another payment method to reach the minimum amount",
-            status_code=409,
-            code="purchase_minimum_payment_required",
-        )
-    quoted_total = _quoted_total_cents(price_payload)
-    if quoted_total is not None:
-        if quoted_total > expected_cents:
-            _remove_checkout_package(jar, session_id, package_id)
-            raise SteamServiceError(
-                "The Steam checkout total is higher than the order price; automatic purchase aborted",
-                status_code=409,
-                code="purchase_price_changed",
-            )
-        # 实扣金额含税/运费时，以结账总额为准记入 purchase_cents，便于日限额与对账。
-        total_cents = max(total_cents, quoted_total)
-    if remaining() <= 1.0:
-        _remove_checkout_package(jar, session_id, package_id)
-        raise timeout_error(pending=True)
-
-    finalize_form = {"sessionid": session_id, "transid": transid}
-    finalize_payload: dict | None = None
-    last_error: SteamServiceError | None = None
-    ambiguous_finalize = False
-    for base, path in (
-        (_STEAM_CHECKOUT_BASE, "/checkout/finalizetransaction"),
-        (STEAM_STORE_BASE, "/api/finalizetransaction"),
-    ):
-        try:
-            finalize_payload = _purchase_request_json(
-                f"{base}{path}",
-                form=finalize_form,
-                jar=jar,
-                timeout=remaining(),
-            )
-            break
-        except SteamServiceError as exc:
-            last_error = exc
-            # 401/403/404/405 说明这个入口没有受理交易，可以安全尝试下一个；
-            # 超时/5xx/网络错误时交易可能已经提交，必须按「未确认」处理。
-            if exc.upstream_status in (401, 403, 404, 405):
-                continue
-            ambiguous_finalize = True
-            break
-    if finalize_payload is None:
-        if ambiguous_finalize:
-            raise SteamPurchaseUnconfirmed(
-                "Steam checkout did not confirm the final transaction",
-                transid=transid,
-            )
-        raise SteamServiceError(
-            "Steam checkout could not complete the wallet transaction",
-            status_code=502,
-            code="purchase_finalize_failed",
-        ) from last_error
-    if not _success_flag(finalize_payload.get("success")):
-        raise SteamServiceError(
-            _purchase_detail(finalize_payload, "Steam rejected the wallet transaction"),
-            status_code=502,
-            code="purchase_finalize_failed",
-        )
-
-    verified = False
-    try:
-        status_payload = _purchase_request_json(
-            f"{STEAM_STORE_BASE}/api/gettransactionstatus/",
+        # 4. 最终提交前向 Steam 获取权威结账报价与风控/收礼人核验
+        price_payload = _purchase_request_json(
+            f"{_STEAM_CHECKOUT_BASE}/checkout/getfinalprice/",
             method="GET",
-            params={"cc": country, "l": language, "transid": transid},
+            params={
+                "count": 1,
+                "transid": transid,
+                "purchasetype": "gift",
+                "microtxnid": -1,
+                "cart": -1,
+                "gidReplayOfTransID": -1,
+            },
             jar=jar,
             timeout=remaining(),
         )
-        verified = _success_flag(status_payload.get("success")) and status_payload.get(
+        if not _success_flag(price_payload.get("success")) or price_payload.get(
             "purchaseresultdetail"
-        ) in (0, "0", None)
-    except SteamServiceError:
-        # 交易已完成，校验失败只影响审计，不影响「已扣款」的判断。
-        verified = False
+        ) not in (0, "0", None):
+            raise _classify_checkout_error(
+                price_payload,
+                "Steam could not quote the final price",
+                default_code="purchase_quote_failed",
+            )
+        if not allow_price_discovery:
+            if _as_int(price_payload.get("requirecvv")) not in (None, 0):
+                raise SteamServiceError(
+                    "Steam requires card verification; automatic wallet purchase is unavailable",
+                    status_code=409,
+                    code="purchase_payment_verification_required",
+                )
+            if price_payload.get("useexternalredirect") not in (None, 0, "0", False):
+                raise SteamServiceError(
+                    "Steam requires an external payment provider; automatic wallet purchase is unavailable",
+                    status_code=409,
+                    code="purchase_external_payment_required",
+                )
+            if price_payload.get("hitminprovideramount") not in (None, 0, "0", False):
+                raise SteamServiceError(
+                    "Steam requires another payment method to reach the minimum amount",
+                    status_code=409,
+                    code="purchase_minimum_payment_required",
+                )
+            if price_payload.get("priceOfASubChanged") is True:
+                raise SteamServiceError(
+                    "The Steam checkout price changed; automatic purchase aborted",
+                    status_code=409,
+                    code="purchase_price_changed",
+                )
 
+        quoted_currency = _currency_code_to_iso(price_payload.get("currencycode"))
+        if (
+            not allow_price_discovery
+            and expected_currency
+            and quoted_currency
+            and quoted_currency != expected_currency.strip().upper()
+        ):
+            raise SteamServiceError(
+                "The Steam checkout currency does not match the order",
+                status_code=409,
+                code="purchase_currency_changed",
+            )
+        if quoted_currency:
+            currency = quoted_currency
+
+        # Package 返回 lineitems，Bundle 返回 alllineitems（lineitems 为 null/缺失）。
+        quoted_items = price_payload.get("lineitems") or price_payload.get("alllineitems")
+        if isinstance(quoted_items, list) and quoted_items:
+            matched_giftee = any(
+                isinstance(item, dict)
+                and _as_int(item.get("accountidgiftee")) == giftee_account_id
+                for item in quoted_items
+            )
+            if not matched_giftee:
+                raise SteamServiceError(
+                    "Steam checkout recipient did not match the order",
+                    status_code=409,
+                    code="purchase_recipient_mismatch",
+                )
+
+        quoted_packages = _extract_quoted_packages(price_payload)
+        base_cents = _money_to_cents(price_payload.get("base"))
+        discount_cents = _money_to_cents(price_payload.get("discount"))
+        formatted_total = (
+            str(
+                price_payload.get("formattedTotal")
+                or price_payload.get("formattedtotal")
+                or ""
+            ).strip()
+            or None
+        )
+
+        quoted_total = _quoted_total_cents(price_payload)
+        if quoted_total is not None:
+            if not allow_price_discovery and expected_cents is not None and quoted_total > expected_cents:
+                raise SteamServiceError(
+                    "The Steam checkout total is higher than the order price; automatic purchase aborted",
+                    status_code=409,
+                    code="purchase_price_changed",
+                )
+            total_cents = quoted_total
+
+        if dry_run:
+            # 演练/试算模式：已完整走完到最终扣款提交前，清空购物车并安全返回。
+            safe_cleanup_cart()
+            cart_dirty = False
+            return {
+                "transid": transid,
+                "total_cents": total_cents,
+                "base_cents": base_cents,
+                "discount_cents": discount_cents,
+                "currency": currency,
+                "formatted_total": formatted_total,
+                "cart_subtotal_cents": cart_subtotal_cents,
+                "quoted_packages": quoted_packages,
+                "verified": False,
+                "dry_run": True,
+                "direct_gift": True,
+            }
+
+        if remaining() <= 1.0:
+            raise timeout_error(pending=True)
+
+        # 5. 最终提交扣款并由 Steam 直接向收礼人发出礼物
+        finalize_form = {"sessionid": checkout_sid, "transid": transid}
+        finalize_payload: dict | None = None
+        last_error: SteamServiceError | None = None
+        ambiguous_finalize = False
+        for base, path in (
+            (_STEAM_CHECKOUT_BASE, "/checkout/finalizetransaction"),
+            (STEAM_STORE_BASE, "/api/finalizetransaction"),
+        ):
+            try:
+                finalize_payload = _purchase_request_json(
+                    f"{base}{path}",
+                    form=finalize_form,
+                    jar=jar,
+                    timeout=remaining(),
+                )
+                break
+            except SteamServiceError as exc:
+                last_error = exc
+                # 401/403/404/405 说明这个入口没有受理交易，可以安全尝试下一个；
+                # 超时/5xx/网络错误时交易可能已经提交，必须按「未确认」处理。
+                if exc.upstream_status in (401, 403, 404, 405):
+                    continue
+                ambiguous_finalize = True
+                break
+
+        # 一旦进入 finalizetransaction，不再在异常路径里动购物车，避免掩盖现场。
+        cart_dirty = False
+
+        if finalize_payload is None:
+            if ambiguous_finalize:
+                raise SteamPurchaseUnconfirmed(
+                    "Steam checkout did not confirm the final transaction",
+                    transid=transid,
+                )
+            raise SteamServiceError(
+                "Steam checkout could not complete the wallet transaction",
+                status_code=502,
+                code="purchase_finalize_failed",
+            ) from last_error
+        if not _success_flag(finalize_payload.get("success")):
+            raise _classify_checkout_error(
+                finalize_payload,
+                "Steam rejected the wallet transaction",
+                default_code="purchase_finalize_failed",
+            )
+
+        verified = False
+        try:
+            status_payload = _purchase_request_json(
+                f"{STEAM_STORE_BASE}/api/gettransactionstatus/",
+                method="GET",
+                params={"cc": country, "l": language, "transid": transid},
+                jar=jar,
+                timeout=remaining(),
+            )
+            verified = _success_flag(status_payload.get("success")) and status_payload.get(
+                "purchaseresultdetail"
+            ) in (0, "0", None)
+        except SteamServiceError:
+            # 交易已完成，校验失败只影响审计，不影响「已扣款」的判断。
+            verified = False
+
+        return {
+            "transid": transid,
+            "total_cents": total_cents,
+            "base_cents": base_cents,
+            "discount_cents": discount_cents,
+            "currency": currency,
+            "formatted_total": formatted_total,
+            "cart_subtotal_cents": cart_subtotal_cents,
+            "quoted_packages": quoted_packages,
+            "verified": verified,
+            "dry_run": False,
+            "direct_gift": True,
+        }
+    finally:
+        if cart_dirty:
+            safe_cleanup_cart()
+
+
+def quote_gift_item(
+    *,
+    app_id: int = 0,
+    package_id: int | None = None,
+    bundle_id: int | None = None,
+    recipient_steam_id: str,
+    recipient_name: str | None = None,
+    access_token: str,
+    refresh_access_token: Callable[[], str] | None = None,
+    checkout_session_loader: Callable[[bool], tuple[CookieJar, str]] | None = None,
+    session_id: str = "",
+    login_secure: str = "",
+    cookie_jar: CookieJar | None = None,
+    country: str = "CN",
+    language: str = "english",
+    timeout: float | None = None,
+) -> dict:
+    """按指定收礼人实时试算礼物价格与可赠资格（绝不触碰 finalizetransaction）。"""
+
+    result = purchase_gift_copy(
+        app_id,
+        package_id=package_id,
+        bundle_id=bundle_id,
+        recipient_steam_id=recipient_steam_id,
+        recipient_name=recipient_name,
+        access_token=access_token,
+        refresh_access_token=refresh_access_token,
+        checkout_session_loader=checkout_session_loader,
+        session_id=session_id,
+        login_secure=login_secure,
+        cookie_jar=cookie_jar,
+        country=country,
+        language=language,
+        expected_cents=None,
+        expected_currency=None,
+        dry_run=True,
+        allow_price_discovery=True,
+        timeout=timeout,
+    )
     return {
-        "transid": transid,
-        "total_cents": total_cents,
-        "currency": currency,
-        "verified": verified,
-        "dry_run": False,
+        "item_type": "bundle" if bundle_id is not None else "package",
+        "package_id": package_id,
+        "bundle_id": bundle_id,
+        "total_cents": result.get("total_cents"),
+        "base_cents": result.get("base_cents"),
+        "discount_cents": result.get("discount_cents"),
+        "currency": result.get("currency"),
+        "formatted_total": result.get("formatted_total"),
+        "quoted_packages": result.get("quoted_packages") or [],
+        "cart_subtotal_cents": result.get("cart_subtotal_cents"),
     }
 
 
 # --- 供其它模块（社区奖励 / 服务账号）复用的公开 HTTP 与 Cookie 助手 ---
-
-
-def browser_user_agent() -> str:
-    return _BROWSER_USER_AGENT
 
 
 def request_json_get(
@@ -1902,25 +2814,6 @@ def request_json_post(
         return json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise SteamServiceError("Steam returned an invalid JSON response", status_code=502) from exc
-
-
-def request_text_get(
-    url: str,
-    params: dict[str, object] | None = None,
-    headers: dict[str, str] | None = None,
-    timeout: float | None = None,
-) -> tuple[str, str]:
-    """公开的文本 GET 助手，返回 (body, final_url)；用于解析商店 HTML。"""
-
-    request_headers = {
-        "Accept": "text/html,application/xhtml+xml,application/json",
-        "User-Agent": _BROWSER_USER_AGENT,
-    }
-    if headers:
-        request_headers.update(headers)
-    request = Request(_build_url(url, params), headers=request_headers, method="GET")
-    body, final_url = _request(request, timeout=timeout)
-    return body.decode("utf-8", errors="replace"), final_url
 
 
 def request_text_get_with_jar(

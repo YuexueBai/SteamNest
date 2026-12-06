@@ -12,9 +12,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone, tzinfo
+from datetime import datetime, tzinfo
 from typing import Any, Literal
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -22,11 +21,10 @@ from sqlalchemy.orm import Session
 from app import config, service_accounts
 from app.domain_types import MailMode
 from app.framework.contracts import AppError
+from app.framework.refresh import resolve_timezone
 from app.models import MailDailyQuota
 from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
-
-_SHANGHAI_FALLBACK_NAMES = {"asia/shanghai", "asia/chongqing", "prc", "cst", "utc+8", "+08:00"}
 
 
 @dataclass(frozen=True)
@@ -70,16 +68,9 @@ def mask_email(address: str | None) -> str | None:
 
 
 def quota_timezone() -> tzinfo:
-    """解析发信日计数时区；Windows 无 tzdata 时对 Asia/Shanghai 与 UTC 做安全回退。"""
+    """解析发信日计数时区；Windows 无 tzdata 时复用框架层东八区回退逻辑。"""
 
-    tz_name = (config.MAIL_QUOTA_TIMEZONE or "Asia/Shanghai").strip()
-    try:
-        return ZoneInfo(tz_name)
-    except ZoneInfoNotFoundError:
-        lowered = tz_name.lower()
-        if lowered in _SHANGHAI_FALLBACK_NAMES:
-            return timezone(timedelta(hours=8))
-        return timezone.utc
+    return resolve_timezone(config.MAIL_QUOTA_TIMEZONE or "Asia/Shanghai")
 
 
 def quota_date_today(now: datetime | None = None) -> str:

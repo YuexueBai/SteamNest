@@ -30,7 +30,7 @@ from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
 
-# 兼容常量别名（权威定义位于 app.domain_types.FriendRequestStatus）。
+# 模块内短别名（权威定义位于 app.domain_types.FriendRequestStatus）。
 PENDING = FriendRequestStatus.PENDING.value
 ACCEPTED = FriendRequestStatus.ACCEPTED.value
 CANCELLED = FriendRequestStatus.CANCELLED.value

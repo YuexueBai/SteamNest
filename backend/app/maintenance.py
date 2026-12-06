@@ -1,44 +1,116 @@
-"""应用级后台维护调度器。
+"""应用级后台维护与统一拉取调度器。
 
-将原本散落在 ``friend_requests`` 与 ``game_orders`` 中的周期性后台任务统一汇聚到本模块，
-使各业务领域模块专注于自身规则，由调度层显式编排生命周期内的定期维护：
+将原本散落在各业务模块中的周期性后台任务与外部 Steam 拉取策略统一汇聚到本模块，
+由 30 秒常规维护循环按功能开关联动编排：
 
 1. ``steam_maintenance_loop``：
-   - 游戏功能开启时按 TTL 刷新服务账号好友长期缓存并核销已接受的好友请求
+   - 每日北京时间 04:00 定时拉取：游戏推荐列表、社区奖励目录、服务账号资料
+   - 常规 30 分钟保底 + 订单脏标记 30 秒合并节流：服务账号钱包余额、服务账号 Steam 点数
+   - 分频同步服务账号好友缓存：有 ``pending`` 好友请求时 30 秒核销，无请求时 30 分钟保底
    - 取消超时的服务账号好友请求，释放好友位
    - 取消超时的未支付游戏订单与社区奖励订单，释放钱包/点数预占
    - 补偿滞留的 ``paid`` / 超时 ``delivering`` 社区奖励订单
+   - 清理过期邮箱验证码
 2. ``game_order_retry_loop``：
    - 定期扫描已支付但尚未送出的游戏订单，覆盖回调后台任务丢失或进程重启场景
+3. ``warmup_cached_snapshots``：
+   - 应用启动时非阻塞把 L3 SQLite 已有快照预热进 L1 内存，实现零上游请求热恢复
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+from typing import Any
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import (
     award_orders,
+    award_service,
+    config,
     email_verification,
     features,
     friend_requests,
     game_orders,
     service_accounts,
     service_friends,
+    steam_store_cache,
 )
-from app.config import (
-    STEAM_MAINTENANCE_INTERVAL_SECONDS,
-    STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS,
-)
+from app.config import STEAM_MAINTENANCE_INTERVAL_SECONDS
 from app.database import SessionLocal
-from app.domain_types import FeatureKey, FriendRequestStatus
-from app.models import ServiceFriendRequest
+from app.domain_types import (
+    AwardOrderStatus,
+    FeatureKey,
+    FriendRequestStatus,
+    GameOrderStatus,
+)
+from app.framework.cache import app_cache
+from app.framework.refresh import refresh_coordinator
+from app.models import AwardOrder, CacheSnapshot, GameOrder, ServiceFriendRequest
+from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
 
 logger = logging.getLogger(__name__)
+
+_VALID_REFRESH_TARGETS = frozenset(
+    {
+        "all",
+        "featured",
+        "award_catalog",
+        "wallet_balance",
+        "award_points",
+        "provider_profiles",
+        "service_friends",
+    }
+)
+
+
+def _pending_friend_request_service_ids(db: Session) -> set[str]:
+    rows = db.scalars(
+        select(ServiceFriendRequest.service_steam_id)
+        .where(ServiceFriendRequest.status == FriendRequestStatus.PENDING)
+        .distinct()
+    ).all()
+    return {str(sid) for sid in rows if sid}
+
+
+def _has_active_game_orders(db: Session) -> bool:
+    return (
+        db.scalar(
+            select(GameOrder.id)
+            .where(
+                GameOrder.status.in_(
+                    (GameOrderStatus.PENDING_PAYMENT, GameOrderStatus.PAID)
+                )
+            )
+            .limit(1)
+        )
+        is not None
+    )
+
+
+def _has_active_award_orders(db: Session) -> bool:
+    return (
+        db.scalar(
+            select(AwardOrder.id)
+            .where(
+                AwardOrder.status.in_(
+                    (
+                        AwardOrderStatus.PENDING_PAYMENT,
+                        AwardOrderStatus.PAID,
+                        AwardOrderStatus.DELIVERING,
+                        AwardOrderStatus.PARTIALLY_DELIVERED,
+                        AwardOrderStatus.FAILED,
+                    )
+                )
+            )
+            .limit(1)
+        )
+        is not None
+    )
 
 
 def _refresh_service_friend_caches(db: Session) -> None:
@@ -48,13 +120,15 @@ def _refresh_service_friend_caches(db: Session) -> None:
         logger.info("Service friend cache refresh skipped: %s", exc.detail)
         return
 
+    active_pending_ids = _pending_friend_request_service_ids(db)
     for account in accounts:
         try:
-            if not service_friends.cache_needs_refresh(
-                db,
-                account.steam_id,
-                STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS,
-            ):
+            ttl = (
+                config.STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS
+                if account.steam_id in active_pending_ids
+                else config.STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS
+            )
+            if not service_friends.cache_needs_refresh(db, account.steam_id, ttl):
                 continue
             friends, service_steam_id, _ = service_friends.sync_service_friends(
                 db, account.steam_id
@@ -70,6 +144,112 @@ def _refresh_service_friend_caches(db: Session) -> None:
                 account.steam_id,
                 exc.detail,
             )
+
+
+def _refresh_daily_featured_games(db: Session, *, game_shop_enabled: bool) -> None:
+    if not game_shop_enabled:
+        return
+    try:
+        refreshed, reason = steam_store_cache.refresh_featured_games_if_due(db=db)
+        if refreshed:
+            logger.info("Refreshed daily Steam featured games (reason=%s)", reason)
+    except SteamServiceError as exc:
+        logger.info("Daily Steam featured games refresh skipped: %s", exc.detail)
+    except Exception:  # noqa: BLE001
+        logger.exception("Daily Steam featured games refresh failed")
+
+
+def _refresh_wallet_balances(db: Session, *, active: bool) -> None:
+    if not active:
+        return
+    try:
+        accounts = service_accounts.list_accounts()
+    except SteamServiceError as exc:
+        logger.info("Wallet balance refresh skipped: %s", exc.detail)
+        return
+
+    for account in accounts:
+        try:
+            refreshed, reason = service_accounts.refresh_wallet_balance_if_due(
+                account, db=db
+            )
+            if refreshed:
+                logger.info(
+                    "Refreshed wallet balance for %s (reason=%s)",
+                    account.steam_id,
+                    reason,
+                )
+        except SteamServiceError as exc:
+            logger.info(
+                "Wallet balance refresh skipped for %s: %s",
+                account.steam_id,
+                exc.detail,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Wallet balance refresh failed for %s", account.steam_id)
+
+
+def _refresh_award_catalog_and_points(
+    db: Session, *, rewards_enabled: bool, has_active_orders: bool
+) -> None:
+    if not (rewards_enabled or has_active_orders):
+        return
+    try:
+        accounts = service_accounts.list_accounts()
+    except SteamServiceError as exc:
+        logger.info("Award catalog/points refresh skipped: %s", exc.detail)
+        return
+
+    if rewards_enabled:
+        try:
+            refreshed, reason = award_service.refresh_awards_catalog_if_due(
+                accounts, db=db
+            )
+            if refreshed:
+                logger.info(
+                    "Refreshed daily community award catalog (reason=%s)", reason
+                )
+                app_cache.invalidate(tags=("award_showcase",))
+        except SteamServiceError as exc:
+            logger.info("Daily award catalog refresh skipped: %s", exc.detail)
+        except Exception:  # noqa: BLE001
+            logger.exception("Daily award catalog refresh failed")
+
+    points_changed = False
+    for account in accounts:
+        try:
+            refreshed, reason = award_service.refresh_points_if_due(account, db=db)
+            if refreshed:
+                points_changed = True
+                logger.info(
+                    "Refreshed Steam points for %s (reason=%s)",
+                    account.steam_id,
+                    reason,
+                )
+        except SteamServiceError as exc:
+            logger.info(
+                "Steam points refresh skipped for %s: %s",
+                account.steam_id,
+                exc.detail,
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Steam points refresh failed for %s", account.steam_id)
+
+    if points_changed:
+        app_cache.invalidate(tags=("award_showcase",))
+
+
+def _refresh_provider_profiles(db: Session, *, active: bool) -> None:
+    if not active:
+        return
+    try:
+        refreshed, reason = service_accounts.refresh_provider_profiles_if_due(db=db)
+        if refreshed:
+            logger.info("Refreshed daily provider profiles (reason=%s)", reason)
+    except SteamServiceError as exc:
+        logger.info("Daily provider profiles refresh skipped: %s", exc.detail)
+    except Exception:  # noqa: BLE001
+        logger.exception("Daily provider profiles refresh failed")
 
 
 def _expire_overdue_friend_requests(db: Session, *, game_shop_enabled: bool) -> None:
@@ -143,16 +323,207 @@ def _cleanup_email_verification_codes(db: Session) -> None:
         db.rollback()
 
 
+_WARMUP_CATEGORY_TAGS: dict[str, tuple[str, ...]] = {
+    "steam_featured": ("steam_store", "steam_featured"),
+    "service_wallet_balance": ("service_wallet_balance",),
+    "award_points": ("award_service", "award_points"),
+    "award_catalog": ("award_service", "award_catalog"),
+    "provider_profiles": ("provider_profiles",),
+}
+
+
+def warmup_cached_snapshots() -> int:
+    """启动时把 SQLite L3 已有快照加载进进程内 L1，零上游请求实现冷启动热恢复。"""
+
+    db = SessionLocal()
+    loaded = 0
+    try:
+        rows = list(
+            db.scalars(
+                select(CacheSnapshot).where(CacheSnapshot.payload_json.is_not(None))
+            ).all()
+        )
+        now = utc_now()
+        for row in rows:
+            if not row.payload_json:
+                continue
+            try:
+                payload = json.loads(row.payload_json)
+            except (TypeError, ValueError):
+                continue
+            remaining_ttl = (
+                max(1.0, (ensure_utc(row.expires_at) - now).total_seconds())
+                if row.expires_at is not None
+                else 300.0
+            )
+            stale_ttl = (
+                max(
+                    0.0,
+                    (ensure_utc(row.stale_until) - now).total_seconds() - remaining_ttl,
+                )
+                if row.stale_until is not None
+                else 86400.0
+            )
+            tags = _WARMUP_CATEGORY_TAGS.get(row.category, (row.category,))
+            app_cache.set(
+                row.cache_key,
+                payload,
+                ttl=remaining_ttl,
+                swr_ttl=stale_ttl,
+                tags=tags,
+                use_redis=False,
+            )
+            loaded += 1
+        if loaded:
+            logger.info("Warmed up %s L3 cache snapshot(s) into L1 memory", loaded)
+        return loaded
+    except Exception:  # noqa: BLE001
+        logger.exception("Cache snapshot warmup failed")
+        return loaded
+    finally:
+        db.close()
+
+
+def trigger_manual_cache_refresh(
+    db: Session, target: str = "all"
+) -> dict[str, Any]:
+    """管理端手动触发缓存刷新（带冷却保护，防止误点高频穿透 Steam）。"""
+
+    normalized = (target or "all").strip().lower()
+    if normalized not in _VALID_REFRESH_TARGETS:
+        raise ValueError(
+            f"Unsupported refresh target: {target!r}. "
+            f"Allowed: {', '.join(sorted(_VALID_REFRESH_TARGETS))}"
+        )
+
+    cooldown = config.STEAM_MANUAL_REFRESH_COOLDOWN_SECONDS
+    if not app_cache.try_acquire_cooldown(
+        f"cooldown:admin_refresh:{normalized}", cooldown
+    ):
+        raise SteamServiceError(
+            f"Manual refresh for '{normalized}' is cooling down; try again in a few seconds",
+            status_code=429,
+            code="refresh_cooldown",
+        )
+
+    results: dict[str, Any] = {}
+    targets = (
+        [
+            "featured",
+            "award_catalog",
+            "wallet_balance",
+            "award_points",
+            "provider_profiles",
+            "service_friends",
+        ]
+        if normalized == "all"
+        else [normalized]
+    )
+
+    try:
+        accounts = service_accounts.list_accounts()
+    except SteamServiceError as exc:
+        accounts = []
+        if normalized in (
+            "award_catalog",
+            "wallet_balance",
+            "award_points",
+            "provider_profiles",
+            "service_friends",
+        ):
+            raise exc
+
+    for item in targets:
+        try:
+            if item == "featured":
+                steam_store_cache.refresh_featured_games_if_due(force=True, db=db)
+                results[item] = {"ok": True}
+            elif item == "award_catalog":
+                award_service.refresh_awards_catalog_if_due(
+                    accounts, force=True, db=db
+                )
+                app_cache.invalidate(tags=("award_showcase",))
+                results[item] = {"ok": True}
+            elif item == "wallet_balance":
+                account_results: dict[str, str] = {}
+                for acc in accounts:
+                    try:
+                        service_accounts.refresh_wallet_balance_if_due(
+                            acc, force=True, db=db
+                        )
+                        account_results[acc.steam_id] = "ok"
+                    except SteamServiceError as exc:
+                        account_results[acc.steam_id] = exc.detail
+                all_ok = all(v == "ok" for v in account_results.values())
+                results[item] = {"ok": all_ok, "accounts": account_results}
+            elif item == "award_points":
+                point_results: dict[str, str] = {}
+                for acc in accounts:
+                    try:
+                        award_service.refresh_points_if_due(acc, force=True, db=db)
+                        point_results[acc.steam_id] = "ok"
+                    except SteamServiceError as exc:
+                        point_results[acc.steam_id] = exc.detail
+                app_cache.invalidate(tags=("award_showcase",))
+                all_ok = all(v == "ok" for v in point_results.values())
+                results[item] = {"ok": all_ok, "accounts": point_results}
+            elif item == "provider_profiles":
+                service_accounts.refresh_provider_profiles_if_due(force=True, db=db)
+                results[item] = {"ok": True}
+            elif item == "service_friends":
+                friend_results: dict[str, str] = {}
+                for acc in accounts:
+                    try:
+                        friends, sid, _ = service_friends.sync_service_friends(
+                            db, acc.steam_id
+                        )
+                        friend_requests.reconcile_accepted(
+                            db, sid, {f.friend_steam_id for f in friends}
+                        )
+                        friend_results[acc.steam_id] = f"ok ({len(friends)})"
+                    except SteamServiceError as exc:
+                        friend_results[acc.steam_id] = exc.detail
+                all_ok = all(v.startswith("ok ") for v in friend_results.values())
+                results[item] = {"ok": all_ok, "accounts": friend_results}
+        except SteamServiceError as exc:
+            results[item] = {"ok": False, "error": exc.detail}
+
+    return {
+        "target": normalized,
+        "results": results,
+        "overview": refresh_coordinator.status_overview(db=db),
+    }
+
+
 def run_steam_maintenance_once() -> None:
-    """执行一轮全站后台维护：好友缓存刷新、超时清理与奖励异步履约补偿。"""
+    """执行一轮全站后台维护与统一拉取调度。"""
 
     db = SessionLocal()
     try:
         game_shop_enabled = features.is_feature_enabled(db, FeatureKey.GAME_SHOP)
-        # 仅在游戏出售功能开启时高频同步服务账号好友缓存，非游戏模式下零无效 Steam 请求。
+        rewards_enabled = features.is_feature_enabled(
+            db, FeatureKey.COMMUNITY_REWARDS
+        )
+        has_active_game = _has_active_game_orders(db)
+        has_active_award = _has_active_award_orders(db)
+
+        # 1. 每日定时拉取 + 30m/30s 脏刷新调度（严格受功能开关与活跃订单约束）。
+        _refresh_daily_featured_games(db, game_shop_enabled=game_shop_enabled)
+        _refresh_wallet_balances(db, active=game_shop_enabled or has_active_game)
+        _refresh_award_catalog_and_points(
+            db,
+            rewards_enabled=rewards_enabled,
+            has_active_orders=has_active_award,
+        )
+        _refresh_provider_profiles(
+            db, active=game_shop_enabled or rewards_enabled
+        )
+
+        # 2. 好友缓存分频刷新（无 pending 30 分钟保底，有 pending 30 秒核销）。
         if game_shop_enabled:
             _refresh_service_friend_caches(db)
 
+        # 3. 常规超时清理与履约补偿。
         _expire_overdue_friend_requests(db, game_shop_enabled=game_shop_enabled)
         _expire_overdue_game_orders(db, game_shop_enabled=game_shop_enabled)
         _expire_overdue_award_orders(db)

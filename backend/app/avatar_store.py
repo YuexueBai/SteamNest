@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Any
 
 from app.framework.media import AsyncMediaPipeline
 
@@ -43,10 +42,6 @@ def ensure_storage() -> Path:
     return _pipeline.ensure_storage()
 
 
-def read_manifest() -> dict[str, Any]:
-    return _pipeline.read_manifest()
-
-
 def cached_url(kind: str, steam_id: str) -> str | None:
     return _pipeline.cached_url(kind, steam_id)
 
@@ -57,15 +52,6 @@ def cached_name(kind: str, steam_id: str) -> str | None:
 
 def save_name(kind: str, steam_id: str, name: str | None) -> None:
     _pipeline.save_name(kind, steam_id, name)
-
-
-def save_avatar(
-    kind: str,
-    steam_id: str,
-    source_url: str | None,
-    name: str | None = None,
-) -> str | None:
-    return _pipeline.save_sync(kind, steam_id, source_url, name)
 
 
 def localize_url(

@@ -1,7 +1,7 @@
 # 游戏赠送：去库存化与余额预扣履约（实现说明）
 
-> 状态：已锁定，可直接执行。本文是给**无上下文执行者**的完整说明，所有需要拍板的点
-> 已在第 0 节给出结论，执行时不要再引入其它库存口径、兼容开关或旧流程回退。
+> **Status: Archived（历史阶段说明）**  
+> 自动购买现已全面升级为 `IAccountCartService` 直发礼物流，旧 753/1 库存副本链路已移除；现行代码见 `backend/app/steam_service.py` 与 `backend/app/game_orders.py`。
 >
 > 仓库：`E:\projects2\SteamNest`（FastAPI + SQLAlchemy + Pydantic v2）。
 > 本文只改后端；前端契约保持兼容，新增字段前端可忽略。

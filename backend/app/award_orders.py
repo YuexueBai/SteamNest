@@ -10,6 +10,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
 from datetime import timedelta
 import logging
+import math
 import threading
 import time
 
@@ -21,7 +22,7 @@ import app.award_service as award_service
 import app.avatar_store as avatar_store
 import app.service_accounts as service_accounts
 import app.steam_service as steam_service
-from app import events
+from app import config, events
 from app.config import (
     STEAM_AWARD_DELIVERY_CONCURRENCY,
     STEAM_AWARD_DELIVERY_RETRIES,
@@ -46,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 PRODUCT_KEY = "community_award_set"
 
-# 兼容常量别名（权威定义位于 app.domain_types）。
+# 模块内短别名（权威定义位于 app.domain_types）。
 PENDING_PAYMENT = AwardOrderStatus.PENDING_PAYMENT.value
 PAID = AwardOrderStatus.PAID.value
 DELIVERING = AwardOrderStatus.DELIVERING.value
@@ -106,6 +107,36 @@ _PROVIDER_REASON_MESSAGES = {
 }
 
 
+_DELIVERY_DISABLED_ERROR = (
+    "Community award delivery is disabled by configuration; "
+    "payment confirmed without sending Steam awards"
+)
+
+
+def is_delivery_enabled() -> bool:
+    """是否执行社区奖励的最终交货步骤（Steam AddReaction）。"""
+
+    return bool(config.STEAM_AWARD_DELIVERY_ENABLED)
+
+
+def record_delivery_disabled(db: Session, order: AwardOrder) -> AwardOrder:
+    """关闭交货开关时，在 paid 订单上记录明确提示且不触发 Steam 发放。"""
+
+    with _locks.acquire(f"order:{order.id}"):
+        db.refresh(order)
+        if order.status in TERMINAL_STATUSES:
+            return order
+        _set_error(order, _DELIVERY_DISABLED_ERROR, utc_now())
+        db.commit()
+        db.refresh(order)
+    logger.info(
+        "Skipped final Steam community award delivery for order %s "
+        "(STEAM_AWARD_DELIVERY_ENABLED=false)",
+        order.id,
+    )
+    return order
+
+
 def _publish_order_event(order: AwardOrder, event_type: str, **extra: object) -> None:
     payload: dict[str, object] = {
         "order_id": order.id,
@@ -147,14 +178,10 @@ def _nickname_of(
     return account.nickname or profiles.get(account.steam_id, {}).get("personaname")
 
 
-def _currency_symbol(currency: str) -> str:
-    return {"CNY": "¥", "USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥"}.get(
-        currency, f"{currency} "
-    )
-
-
 def format_price(cents: int, currency: str) -> str:
-    return f"{_currency_symbol(currency)}{cents / 100:.2f}".strip()
+    from app.game_pricing import format_price_cents
+
+    return format_price_cents(cents, currency)
 
 
 def compute_price_cents(points: int, price_cents_per_1000_points: int) -> int:
@@ -177,7 +204,6 @@ def ensure_pricing(db: Session) -> AwardPricing:
     now = utc_now()
     pricing = AwardPricing(
         product_key=PRODUCT_KEY,
-        free_mode=True,
         currency="CNY",
         price_cents_per_1000_points=100,
         updated_at=now,
@@ -200,13 +226,10 @@ def get_pricing(db: Session) -> AwardPricing:
 def update_pricing(
     db: Session,
     *,
-    free_mode: bool | None = None,
     price_cents_per_1000_points: int | None = None,
     currency: str | None = None,
 ) -> AwardPricing:
     pricing = ensure_pricing(db)
-    if free_mode is not None:
-        pricing.free_mode = bool(free_mode)
     if price_cents_per_1000_points is not None:
         if price_cents_per_1000_points < 0:
             raise SteamServiceError(
@@ -221,13 +244,9 @@ def update_pricing(
     pricing.updated_at = utc_now()
     db.commit()
     db.refresh(pricing)
-    # 改价/切免费模式后立即失效公开目录快照，避免最长 5 分钟价格不一致。
+    # 改价后立即失效公开目录快照，避免最长 5 分钟价格不一致。
     app_cache.invalidate(tags=(_PRICING_CACHE_TAG,))
     return pricing
-
-
-def is_free_mode(db: Session) -> bool:
-    return bool(ensure_pricing(db).free_mode)
 
 
 # --- 点数占用与历史赠送查询 ---
@@ -293,23 +312,27 @@ def gifted_reactionids_by_provider(
 
 
 def _has_incomplete_order(db: Session, user_id: int) -> bool:
-    return (
-        db.scalar(
-            select(AwardOrder.id).where(
-                AwardOrder.user_id == user_id,
-                AwardOrder.status.in_(INCOMPLETE_STATUSES),
+    statement = select(AwardOrder.id).where(
+        AwardOrder.user_id == user_id,
+        AwardOrder.status.in_(INCOMPLETE_STATUSES),
+    )
+    if not is_delivery_enabled():
+        # 本地调试关闭最终交货开关时，已支付并主动跳过交货的订单不阻塞继续下单测试支付流程。
+        statement = statement.where(
+            or_(
+                AwardOrder.status != PAID,
+                AwardOrder.error.is_(None),
+                AwardOrder.error != _DELIVERY_DISABLED_ERROR,
             )
         )
-        is not None
-    )
+    return db.scalar(statement) is not None
 
 
 # --- 并行上游读取助手 ---
 
 
 def _require_public_profile(target_steam_id: str) -> dict:
-    summaries = steam_service.fetch_player_summaries([target_steam_id])
-    summary = summaries.get(target_steam_id)
+    summary = service_accounts.fetch_cached_user_summary(target_steam_id)
     if not isinstance(summary, dict):
         raise SteamServiceError(
             "Steam profile was not found",
@@ -519,7 +542,7 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
     list_price_cents = compute_price_cents(
         total_points, pricing.price_cents_per_1000_points
     )
-    price_cents = 0 if pricing.free_mode else list_price_cents
+    price_cents = list_price_cents
 
     return {
         "product_key": PRODUCT_KEY,
@@ -537,12 +560,10 @@ def build_offer(db: Session, user_id: int, *, force_points: bool = False) -> dic
         "total_points": total_points,
         "pricing": {
             "product_key": PRODUCT_KEY,
-            "free_mode": bool(pricing.free_mode),
             "currency": pricing.currency,
             "price_cents_per_1000_points": pricing.price_cents_per_1000_points,
             "updated_at": pricing.updated_at,
         },
-        "free_mode": bool(pricing.free_mode),
         "currency": pricing.currency,
         "price_cents_per_1000_points": pricing.price_cents_per_1000_points,
         "list_price_cents": list_price_cents,
@@ -617,7 +638,6 @@ def _build_showcase_uncached(db: Session) -> dict:
         "product_key": PRODUCT_KEY,
         "pricing": {
             "product_key": PRODUCT_KEY,
-            "free_mode": bool(pricing.free_mode),
             "currency": pricing.currency,
             "price_cents_per_1000_points": pricing.price_cents_per_1000_points,
             "updated_at": pricing.updated_at,
@@ -716,7 +736,8 @@ def create_order(
         f_obtained = pool.submit(
             award_service.fetch_target_reactions, account, binding.steam_id
         )
-        f_points = pool.submit(award_service.fetch_points, account, force=True)
+        # 方案 A：下单默认读取缓存点数 + 本地预占；仅余量吃紧时在锁外兜底强刷一次。
+        f_points = pool.submit(award_service.fetch_points, account, force=False)
 
         awards = f_awards.result()
         obtained = f_obtained.result()
@@ -740,95 +761,132 @@ def create_order(
             code="no_awards_remaining",
         )
 
+    # 方案 A 临界兜底检查（锁外执行）：估算可用点数不足「所需 × 1.2」时强刷一次点数防超卖。
+    did_force_refresh = False
+    estimated_required = sum(
+        remaining_by_id[rid]["points_cost"]
+        for rid in selected
+        if rid in remaining_by_id
+    )
+    if estimated_required > 0:
+        estimated_reserved = reserved_points(db, account.steam_id)
+        tight_threshold = int(
+            math.ceil(estimated_required * config.STEAM_ORDER_TIGHT_BALANCE_RATIO)
+        )
+        if points - estimated_reserved < tight_threshold:
+            try:
+                points = award_service.fetch_points(account, force=True)
+                did_force_refresh = True
+            except SteamServiceError as exc:
+                reason = (
+                    "cookie_expired"
+                    if exc.code == "cookie_expired"
+                    else "points_unavailable"
+                )
+                raise _provider_error(reason) from exc
+
     provider_nickname = (
         account.nickname
         or avatar_store.cached_name(avatar_store.KIND_PROVIDERS, account.steam_id)
     )
 
-    # 锁内仅执行 DB 原子校验与落库（毫秒级，且只锁当前用户与当前服务账号）。
-    with _locks.acquire_many(f"user:{user_id}", f"provider:{account.steam_id}"):
-        expire_pending_orders(db, user_id=user_id)
+    # 锁内仅执行 DB 原子校验与落库（毫秒级，且只锁当前用户与当前服务账号）；
+    # 若并发下单导致入锁后的真实可用点数落入 < 1.2x 吃紧区间，则先释放锁到锁外强刷一次再重试入锁。
+    order: AwardOrder | None = None
+    for _ in range(2):
+        needs_refresh_outside_lock = False
+        with _locks.acquire_many(f"user:{user_id}", f"provider:{account.steam_id}"):
+            expire_pending_orders(db, user_id=user_id)
 
-        gifted = gifted_reactionids_by_provider(
-            db, binding.steam_id, [account.steam_id]
-        )[account.steam_id]
-        if any(rid not in remaining_by_id or rid in gifted for rid in selected):
-            raise SteamServiceError(
-                "Some selected community awards are no longer available",
-                status_code=409,
-                code="award_unavailable",
-            )
-
-        required_points = sum(remaining_by_id[rid]["points_cost"] for rid in selected)
-        reserved = reserved_points(db, account.steam_id)
-        if points - reserved < required_points:
-            raise _provider_error("insufficient_points")
-
-        if _has_incomplete_order(db, user_id):
-            raise SteamServiceError(
-                "You already have an unfinished community award order",
-                status_code=409,
-                code="unfinished_order",
-            )
-
-        pricing = ensure_pricing(db)
-        now = utc_now()
-        list_price_cents = compute_price_cents(
-            required_points, pricing.price_cents_per_1000_points
-        )
-        price_cents = 0 if pricing.free_mode else list_price_cents
-
-        order = AwardOrder(
-            user_id=user_id,
-            provider_steam_id=account.steam_id,
-            provider_nickname=(provider_nickname or "")[:128] or None,
-            target_steam_id=binding.steam_id,
-            target_personaname=(summary.get("personaname") or "")[:128] or None,
-            currency=pricing.currency,
-            price_cents=price_cents,
-            list_price_cents=list_price_cents,
-            price_formatted=format_price(price_cents, pricing.currency),
-            required_points=required_points,
-            free_mode=bool(pricing.free_mode),
-            status=PENDING_PAYMENT,
-            points_before=points,
-            created_at=now,
-            updated_at=now,
-        )
-        db.add(order)
-        db.flush()
-
-        for reactionid in selected:
-            award = remaining_by_id[reactionid]
-            db.add(
-                AwardOrderItem(
-                    order_id=order.id,
-                    reactionid=reactionid,
-                    title=award["title"],
-                    points_cost=award["points_cost"],
-                    status=ITEM_PENDING,
+            gifted = gifted_reactionids_by_provider(
+                db, binding.steam_id, [account.steam_id]
+            )[account.steam_id]
+            if any(rid not in remaining_by_id or rid in gifted for rid in selected):
+                raise SteamServiceError(
+                    "Some selected community awards are no longer available",
+                    status_code=409,
+                    code="award_unavailable",
                 )
+
+            required_points = sum(remaining_by_id[rid]["points_cost"] for rid in selected)
+            reserved = reserved_points(db, account.steam_id)
+            tight_threshold = int(
+                math.ceil(required_points * config.STEAM_ORDER_TIGHT_BALANCE_RATIO)
             )
+            if not did_force_refresh and (points - reserved) < tight_threshold:
+                needs_refresh_outside_lock = True
+            else:
+                if points - reserved < required_points:
+                    raise _provider_error("insufficient_points")
 
-        if order.free_mode:
-            order.status = PAID
-            order.paid_at = now
-            order.expires_at = None
-            order.payment_reference = "free_mode"
-        else:
-            order.expires_at = now + timedelta(seconds=STEAM_AWARD_ORDER_HOLD_SECONDS)
+                if _has_incomplete_order(db, user_id):
+                    raise SteamServiceError(
+                        "You already have an unfinished community award order",
+                        status_code=409,
+                        code="unfinished_order",
+                    )
 
-        db.commit()
-        db.refresh(order)
-        _publish_order_event(order, events.AWARD_ORDER_CREATED)
-        if order.free_mode:
-            _publish_order_event(order, events.AWARD_ORDER_PAID, reason="free_mode")
+                pricing = ensure_pricing(db)
+                now = utc_now()
+                list_price_cents = compute_price_cents(
+                    required_points, pricing.price_cents_per_1000_points
+                )
+                price_cents = list_price_cents
 
-    if order.free_mode:
-        if _async_delivery_enabled():
-            dispatch_delivery(order, reason="free_mode")
-            return order
-        return deliver_order(db, order)
+                order = AwardOrder(
+                    user_id=user_id,
+                    provider_steam_id=account.steam_id,
+                    provider_nickname=(provider_nickname or "")[:128] or None,
+                    target_steam_id=binding.steam_id,
+                    target_personaname=(summary.get("personaname") or "")[:128] or None,
+                    currency=pricing.currency,
+                    price_cents=price_cents,
+                    list_price_cents=list_price_cents,
+                    price_formatted=format_price(price_cents, pricing.currency),
+                    required_points=required_points,
+                    status=PENDING_PAYMENT,
+                    points_before=points,
+                    created_at=now,
+                    updated_at=now,
+                    expires_at=now + timedelta(seconds=STEAM_AWARD_ORDER_HOLD_SECONDS),
+                )
+                db.add(order)
+                db.flush()
+
+                for reactionid in selected:
+                    award = remaining_by_id[reactionid]
+                    db.add(
+                        AwardOrderItem(
+                            order_id=order.id,
+                            reactionid=reactionid,
+                            title=award["title"],
+                            points_cost=award["points_cost"],
+                            status=ITEM_PENDING,
+                        )
+                    )
+
+                db.commit()
+                db.refresh(order)
+                award_service.mark_points_dirty(
+                    account.steam_id, "award_order_created", db=db
+                )
+                app_cache.invalidate(tags=("award_showcase",))
+                _publish_order_event(order, events.AWARD_ORDER_CREATED)
+                return order
+
+        if needs_refresh_outside_lock:
+            try:
+                points = award_service.fetch_points(account, force=True)
+                did_force_refresh = True
+            except SteamServiceError as exc:
+                reason = (
+                    "cookie_expired"
+                    if exc.code == "cookie_expired"
+                    else "points_unavailable"
+                )
+                raise _provider_error(reason) from exc
+
+    assert order is not None
     return order
 
 
@@ -997,7 +1055,9 @@ def _confirm_reactions(
     last_error: str | None = None
     for attempt in range(CONFIRM_ATTEMPTS):
         try:
-            seen |= award_service.fetch_target_reactions(account, target_steam_id)
+            seen |= award_service.fetch_target_reactions(
+                account, target_steam_id, force=True
+            )
             last_error = None
         except SteamServiceError as exc:
             last_error = exc.detail
@@ -1057,6 +1117,14 @@ def deliver_order_by_id(order_id: int) -> AwardOrder | None:
             return order
         if order.status == PENDING_PAYMENT:
             return order
+        if not is_delivery_enabled():
+            if order.status == PAID:
+                return record_delivery_disabled(db, order)
+            logger.info(
+                "Async award delivery skipped for order %s (STEAM_AWARD_DELIVERY_ENABLED=false)",
+                order_id,
+            )
+            return order
         return deliver_order(db, order)
     except SteamServiceError as exc:
         logger.warning(
@@ -1073,6 +1141,14 @@ def deliver_order_by_id(order_id: int) -> AwardOrder | None:
 
 def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
     """原子声明 `delivering` 后锁外执行全部 Steam HTTP 交付；跨进程防并发重复赠送。"""
+
+    if not is_delivery_enabled():
+        record_delivery_disabled(db, order)
+        raise SteamServiceError(
+            _DELIVERY_DISABLED_ERROR,
+            status_code=409,
+            code="award_delivery_disabled",
+        )
 
     # 阶段 1：锁内原子领取交付权（毫秒级），随后立即释放内存锁，锁外执行全部 Steam HTTP。
     with _locks.acquire(f"order:{order.id}"):
@@ -1106,9 +1182,18 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
                 return order
 
         try:
-            points_before = award_service.fetch_points(account, force=True)
+            pending_cost = sum(
+                item.points_cost for item in order.items if item.status != ITEM_SENT
+            )
+            points_before = award_service.fetch_points(account, force=False)
+            if (
+                pending_cost > 0
+                and points_before
+                < int(math.ceil(pending_cost * config.STEAM_ORDER_TIGHT_BALANCE_RATIO))
+            ):
+                points_before = award_service.fetch_points(account, force=True)
             obtained = award_service.fetch_target_reactions(
-                account, order.target_steam_id
+                account, order.target_steam_id, force=True
             )
         except SteamServiceError as exc:
             with _locks.acquire(f"order:{order.id}"):
@@ -1169,11 +1254,21 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             obtained_after = obtained
             confirm_error = None
 
-        points_after: int | None = None
-        try:
-            points_after = award_service.fetch_points(account, force=True)
-        except SteamServiceError as exc:
-            logger.info("Reading points after award delivery failed: %s", exc.detail)
+        award_service.update_target_reactions_cache(
+            order.target_steam_id, obtained_after
+        )
+
+        # 本次新送出的奖励点数；乐观扣减放在阶段 3 订单事务提交之后执行，避免提前提交业务 Session。
+        newly_sent_points = sum(
+            item.points_cost
+            for item in deliverable
+            if item.reactionid in obtained_after
+        )
+        estimated_points_after = (
+            max(points_before - newly_sent_points, 0)
+            if points_before is not None
+            else None
+        )
 
         # 阶段 3：锁内原子落库最终交付结果。
         with _locks.acquire(f"order:{order.id}"):
@@ -1189,8 +1284,8 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
                         or "Steam did not confirm the community award was delivered"
                     )[:500]
 
-            if points_after is not None:
-                order.points_after = points_after
+            if estimated_points_after is not None:
+                order.points_after = estimated_points_after
             elif order.points_before is not None:
                 spent = sum(
                     item.points_cost
@@ -1225,7 +1320,15 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
             db.commit()
             db.refresh(order)
             _publish_delivery_event(order, error=(order.error or "")[:200] or None)
-            return order
+
+        # 订单事务已原子提交：使用独立短会话乐观扣减本地缓存点数并标脏，交由后台 30 秒窗口回源对账。
+        award_service.optimistic_deduct_points(
+            account.steam_id,
+            newly_sent_points,
+            reason="award_order_delivered",
+        )
+        app_cache.invalidate(tags=("award_showcase",))
+        return order
     except Exception as exc:  # noqa: BLE001 - 兜底防止订单永久滞留 delivering
         logger.exception("Award delivery crashed for order %s", order.id)
         with _locks.acquire(f"order:{order.id}"):
@@ -1275,7 +1378,13 @@ def mark_paid(
             order.error = None
             db.commit()
             db.refresh(order)
+            award_service.mark_points_dirty(
+                order.provider_steam_id, "award_order_paid", db=db
+            )
             _publish_order_event(order, events.AWARD_ORDER_PAID)
+
+    if not is_delivery_enabled():
+        return record_delivery_disabled(db, order)
 
     if _async_delivery_enabled():
         if order.status in (PAID, PARTIALLY_DELIVERED, FAILED):
@@ -1291,7 +1400,10 @@ def reconcile_order(db: Session, order: AwardOrder) -> AwardOrder:
         return order
 
     account = _require_order_provider(order)
-    obtained = award_service.fetch_target_reactions(account, order.target_steam_id)
+    obtained = award_service.fetch_target_reactions(
+        account, order.target_steam_id, force=True
+    )
+    award_service.update_target_reactions_cache(order.target_steam_id, obtained)
     if not obtained:
         return order
 
@@ -1379,6 +1491,13 @@ def list_orders(db: Session, user_id: int) -> list[AwardOrder]:
 
 def retry_delivery(db: Session, user_id: int, order_id: int) -> AwardOrder:
     order = get_order(db, user_id, order_id)
+    if not is_delivery_enabled():
+        record_delivery_disabled(db, order)
+        raise SteamServiceError(
+            _DELIVERY_DISABLED_ERROR,
+            status_code=409,
+            code="award_delivery_disabled",
+        )
     with _locks.acquire(f"order:{order.id}"):
         db.refresh(order)
         now = utc_now()
@@ -1405,6 +1524,9 @@ def retry_delivery(db: Session, user_id: int, order_id: int) -> AwardOrder:
 
 def recover_pending_deliveries(db: Session, *, limit: int = 5) -> int:
     """后台补偿扫描：把滞留的 paid / 超时 delivering 奖励订单投递到本地履约线程池。"""
+
+    if not is_delivery_enabled():
+        return 0
 
     now = utc_now()
     paid_before = now - timedelta(seconds=_PAID_RECOVERY_GRACE_SECONDS)
@@ -1452,6 +1574,10 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> AwardOrder:
         order.error = None
         db.commit()
         db.refresh(order)
+        award_service.mark_points_dirty(
+            order.provider_steam_id, "award_order_cancelled", db=db
+        )
+        app_cache.invalidate(tags=("award_showcase",))
         _publish_order_event(order, events.AWARD_ORDER_CANCELLED)
         return order
 
@@ -1477,6 +1603,9 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
             order.updated_at = now
             _set_error(order, "Steam account was unbound", now)
         db.commit()
+        for pid in {o.provider_steam_id for o in pending if o.provider_steam_id}:
+            award_service.mark_points_dirty(pid, "award_order_unbound", db=db)
+        app_cache.invalidate(tags=("award_showcase",))
         for order in pending:
             _publish_order_event(
                 order, events.AWARD_ORDER_CANCELLED, reason="steam_unbound"
@@ -1508,6 +1637,9 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
             order.updated_at = now
             _set_error(order, "Order has expired", now)
         db.commit()
+        for pid in {o.provider_steam_id for o in expired if o.provider_steam_id}:
+            award_service.mark_points_dirty(pid, "award_order_expired", db=db)
+        app_cache.invalidate(tags=("award_showcase",))
         for order in expired:
             _publish_order_event(
                 order, events.AWARD_ORDER_CANCELLED, reason="expired"

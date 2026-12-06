@@ -45,14 +45,14 @@ from app.models import (
 from app.security import ensure_utc, utc_now
 from app.steam_service import SteamServiceError
 
-# 资格判断结果（兼容常量别名）
+# 资格判断结果（模块内短别名，权威定义位于 app.domain_types）
 ELIGIBLE = GiftEligibilityReason.ELIGIBLE.value
 NOT_FRIEND = GiftEligibilityReason.NOT_FRIEND.value
 TOO_RECENT = GiftEligibilityReason.TOO_RECENT.value
 UNKNOWN = GiftEligibilityReason.UNKNOWN.value
 CHECK_DISABLED = GiftEligibilityReason.CHECK_DISABLED.value
 
-# 成为好友时间的来源（兼容常量别名）
+# 成为好友时间的来源（模块内短别名，权威定义位于 app.domain_types）
 SOURCE_STEAM_API = FriendSinceSource.STEAM_API.value
 SOURCE_USER_FRIEND_LIST = FriendSinceSource.USER_FRIEND_LIST.value
 SOURCE_FRIEND_REQUEST = FriendSinceSource.FRIEND_REQUEST.value
@@ -188,15 +188,23 @@ def check_service_gift_eligibility(
     friend, tracking = _load_friend_and_tracking(
         db, service_steam_id, binding.steam_id
     )
+    has_synced = service_friends.has_synced_cache(db, service_steam_id)
 
-    # 好友缓存/时间记录缺失时回源一次；回源失败但仍有旧好友缓存时继续使用缓存。
-    if refresh or friend is None or tracking is None:
+    # 仅在从未同步过、显式手动刷新（带 30 秒账号级冷却）或好友行存在但缺少时间记录时回源；
+    # 已建立好友缓存但用户不是好友时直接信任本地缓存，避免非好友用户每次进页都穿透打 Steam。
+    should_sync = refresh or (not has_synced) or (friend is not None and tracking is None)
+    if should_sync:
         try:
-            friends, synced_service_steam_id, _ = service_friends.sync_service_friends(
-                db, service_steam_id
-            )
+            if refresh:
+                friends, synced_service_steam_id, _, _ = (
+                    service_friends.sync_service_friends_throttled(db, service_steam_id)
+                )
+            else:
+                friends, synced_service_steam_id, _ = (
+                    service_friends.sync_service_friends(db, service_steam_id)
+                )
         except SteamServiceError:
-            if friend is None:
+            if friend is None and not has_synced:
                 raise
         else:
             service_steam_id = synced_service_steam_id

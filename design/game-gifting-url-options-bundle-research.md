@@ -1,6 +1,7 @@
 # 游戏赠送演进调研与架构留档：链接解析、多购买项选择与捆绑包去重报价
 
-> 状态：调研查证与方案留档（**尚未实现**）。
+> **Status: Archived（已落地实现，仅作设计背景留档）**  
+> 现行代码位于 `backend/app/routers/steam_games.py`、`backend/app/game_orders.py`、`backend/app/steam_service.py` 与前端 `src/composables/useGameOptionPicker.ts`。
 >
 > 记录时间：2026-12-02
 >

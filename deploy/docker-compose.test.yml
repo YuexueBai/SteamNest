@@ -1,0 +1,73 @@
+name: steamnest-test
+
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    build:
+      context: /srv/steamnest/repo
+      dockerfile: backend/Dockerfile
+      args:
+        PIP_INDEX_URL: ${PIP_INDEX_URL:-https://pypi.tuna.tsinghua.edu.cn/simple}
+    image: steamnest-backend:test
+    container_name: steamnest-backend
+    env_file:
+      - /srv/steamnest/secrets/.env
+    environment:
+      # 显式留空：关闭 Redis / Kafka，自动使用进程内 L1 内存缓存
+      DATABASE_URL: sqlite:////data/app.db
+      REDIS_URL: ""
+      KAFKA_BOOTSTRAP_SERVERS: ""
+      AVATAR_STORAGE_DIR: /data/avatars
+      AVATAR_PUBLIC_BASE: /avatars
+      TRUST_PROXY_HEADERS: "true"
+      STEAM_AWARD_ACCOUNT_CONFIG: /run/secrets/ServiceAccount.json
+    volumes:
+      - /srv/steamnest/data:/data
+      - /srv/steamnest/avatars:/data/avatars
+      - /srv/steamnest/secrets/ServiceAccount.json:/run/secrets/ServiceAccount.json:ro
+    # 方便容器内通过 http://host.docker.internal:<端口> 访问宿主机内网代理
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).read()",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+    restart: unless-stopped
+    logging: *default-logging
+
+  nginx:
+    image: nginx:1.27-alpine
+    container_name: steamnest-nginx
+    ports:
+      - "${STEAMNEST_HTTP_PORT:-8080}:80"
+    volumes:
+      - /srv/steamnest/nginx-allinone.conf:/etc/nginx/conf.d/default.conf:ro
+      - /srv/steamnest/web:/srv/steamnest/web:ro
+      - /srv/steamnest/admin-web:/srv/steamnest/admin-web:ro
+      - /srv/steamnest/avatars:/srv/steamnest/avatars:ro
+      - /srv/steamnest/awards-media:/srv/steamnest/awards-media:ro
+      - /srv/steamnest/secrets/admin.htpasswd:/etc/nginx/admin.htpasswd:ro
+    depends_on:
+      backend:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    restart: unless-stopped
+    logging: *default-logging

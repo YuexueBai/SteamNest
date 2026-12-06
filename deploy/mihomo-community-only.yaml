@@ -1,0 +1,41 @@
+# SteamNest 专用轻量 Mihomo 配置：
+# 1. 仅在 Docker 内网监听 7890（不映射宿主机端口，公网不可访问）
+# 2. 仅放行 steamcommunity.com 走节点，其余所有域名直接 REJECT（与后端 STEAM_PROXY_HOSTS 双重隔离）
+# 3. 自动剔除机场信息伪节点，并对 steamcommunity.com 做连通性测速自动择优
+
+mixed-port: 7890
+allow-lan: true
+bind-address: "0.0.0.0"
+mode: rule
+log-level: warning
+ipv6: false
+geodata-mode: false
+geo-auto-update: false
+
+proxy-providers:
+  user_nodes:
+    type: file
+    path: ./providers/nodes.yaml
+    exclude-filter: "(?i)(剩余|到期|流量|官网|重置|过期|网址|通知|群|客服|失联|防走丢|订阅)"
+    health-check:
+      enable: true
+      url: https://steamcommunity.com/favicon.ico
+      interval: 1800
+      timeout: 5000
+      lazy: true
+
+proxy-groups:
+  - name: STEAM_COMMUNITY
+    type: url-test
+    use:
+      - user_nodes
+    url: https://steamcommunity.com/favicon.ico
+    interval: 1800
+    tolerance: 150
+    lazy: true
+
+rules:
+  - DOMAIN-SUFFIX,steamcommunity.com,STEAM_COMMUNITY
+  - DOMAIN-SUFFIX,store.steampowered.com,STEAM_COMMUNITY
+  - DOMAIN-SUFFIX,login.steampowered.com,STEAM_COMMUNITY
+  - MATCH,REJECT

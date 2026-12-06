@@ -1,7 +1,7 @@
 """社区奖励定价管理接口（使用共享密钥 ``X-Admin-Token`` 鉴权）。
 
 与 ``admin_console.py`` 的管理员账号 Bearer Token 体系区分：
-- 本模块仅负责社区奖励的定价与免费模式配置（``/admin/awards/*``）；
+- 本模块仅负责社区奖励的定价配置（``/admin/awards/*``）；全局免费开关已下线；
 - 未配置 ``STEAM_ADMIN_TOKEN`` 时返回 503，密钥错误返回 401。
 """
 
@@ -54,11 +54,10 @@ def update_award_pricing(
     payload: AwardPricingUpdate,
     db: Session = Depends(get_db),
 ) -> AwardPricing:
-    """修改免费模式开关与每 1000 点价格；仅影响新创建的订单。"""
+    """修改每 1000 点价格；仅影响新创建的订单。"""
 
     return award_orders.update_pricing(
         db,
-        free_mode=payload.free_mode,
         price_cents_per_1000_points=payload.price_cents_per_1000_points,
         currency=payload.currency,
     )

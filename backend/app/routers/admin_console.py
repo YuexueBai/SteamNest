@@ -1,9 +1,10 @@
 """管理后台控制台接口（管理员 Bearer Token 鉴权）：登录、功能开关与领域事件审计。"""
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import cache, mail_accounts
+from app import cache, config, mail_accounts, maintenance
 from app.database import get_db
 from app.dependencies import admin_auth_service, get_current_admin
 from app.features import (
@@ -11,6 +12,7 @@ from app.features import (
     list_feature_states,
     set_feature_enabled,
 )
+from app.framework.refresh import refresh_coordinator
 from app.models import AdminUser
 from app.schemas import (
     AdminOut,
@@ -107,3 +109,51 @@ def admin_mail_status(
     """查看脱敏后的发信邮箱、服务账号邮箱映射与当日发信计数。"""
 
     return MailStatusOut(**mail_accounts.mailbox_status_snapshot(db))
+
+
+class CacheRefreshRequest(BaseModel):
+    target: str = "all"
+
+
+@router.get("/cache/status")
+def admin_cache_status(
+    category: str | None = Query(default=None),
+    _current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """查看 L3 持久化快照的新鲜度、脏标记、错误退避与当前调度配置。"""
+
+    overview = refresh_coordinator.status_overview(category=category, db=db)
+    return {
+        **overview,
+        "schedule": {
+            "daily_refresh_hour": config.STEAM_DAILY_REFRESH_HOUR,
+            "daily_refresh_timezone": config.STEAM_DAILY_REFRESH_TIMEZONE,
+            "featured_ttl_seconds": config.STEAM_FEATURED_CACHE_TTL_SECONDS,
+            "balance_ttl_seconds": config.STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS,
+            "balance_dirty_interval_seconds": config.STEAM_SERVICE_BALANCE_DIRTY_INTERVAL_SECONDS,
+            "points_ttl_seconds": config.STEAM_AWARD_POINTS_CACHE_TTL_SECONDS,
+            "points_dirty_interval_seconds": config.STEAM_AWARD_POINTS_DIRTY_INTERVAL_SECONDS,
+            "order_tight_balance_ratio": config.STEAM_ORDER_TIGHT_BALANCE_RATIO,
+            "service_friend_ttl_seconds": config.STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS,
+            "service_friend_active_ttl_seconds": config.STEAM_SERVICE_FRIEND_ACTIVE_TTL_SECONDS,
+        },
+    }
+
+
+@router.post("/cache/refresh")
+def admin_cache_refresh(
+    payload: CacheRefreshRequest | None = None,
+    _current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> dict[str, object]:
+    """管理端手动触发指定类别的缓存刷新（带冷却保护）。"""
+
+    target = payload.target if payload is not None else "all"
+    try:
+        return maintenance.trigger_manual_cache_refresh(db, target=target)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc

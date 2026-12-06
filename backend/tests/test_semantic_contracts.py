@@ -65,8 +65,6 @@ class SemanticContractTests(unittest.TestCase):
             ("GET", "/steam/binding/preview"),
             ("POST", "/steam/binding"),
             ("DELETE", "/steam/binding"),
-            ("GET", "/steam/friends"),
-            ("GET", "/steam/service/friends"),
             ("GET", "/steam/friend-requests"),
             ("POST", "/steam/friend-requests"),
             ("DELETE", "/steam/friend-requests"),
@@ -78,7 +76,6 @@ class SemanticContractTests(unittest.TestCase):
             ("GET", "/steam/orders"),
             ("POST", "/steam/orders"),
             ("POST", "/steam/orders/payment-callback"),
-            ("POST", "/steam/orders/{order_id}/pay"),
             ("POST", "/steam/orders/{order_id}/gift"),
             ("POST", "/steam/orders/{order_id}/cancel"),
             ("GET", "/steam/awards/catalog"),
@@ -87,9 +84,13 @@ class SemanticContractTests(unittest.TestCase):
             ("GET", "/steam/awards/orders/{order_id}"),
             ("POST", "/steam/awards/orders"),
             ("POST", "/steam/awards/orders/payment-callback"),
-            ("POST", "/steam/awards/orders/{order_id}/pay"),
             ("POST", "/steam/awards/orders/{order_id}/retry"),
             ("POST", "/steam/awards/orders/{order_id}/cancel"),
+            ("GET", "/payments/config"),
+            ("POST", "/payments/alipay/checkout"),
+            ("POST", "/payments/alipay/orders/{order_type}/{order_id}/sync"),
+            ("GET", "/payments/alipay/return"),
+            ("POST", "/payments/alipay/notify"),
             ("GET", "/admin/awards/pricing"),
             ("PUT", "/admin/awards/pricing"),
             ("POST", "/admin/login"),
@@ -103,6 +104,8 @@ class SemanticContractTests(unittest.TestCase):
 
         missing = expected - registered
         self.assertEqual(missing, set(), f"Missing expected routes: {sorted(missing)}")
+        self.assertNotIn(("POST", "/steam/orders/{order_id}/pay"), registered)
+        self.assertNotIn(("POST", "/steam/awards/orders/{order_id}/pay"), registered)
         self.assertEqual(main.app.title, "SteamNest Backend API")
 
     def test_award_order_schema_accepts_delivering_status(self) -> None:
@@ -115,7 +118,6 @@ class SemanticContractTests(unittest.TestCase):
             price_cents=0,
             list_price_cents=300,
             required_points=3000,
-            free_mode=True,
             status=AwardOrderStatus.DELIVERING,
             created_at=now,
             updated_at=now,
@@ -141,10 +143,7 @@ class SemanticContractTests(unittest.TestCase):
         self.assertEqual(order.status, "paid")
         self.assertEqual(order.purchase_status, "unconfirmed")
 
-    def test_service_account_ownership_and_compat_aliases(self) -> None:
-        self.assertIs(award_service.AwardProvider, service_accounts.ServiceAccount)
-        self.assertIs(award_service.AwardCookie, service_accounts.ServiceCookie)
-        self.assertIs(service_accounts.Account, service_accounts.ServiceAccount)
+    def test_service_account_ownership(self) -> None:
         self.assertIs(
             award_orders.resolve_service_profile,
             service_accounts.resolve_service_profile,

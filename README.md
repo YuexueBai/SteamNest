@@ -84,17 +84,18 @@ docker compose down --rmi local
 ### Redis 与 Kafka 的用途
 
 - Redis：
-  - 缓存 Steam 商店推荐、关键词搜索与游戏详情（默认 60 秒，`REDIS_CACHE_TTL_SECONDS`）；
-    Redis 不可用时自动直连 Steam，接口行为不变。
+  - 作为框架层多级缓存（L1 进程内存 + 可选 Redis L2 + SQLite L3）的可选二级缓存，
+    缓存 Steam 商店推荐（默认 86400 秒）、关键词搜索（默认 1800 秒）与详情/可购项
+    （默认 3600 秒）；Redis 不可用时自动降级，接口行为不变。
   - worker 用 Redis 做事件去重（`steamnest:events:seen:*`）、事件计数
     （`steamnest:events:counts`）和最近事件列表（`steamnest:events:recent`）。
 - Kafka：API 写库成功后发布领域事件；Kafka 不可用时只写库，不影响接口返回。
-  - `user.registered` / `user.logged_in` / `user.logged_out`
+  - `user.registered` / `user.logged_in` / `user.logged_out` / `auth.email_verification_sent`
   - `steam.bound` / `steam.unbound`
   - `friend_request.updated`
   - `steam_gift.sent` / `steam_gift.failed`
   - `game_order.created|paid|gifted|failed|cancelled`
-  - `award_order.created|paid|delivered|partially_delivered|failed|cancelled`
+  - `award_order.created|paid|delivery_requested|delivered|partially_delivered|failed|cancelled`
   - `feature.updated`
 
   worker 消费后写入 Redis；无法解析或处理失败的消息转发到 DLQ。
@@ -116,7 +117,7 @@ cd backend
 uvicorn app.main:app --reload
 ```
 
-后端直接托管 `frontend/`，访问 <http://127.0.0.1:8000/>。
+后端直接托管 `frontend/`，访问 <http://127.0.0.1:8000/admin.html>（根路径 `/` 会 302 跳转到管理后台）。
 
 > 说明：Compose 默认只暴露 Nginx 的 `8080`，backend / redis / kafka 不对宿主机开放。
 > 需要在宿主机调试 Kafka 时，可自行在 `docker-compose.yml` 增加 EXTERNAL listener 与
@@ -151,52 +152,21 @@ uvicorn app.main:app --reload
 
 每个站点账号最多绑定一个 Steam 账号，同一个 Steam 账号也不能被多个站点账号绑定。
 
-## Steam 好友
+## 服务账号配置与好友请求
 
-绑定 Steam 账号后，可读取该账号的好友列表：
-
-- `GET /steam/friends`：实时调用 Steam Web API 同步好友列表并写入本地缓存。
-- `GET /steam/friends?refresh=false`：只读取上一次同步的本地缓存。
-- 好友缓存会在解绑 Steam 账号时清理。
-
-需要配置 Steam Web API Key：
+服务账号配置与游戏赠送、社区奖励共用（详见下文 `STEAM_AWARD_ACCOUNT_CONFIG`），需配置
+`STEAM_API_KEY` 读取玩家资料与好友关系：
 
 ```bash
 STEAM_API_KEY=你的Key
-```
-
-好友列表与玩家资料通过 `ISteamUser/GetFriendList/v1` 和
-`ISteamUser/GetPlayerSummaries/v2` 获取；个人资料或好友列表为私密时接口会返回 403。
-
-## 服务账号好友与账号匹配
-
-需求 5 复用 AutoTrade 使用的 Steam 社区登录 Cookie 读取目标服务账号的好友列表，
-再与本站各账号绑定的 SteamID64 做匹配：
-
-- `GET /steam/service/friends`：读取服务账号好友并返回匹配结果。
-  每个好友带上 `user_id` / `username`（该 Steam 已绑定站点账号时），
-  顶层返回 `service_steam_id`、`friend_count`、`matched_count`、`synced_at`。
-- 该接口只依赖服务账号 Cookie，不要求当前登录账号已绑定 Steam。
-
-服务账号配置与游戏赠送、社区奖励共用（详见下文 `STEAM_AWARD_ACCOUNT_CONFIG`）：
-
-```bash
 # 指向多服务账号配置文件（模板：backend/config_sample/ServiceAccount.json）
 STEAM_AWARD_ACCOUNT_CONFIG=E:\projects2\SteamNest\backend\config\ServiceAccount.json
 # 可选：只启用其中几个 17 位 SteamID，逗号分隔；留空时启用配置文件中的全部账号
 STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
 ```
 
-接口可通过 `?service_steam_id=` 指定目标服务账号；未指定时默认使用启用列表中的第一个账号。
-服务账号的个人资料与好友列表必须公开，否则 Steam 会拒绝返回好友页。
+相关接口：
 
-## 服务账号好友请求与长期缓存
-
-需求 6 让服务账号主动与用户绑定的 Steam 账号建立好友关系，并把服务账号好友列表
-长期缓存到数据库，避免每次请求都抓取 Steam 好友页：
-
-- `GET /steam/service/friends`：默认读取长期好友缓存；`?refresh=true` 实时回源并刷新缓存。
-  响应中的 `source`（`cache` / `steam`）和 `synced_at` 表示数据来源与同步时间。
 - `GET /steam/friend-requests`：当前账号的好友请求状态
   （`pending` / `accepted` / `cancelled` / `failed`）。
 - `POST /steam/friend-requests`：以服务账号身份向当前账号绑定的 Steam 账号发起好友请求。
@@ -209,7 +179,7 @@ STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
 ```bash
 # 以下为默认值，一般无需修改
 STEAM_FRIEND_REQUEST_TIMEOUT_SECONDS=300
-STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS=300
+STEAM_SERVICE_FRIEND_CACHE_TTL_SECONDS=1800
 STEAM_MAINTENANCE_INTERVAL_SECONDS=30
 ```
 
@@ -230,37 +200,39 @@ STEAM_MAINTENANCE_INTERVAL_SECONDS=30
 
 相关接口：
 
+- `GET /steam/games/pricing`：公开读取当前游戏站内实收折扣系数。
 - `GET /steam/games/featured?provider_steam_id=`：推荐游戏；带服务账号时返回每款游戏的
   `purchasable` / `purchase_block_reason`（按该账号钱包的可用余额判断，已扣除未释放预扣）。
 - `GET /steam/games?query=&provider_steam_id=`：按关键词实时搜索商店；`query` 留空时返回空列表。
 - `GET /steam/games/{app_id}?provider_steam_id=`：游戏详情与实时价格。
+- `GET /steam/games/{app_id}/options?provider_steam_id=`：读取单个商店页的全部可购项（版本 / 捆绑包 / DLC）。
+- `POST /steam/games/resolve`：解析 Steam 商店链接（`/app/`、`/sub/`、`/bundle/`）并返回对应可购项。
+- `POST /steam/games/quote`：按收礼账号实时试算权威价格（支持 CTS 捆绑包按库扣减）并校验本体/拥有状态。
 - `GET /steam/gift-providers`：可选的赠送服务账号、对当前账号的资格
   （`eligible` / `reason` / `friendship_days`）与 Steam 钱包余额
   （`balance_status` / `balance_cents` / `balance_currency` / `balance_formatted`）。
 - `GET /steam/gift-eligibility?provider_steam_id=&refresh=`：指定服务账号的赠送资格；
   不传 `provider_steam_id` 时使用启用列表的第一个账号。
-- `POST /steam/orders`：创建待支付订单，请求体为
-  `{"app_id": 123, "provider_steam_id": "7656119...", "message": "...", "signature": "..."}`。
-  下单时会校验绑定、所选服务账号与收礼账号的好友关系、游戏类型与价格，并按该账号
-  Steam 钱包的可用余额（实时余额减去未释放的预扣）预扣订单金额；余额未知返回 503
-  `balance_unavailable`，余额不足返回 409 `insufficient_balance`，币种不一致返回 409
-  `balance_currency_mismatch`。库存副本不再参与下单。订单会记录 `service_steam_id`
-  与 `reserved_cents` / `reserved_currency`，支付后的赠送与重试都使用同一个账号。
+- `POST /steam/orders`：创建待支付订单，按选中的购买项（`package_id` / `bundle_id` / `quote_id`）
+  与服务账号预扣钱包余额；余额未知返回 503 `balance_unavailable`，余额不足返回 409
+  `insufficient_balance`，币种不一致返回 409 `balance_currency_mismatch`。订单记录
+  `service_steam_id` 与 `reserved_cents` / `reserved_currency`，支付后的赠送与重试都使用同一个账号。
 - `GET /steam/orders`：当前账号的订单（`pending_payment` / `paid` / `gifted` / `cancelled`）。
-- `POST /steam/orders/{id}/pay`：mock 支付模式下确认支付并立即触发赠送。
+- `GET /payments/config`：公开读取支付模式、支付宝状态与最终交货开关状态。
+- `POST /payments/alipay/checkout`：为待支付订单生成支付宝当面付扫码二维码（默认走支付宝沙箱环境）。
+- `POST /payments/alipay/orders/{order_type}/{order_id}/sync`：主动向支付宝查单并同步入账状态。
 - `POST /steam/orders/{id}/cancel`：取消未支付订单并释放预扣余额。
 - `POST /steam/orders/{id}/gift`：已支付但赠送失败的订单可重试赠送。
 - `POST /steam/orders/payment-callback`：生产环境由外部支付系统回调确认付款，
   通过 `X-Payment-Secret` 请求头校验 `STEAM_PAYMENT_CALLBACK_SECRET`。
 
-Steam 没有「直接下单并赠送任意游戏」的公开 API，`checkout/sendgift/<gift_id>` 只能赠送
-服务账号库存中已经存在的礼物副本。支付成功后，后端会先用服务账号钱包自动购买：
-`cart/addtocart`（`isgift=1`）→ 读取账户购物车并复核价格 → `checkout/inittransaction`
-（`steamaccount`）→ `checkout/getfinalprice` → `checkout/finalizetransaction`，
-随后在库存中匹配新出现的礼物副本并执行赠送。
+支付成功后，后端通过现代 Steam 账户购物车直发礼物流自动采购并直接送达收礼人：
+`IAccountCartService/DeleteCart` → `IAccountCartService/AddItemsToCart`（绑定收礼人并核对价格）
+→ `checkout/inittransaction`（`steamaccount`）→ `checkout/getfinalprice` →
+`checkout/finalizetransaction` → `api/gettransactionstatus`（审计校验）。
 自动购买默认开启，可用单笔上限、日限额、dry-run 与时间预算约束；结果无法确认时
 订单保持 `paid` 并标记 `purchase_status=unconfirmed`，绝不自动重复扣款。关闭自动购买
-或扣款失败时退化为「服务账号人工采购后重试赠送」。
+时返回 `purchase_required` 保留 `paid` 状态。
 支付回调只落支付状态后在后台履约，避免支付方等待 Steam 结账。
 运维可用 `python -m app.game_cli list-paid` 查看待采购的已支付订单，采购完成后用
 `python -m app.game_cli retry <order_id>` 手动触发一次赠送；自动扣款结果未确认时，
@@ -283,8 +255,8 @@ Steam 没有钱包余额 API，服务账号余额由后端用商店会话请求
 # 商店地区与语言（决定价格与展示文案）
 STEAM_STORE_COUNTRY=CN
 STEAM_STORE_LANGUAGE=schinese
-# 服务账号钱包余额缓存周期（默认 60 秒）
-STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS=60
+# 服务账号钱包余额缓存周期（默认 1800 秒 / 30 分钟）
+STEAM_SERVICE_BALANCE_CACHE_TTL_SECONDS=1800
 # 未支付订单的余额预扣保留时间（默认 15 分钟）
 STEAM_ORDER_HOLD_SECONDS=900
 # 自动购买：默认开启；单笔/日限额为 0 表示不设上限
@@ -295,12 +267,14 @@ STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS=0
 STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS=5
 STEAM_GAME_AUTO_PURCHASE_COUNTRY=
 STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS=45
-STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS=10
 STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS=3
 STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS=60
-# mock：本地验收可直接调用 /pay；callback：只接受外部支付回调
-STEAM_PAYMENT_MODE=mock
+# alipay：统一走支付宝扫码支付（默认沙箱环境）；callback：只接受外部支付回调
+STEAM_PAYMENT_MODE=alipay
 STEAM_PAYMENT_CALLBACK_SECRET=支付回调共享密钥
+# 最终交货开关：本地沙箱调试设为 false（付款入账但跳过最终 Steam 扣款/发礼物/发奖励）；正式环境改为 true
+STEAM_GAME_DELIVERY_ENABLED=false
+STEAM_AWARD_DELIVERY_ENABLED=false
 ```
 
 ## 赠送资格判断（成为好友满 30 天）
@@ -332,8 +306,8 @@ STEAM_GIFT_ALLOW_UNKNOWN_FRIEND_SINCE=false
 
 > 说明：Steam API 只有在服务账号好友列表公开时才返回 `friend_since`；未配置
 > API Key 或读取失败时会回退到项目内记录。项目记录时间只会让好友时长估计偏短，
-> 不会把不满足条件的账号误判为满足。需求 7 已预留的支付接口
-> （`/steam/orders/{id}/pay`、`/steam/orders/payment-callback`）保持不变，
+> 不会把不满足条件的账号误判为满足。支付接口（`/payments/alipay/*`、
+> `/steam/orders/payment-callback`）保持独立，
 > 后续如果服务支持免费退款，可以在赠送失败时自动退款。
 
 ## Steam 社区奖励购买（需求 10）
@@ -346,11 +320,11 @@ SteamID；奖励默认整套全选，也允许逐项取消勾选，价格按所�
 price_cents = ceil(所选奖励总点数 × 每 1000 点价格（分）÷ 1000)
 ```
 
-默认每 1000 点 100 分（1 元），12 个 500 点奖励即 600 分（6 元）。测试期
-`free_mode` 默认开启：订单实收 0 元、立即付费并交付，同时保存按定价计算的原价快照。
+默认每 1000 点 100 分（1 元），12 个 500 点奖励即 600 分（6 元）。所有社区奖励订单均按正常定价收费（历史测试期 `free_mode` 已彻底移除）。
 
-相关接口（均需登录，收礼人取自绑定账号）：
+相关接口：
 
+- `GET /steam/awards/catalog`：公开目录（无需登录），返回基础奖励目录、定价与启用服务账号可用点数。
 - `GET /steam/awards/offer`：读取目标资料公开状态、已获得/剩余奖励、剩余总点数、
   定价以及每个启用服务账号的实时点数、已占用点数、可用点数、`selectable` 与 `reason`。
   `awards` 只包含仍可赠送的奖励；`award_catalog` 返回完整个人资料奖励目录并带
@@ -381,7 +355,7 @@ avatars/
   服务账号的 `selectable` 按「全部剩余奖励」计算；只勾选部分奖励时，下单会按实际
   所选点数再次校验，可用点数足够覆盖子集的账号仍可下单。
 - `GET /steam/awards/orders`：当前账号的奖励订单（最新在前）。
-- `POST /steam/awards/orders/{id}/pay`：`mock` 支付模式下确认付款。
+- `POST /payments/alipay/checkout`：生成支付宝付款二维码（`order_type=award`）。
 - `POST /steam/awards/orders/{id}/retry`：先对账并只重试 `pending` / `failed` 项。
 - `POST /steam/awards/orders/{id}/cancel`：取消未支付订单并释放点数占用。
 - `POST /steam/awards/orders/payment-callback`：`callback` 模式下的外部支付回调，
@@ -397,8 +371,8 @@ avatars/
   Steam 的动态图标，已获得的奖励会灰显并打勾，不可再次选择。
 - 点击卡片可逐项选择/取消；默认全选仍可赠送的奖励。底部实时显示所选数量、所需点数、
   价格与所选服务账号的可用点数，点数不足时会阻止继续。
-- 点击「继续」进入确认页，核对奖励、点数、价格与服务账号后点击「送出奖励」创建订单；
-  免费模式下立即交付并展示成功卡片，收费模式下订单进入待支付状态。
+- 点击「继续」进入确认页，核对奖励、点数、价格与服务账号后点击「送出荣誉」创建待支付订单，
+  随后弹出支付宝扫码付款码完成支付与交付。
 
 
 订单状态：`pending_payment → paid → delivered / partially_delivered / failed`，
@@ -433,19 +407,17 @@ avatars/
 STEAM_AWARD_ACCOUNT_CONFIG=E:\projects2\SteamNest\backend\config\ServiceAccount.json
 # 只启用指定 SteamID64（逗号分隔）；留空时启用配置文件中的全部账号
 STEAM_AWARD_PROVIDER_STEAM_IDS=7656119xxxxxxxxxx
-STEAM_AWARD_POINTS_CACHE_TTL_SECONDS=60
+STEAM_AWARD_POINTS_CACHE_TTL_SECONDS=1800
 STEAM_AWARD_ORDER_HOLD_SECONDS=900
 STEAM_AWARD_DELIVERY_CONCURRENCY=2
 STEAM_AWARD_DELIVERY_RETRIES=3
 STEAM_AWARD_REQUEST_TIMEOUT_SECONDS=30
-STEAM_AWARD_DELIVERY_INTERVAL_SECONDS=1.5   # 已弃用，仅为兼容旧配置保留
 ```
 
 定价管理（独立 `X-Admin-Token`，前端 token 只存 sessionStorage）：
 
-- `GET /admin/awards/pricing`：读取 `free_mode`、`currency`（固定 CNY）与
-  `price_cents_per_1000_points`。
-- `PUT /admin/awards/pricing`：修改免费开关与每 1000 点价格，只影响新订单。
+- `GET /admin/awards/pricing`：读取 `currency`（固定 CNY）与 `price_cents_per_1000_points`。
+- `PUT /admin/awards/pricing`：修改每 1000 点价格，只影响新订单。
 - 未配置 `STEAM_ADMIN_TOKEN` 时返回 503，token 错误返回 401。
 
 ```bash
@@ -453,10 +425,11 @@ STEAM_ADMIN_TOKEN=强随机管理密钥
 ```
 
 社区奖励由 `ILoyaltyRewardsService` 的 `GetSummary` / `GetReactionConfig` /
-`GetReactions` / `AddReaction` 实现，webapi token 从
-`store.steampowered.com/points/shop/c/awards/` 的 `data-loyaltystore` 中解析，
-失败时回退社区聊天 token。该接口属于 Steam 内部接口，字段或 token 提取方式变化时
-需要更新 `backend/app/award_service.py`。当前版本只支持人民币国内渠道，不判断地区、
+`GetReactions` / `AddReaction` 实现，webapi token 由 `service_accounts.store_webapi_token`
+统一管理：优先直接提取商店域 `steamLoginSecure` 中未过期的 `web:store` JWT（零外部 HTTP），
+过期时访问 `store.steampowered.com/points/shop/c/awards/` 跟随 `jwt/refresh` 刷新提取，
+最后兼容回退 `data-loyaltystore` 属性。该接口属于 Steam 内部接口，字段或 token 提取方式变化时
+需要更新 `backend/app/service_accounts.py` 与 `backend/app/award_service.py`。当前版本只支持人民币国内渠道，不判断地区、
 不提供美元定价；多进程部署时点数占用锁需替换为数据库/分布式锁。
 
 ## 管理后台与功能开关（需求 9）
@@ -471,8 +444,8 @@ STEAM_ADMIN_TOKEN=强随机管理密钥
 
 | key | 名称 | 默认值 | 说明 |
 | --- | --- | --- | --- |
-| `game_shop` | 游戏出售 | `false` | 游戏商店的搜索、推荐、大全、详情与下单 |
-| `community_rewards` | 社区奖励 | `false` | 需求 10 上线后生效；目前没有对应接口 |
+| `game_shop` | 游戏出售 | `false` | 游戏商店的搜索、推荐、可购项、报价与下单 |
+| `community_rewards` | 社区奖励 | `false` | 社区奖励公开目录、个人 offer 与下单（`/steam/awards/*`） |
 
 Steam 绑定、好友、好友请求、赠送资格查询等免费功能不受开关影响。
 
@@ -519,7 +492,6 @@ python -m app.admin_cli list-admins
 保持原有行为、不因开关新增 403 的接口（存量订单仍可查看与履约）：
 
 - `GET /steam/orders`
-- `POST /steam/orders/{id}/pay`
 - `POST /steam/orders/{id}/cancel`
 - `POST /steam/orders/{id}/gift`
 - `POST /steam/orders/payment-callback`
@@ -532,8 +504,8 @@ python -m app.admin_cli list-admins
 ### 约定
 
 新增付费功能时必须同时在 `FEATURE_DEFINITIONS` 中登记 key，并在对应接口上使用
-`Depends(require_feature("<key>"))`，否则开关会被绕过。`community_rewards` 目前只是
-预留 key；需求 10 的新接口必须复用 `require_feature("community_rewards")` 才会生效。
+`Depends(require_feature("<key>"))`，否则开关会被绕过。`game_shop` 与 `community_rewards`
+已在对应路由生效且互相独立。
 开关只新增表，不修改 `users` 等既有表；SQLite 与 `create_all` 只适合新增表，后续修改
 `feature_flags` / `admin_users` 的列结构需要 Alembic 或手工迁移。
 

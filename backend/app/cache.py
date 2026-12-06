@@ -128,23 +128,6 @@ def delete(*keys: str) -> int:
     return int(_run(lambda client: client.delete(*keys), 0) or 0)
 
 
-def get_or_set_json(
-    key: str,
-    loader: Callable[[], Any],
-    ttl_seconds: float | None = None,
-) -> Any:
-    """命中直接返回；未命中调用 loader 并回填。Redis 不可用时等价于直接调用 loader。"""
-
-    cached = get_json(key)
-    if cached is not None:
-        return cached
-    value = loader()
-    # None 通常表示外部接口没有结果/调用失败，不缓存，避免把故障固化下来。
-    if value is not None:
-        set_json(key, value, ttl_seconds)
-    return value
-
-
 # --- Kafka worker 事件状态 ---
 
 

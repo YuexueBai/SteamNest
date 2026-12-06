@@ -12,8 +12,9 @@ RUN groupadd --system --gid 10001 steamnest \
     && chown steamnest:steamnest /data
 
 WORKDIR /app
+ARG PIP_INDEX_URL=https://pypi.org/simple
 COPY backend/requirements.txt ./backend/requirements.txt
-RUN pip install --no-cache-dir -r backend/requirements.txt
+RUN pip install --no-cache-dir -i "${PIP_INDEX_URL}" -r backend/requirements.txt
 
 # 保留仓库相对路径：app/main.py 通过 parents[2]/frontend 定位静态页面。
 COPY backend ./backend

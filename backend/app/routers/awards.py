@@ -10,7 +10,6 @@ from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
 import app.award_orders as award_orders
-from app.config import STEAM_PAYMENT_MODE
 from app.database import get_db
 from app.dependencies import get_current_user
 from app.domain_types import FeatureKey
@@ -92,7 +91,7 @@ def create_award_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AwardOrder:
-    """创建奖励订单；免费模式立即派发异步交付，收费模式进入待支付。"""
+    """创建奖励订单并进入待支付状态。"""
 
     return award_orders.create_order(
         db,
@@ -119,24 +118,6 @@ def award_order_payment_callback(
             status_code=status.HTTP_404_NOT_FOUND, detail="Order not found"
         )
     return award_orders.mark_paid(db, order, payload.payment_reference)
-
-
-@router.post("/orders/{order_id}/pay", response_model=AwardOrderOut)
-def pay_award_order(
-    order_id: int,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
-) -> AwardOrder:
-    """mock 支付模式下确认支付并立即交付。"""
-
-    if STEAM_PAYMENT_MODE != "mock":
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="Payment must be confirmed by the payment provider",
-        )
-
-    order = award_orders.get_order(db, current_user.id, order_id)
-    return award_orders.mark_paid(db, order, "mock")
 
 
 @router.post("/orders/{order_id}/retry", response_model=AwardOrderOut)

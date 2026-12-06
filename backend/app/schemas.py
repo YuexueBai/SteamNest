@@ -1,6 +1,6 @@
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from app.domain_types import (
     AwardOrderItemStatus,
@@ -183,46 +183,6 @@ class SteamBindPreviewOut(BaseModel):
     profile_url: str | None = None
 
 
-class SteamFriendOut(BaseModel):
-    steam_id: str
-    relationship: str = "friend"
-    friend_since: UtcDatetime | None = None
-    personaname: str | None = None
-    profile_url: str | None = None
-    avatar_url: str | None = None
-    persona_state: int | None = None
-    game_id: str | None = None
-    game_name: str | None = None
-
-
-class SteamFriendsOut(BaseModel):
-    friends: list[SteamFriendOut]
-    synced_at: UtcDatetime | None = None
-    source: Literal["steam", "cache"] = "steam"
-
-
-class ServiceFriendOut(BaseModel):
-    """服务账号好友；若该 Steam 已被站点账号绑定，则带上站点账号信息。"""
-
-    steam_id: str
-    personaname: str | None = None
-    profile_url: str | None = None
-    avatar_url: str | None = None
-    user_id: int | None = None
-    username: str | None = None
-
-
-class SteamServiceFriendsOut(BaseModel):
-    service_steam_id: str | None = None
-    service_personaname: str | None = None
-    service_avatar_url: str | None = None
-    friend_count: int
-    matched_count: int
-    friends: list[ServiceFriendOut]
-    synced_at: UtcDatetime | None = None
-    source: Literal["steam", "cache"] = "cache"
-
-
 class GiftEligibilityOut(BaseModel):
     """服务账号向当前绑定账号赠送游戏的资格判断结果。"""
 
@@ -282,8 +242,13 @@ class ServiceFriendRequestOut(BaseModel):
     resolved_at: UtcDatetime | None = None
 
 
-GiftMessageInput = Annotated[str, StringConstraints(strip_whitespace=True, max_length=512)]
-GiftSignatureInput = Annotated[str, StringConstraints(strip_whitespace=True, max_length=128)]
+class GamePricingOut(BaseModel):
+    """游戏赠送当前生效的站内折扣系数配置。"""
+
+    rate_bps: int
+    rate: float
+    label: str
+    mode: Literal["fixed", "dynamic"] = "fixed"
 
 
 class SteamGamePriceOut(BaseModel):
@@ -295,6 +260,10 @@ class SteamGamePriceOut(BaseModel):
     discount_percent: int | None = None
     initial_formatted: str | None = None
     final_formatted: str | None = None
+    # 按站内折扣系数折算后的客户实付金额（按 0.01 向下取整）。
+    payable_cents: int | None = None
+    payable_formatted: str | None = None
+    discount_rate_bps: int | None = None
 
 
 class SteamGameSummaryOut(BaseModel):
@@ -328,11 +297,122 @@ class SteamGameDetailOut(BaseModel):
     purchase_block_reason: str | None = None
 
 
-class GameOrderCreate(BaseModel):
-    app_id: int = Field(gt=0)
+class SteamBundleIncludedItemOut(BaseModel):
+    app_id: int | None = None
+    package_id: int | None = None
+    name: str
+
+
+class SteamPurchaseOptionOut(BaseModel):
+    option_key: str
+    item_type: Literal["package", "bundle"]
+    option_kind: Literal["game_edition", "bundle_cts", "bundle_mpt", "dlc", "package"]
+    package_id: int | None = None
+    bundle_id: int | None = None
+    target_app_id: int | None = None
+    parent_app_id: int | None = None
+    name: str
+    image_url: str | None = None
+    price: SteamGamePriceOut | None = None
+    is_giftable: bool = True
+    requires_base_game: bool = False
+    requires_recipient_quote: bool = False
+    bundle_type: Literal["complete_the_set", "must_purchase_together"] | None = None
+    bundle_discount_pct: int | None = None
+    included_items: list[SteamBundleIncludedItemOut] = Field(default_factory=list)
+    purchasable: bool | None = None
+    purchase_block_reason: str | None = None
+
+
+class SteamStorePageOptionGroupsOut(BaseModel):
+    editions: list[SteamPurchaseOptionOut] = Field(default_factory=list)
+    bundles: list[SteamPurchaseOptionOut] = Field(default_factory=list)
+    dlcs: list[SteamPurchaseOptionOut] = Field(default_factory=list)
+
+
+class SteamStorePageOptionsOut(BaseModel):
+    app_id: int
+    name: str
+    header_image: str | None = None
+    short_description: str | None = None
+    store_url: str | None = None
+    is_multi_option: bool = False
+    default_option_key: str | None = None
+    preselected_option_key: str | None = None
+    groups: SteamStorePageOptionGroupsOut
+
+
+class SteamStoreResolveIn(BaseModel):
+    input: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=1, max_length=512)
+    ]
     provider_steam_id: str | None = None
-    message: GiftMessageInput = ""
-    signature: GiftSignatureInput = ""
+
+
+class SteamGiftQuoteIn(BaseModel):
+    item_type: Literal["package", "bundle"] = "package"
+    package_id: int | None = Field(default=None, gt=0)
+    bundle_id: int | None = Field(default=None, gt=0)
+    app_id: int | None = Field(default=None, ge=0)
+    target_app_id: int | None = Field(default=None, gt=0)
+    option_name: str | None = Field(default=None, max_length=512)
+    list_price_cents: int | None = Field(default=None, ge=0)
+    provider_steam_id: str | None = None
+    refresh: bool = False
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "SteamGiftQuoteIn":
+        if self.item_type == "bundle":
+            if self.bundle_id is None:
+                raise ValueError("bundle_id is required when item_type is 'bundle'")
+        else:
+            if self.package_id is None:
+                raise ValueError("package_id is required when item_type is 'package'")
+        return self
+
+
+class SteamQuotedPackageOut(BaseModel):
+    package_id: int
+    base_cents: int = 0
+    discount_cents: int = 0
+    final_cents: int = 0
+
+
+class SteamGiftQuoteOut(BaseModel):
+    giftable: bool
+    block_reason: str | None = None
+    block_message: str | None = None
+    required_app_id: int | None = None
+    quote_id: str | None = None
+    expires_at: UtcDatetime | None = None
+    price: SteamGamePriceOut | None = None
+    base_cents: int | None = None
+    discount_cents: int | None = None
+    list_price_cents: int | None = None
+    deducted_cents: int | None = None
+    included_packages: list[SteamQuotedPackageOut] = Field(default_factory=list)
+    purchasable: bool | None = None
+    purchase_block_reason: str | None = None
+
+
+class GameOrderCreate(BaseModel):
+    app_id: int | None = Field(default=None, ge=0)
+    item_type: Literal["package", "bundle"] = "package"
+    package_id: int | None = Field(default=None, gt=0)
+    bundle_id: int | None = Field(default=None, gt=0)
+    target_app_id: int | None = Field(default=None, gt=0)
+    option_name: str | None = Field(default=None, max_length=512)
+    quote_id: str | None = Field(default=None, max_length=64)
+    provider_steam_id: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_item(self) -> "GameOrderCreate":
+        has_app = self.app_id is not None and self.app_id > 0
+        if not (has_app or self.package_id is not None or self.bundle_id is not None):
+            raise ValueError("At least one of app_id, package_id, or bundle_id is required")
+        if self.item_type == "bundle" and self.bundle_id is None:
+            raise ValueError("bundle_id is required when item_type is 'bundle'")
+        return self
 
 
 class GameOrderOut(BaseModel):
@@ -341,9 +421,16 @@ class GameOrderOut(BaseModel):
     id: int
     app_id: int
     game_name: str
+    item_type: str = "package"
+    package_id: int | None = None
+    bundle_id: int | None = None
+    target_app_id: int | None = None
+    option_name: str | None = None
     recipient_steam_id: str
     service_steam_id: str | None = None
     price_cents: int
+    steam_price_cents: int | None = None
+    discount_rate_bps: int | None = None
     currency: str
     price_formatted: str | None = None
     reserved_cents: int = 0
@@ -351,8 +438,6 @@ class GameOrderOut(BaseModel):
     reservation_released_at: UtcDatetime | None = None
     status: GameOrderStatus
     error: str | None = None
-    message: str | None = None
-    signature: str | None = None
     gift_id: str | None = None
     purchase_status: GamePurchaseStatus = GamePurchaseStatus.NONE
     purchase_attempts: int = 0
@@ -375,6 +460,45 @@ class PaymentCallbackIn(BaseModel):
     ]
 
 
+class PaymentConfigOut(BaseModel):
+    """公开支付配置：告知前端当前支付模式、沙箱标记与最终交货开关状态。"""
+
+    payment_mode: Literal["alipay", "callback"]
+    alipay_enabled: bool
+    alipay_sandbox: bool
+    alipay_flow: Literal["qr"] = "qr"
+    game_delivery_enabled: bool = True
+    award_delivery_enabled: bool = True
+
+
+class AlipayCheckoutRequest(BaseModel):
+    order_type: Literal["game", "award"]
+    order_id: int = Field(gt=0)
+    return_origin: str | None = Field(default=None, max_length=256)
+
+
+class AlipayCheckoutOut(BaseModel):
+    order_type: Literal["game", "award"]
+    order_id: int
+    out_trade_no: str
+    subject: str
+    total_amount: str
+    qr_code: str
+    expires_at: UtcDatetime | None = None
+    sandbox: bool
+
+
+class AlipaySyncOut(BaseModel):
+    order_type: Literal["game", "award"]
+    order_id: int
+    out_trade_no: str
+    paid: bool
+    order_status: str
+    trade_status: str | None = None
+    trade_no: str | None = None
+    message: str
+
+
 # --- Steam 社区奖励 ---
 
 AwardReactionId = Annotated[
@@ -392,14 +516,12 @@ class AwardPricingOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     product_key: str
-    free_mode: bool
     currency: str
     price_cents_per_1000_points: int
     updated_at: UtcDatetime
 
 
 class AwardPricingUpdate(BaseModel):
-    free_mode: bool | None = None
     price_cents_per_1000_points: int | None = Field(default=None, ge=0)
     currency: Literal["CNY"] | None = None
 
@@ -471,7 +593,6 @@ class AwardOfferOut(BaseModel):
     award_catalog: list[AwardCatalogOut]
     total_points: int
     pricing: AwardPricingOut
-    free_mode: bool
     currency: str
     price_cents_per_1000_points: int
     list_price_cents: int
@@ -520,7 +641,6 @@ class AwardOrderOut(BaseModel):
     list_price_cents: int
     price_formatted: str | None = None
     required_points: int
-    free_mode: bool
     status: AwardOrderStatus
     points_before: int | None = None
     points_after: int | None = None

@@ -1,13 +1,14 @@
-"""长连接池 HTTP 传输网关（零外部依赖，支持可选 httpx 自动升级）。
+"""长连接池 HTTP 传输网关（零外部依赖，支持按域名分流 HTTP/HTTPS 代理）。
 
 解决全链路 `urllib.request.build_opener()` 每次新建 TCP+TLS 握手的问题：
-- 按 `(scheme, host, port)` 维护线程安全 Keep-Alive 连接池（`LifoQueue`）
-- 遇到远端关闭的陈旧连接自动重建并透明重试一次（仅对幂等/未发出阶段）
+- 按 `(scheme, host, port, proxy)` 维护线程安全 Keep-Alive 连接池（`LifoQueue`）
+- 遇到远端关闭的陈旧连接自动重建并透明重试一次（仅对复用连接上的未发出/幂等阶段）
 - 原生支持 gzip 解压、`CookieJar` 域隔离重定向跟随（兼容 Steam `jwt/refresh`）
 """
 
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from email.message import Message
 import gzip
@@ -19,9 +20,10 @@ import ssl
 import threading
 import time
 from typing import Any
-from urllib.parse import urlencode, urljoin, urlparse
+from urllib.parse import unquote, urlencode, urljoin, urlparse
 from urllib.request import Request
 
+from app import config
 from app.framework.metrics import metrics_registry
 
 logger = logging.getLogger(__name__)
@@ -112,8 +114,47 @@ class _CookieAdapterResponse:
         return self._msg
 
 
+@dataclass(frozen=True)
+class _ProxyConfig:
+    host: str
+    port: int
+    auth_header: str | None = None
+
+
+def _parse_proxy_url(proxy_url: str | None) -> _ProxyConfig | None:
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    if "://" not in raw:
+        raw = f"http://{raw}"
+    parsed = urlparse(raw)
+    if parsed.scheme.lower() != "http" or not parsed.hostname:
+        raise ValueError("STEAM_HTTP_PROXY must be an http://host:port URL")
+    port = parsed.port or 80
+    auth_header: str | None = None
+    if parsed.username is not None:
+        user = unquote(parsed.username)
+        password = unquote(parsed.password or "")
+        token = base64.b64encode(f"{user}:{password}".encode("utf-8")).decode("ascii")
+        auth_header = f"Basic {token}"
+    return _ProxyConfig(host=parsed.hostname, port=port, auth_header=auth_header)
+
+
+def _host_matches_proxy(hostname: str, proxy_hosts: tuple[str, ...]) -> bool:
+    host = hostname.strip().lower().rstrip(".")
+    if not host:
+        return False
+    for pattern in proxy_hosts:
+        rule = pattern.strip().lower().lstrip(".").rstrip(".")
+        if not rule:
+            continue
+        if rule == "*" or host == rule or host.endswith(f".{rule}"):
+            return True
+    return False
+
+
 class _HostPool:
-    """单个 `(scheme, host, port)` 的 Keep-Alive 连接池。"""
+    """单个 `(scheme, host, port, proxy)` 的 Keep-Alive 连接池。"""
 
     def __init__(
         self,
@@ -122,19 +163,39 @@ class _HostPool:
         port: int,
         ssl_context: ssl.SSLContext,
         max_size: int = _DEFAULT_POOL_SIZE,
+        proxy: _ProxyConfig | None = None,
     ) -> None:
         self.scheme = scheme
         self.host = host
         self.port = port
         self._ssl_context = ssl_context
+        self._proxy = proxy
         self._queue: LifoQueue[tuple[http.client.HTTPConnection, float]] = LifoQueue(
             maxsize=max_size
         )
 
     def _create(self, timeout: float) -> http.client.HTTPConnection:
         if self.scheme == "https":
+            if self._proxy is not None:
+                conn = http.client.HTTPSConnection(
+                    self._proxy.host,
+                    self._proxy.port,
+                    timeout=timeout,
+                    context=self._ssl_context,
+                )
+                tunnel_headers = (
+                    {"Proxy-Authorization": self._proxy.auth_header}
+                    if self._proxy.auth_header
+                    else None
+                )
+                conn.set_tunnel(self.host, self.port, headers=tunnel_headers)
+                return conn
             return http.client.HTTPSConnection(
                 self.host, self.port, timeout=timeout, context=self._ssl_context
+            )
+        if self._proxy is not None:
+            return http.client.HTTPConnection(
+                self._proxy.host, self._proxy.port, timeout=timeout
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
@@ -178,16 +239,45 @@ class _HostPool:
 
 
 class HttpGateway:
-    """线程安全的长连接池 HTTP 客户端，支持重定向与 CookieJar 域隔离。"""
+    """线程安全的长连接池 HTTP 客户端，支持重定向、CookieJar 域隔离与按域名分流代理。"""
 
-    def __init__(self, *, pool_size: int = _DEFAULT_POOL_SIZE) -> None:
+    def __init__(
+        self,
+        *,
+        pool_size: int = _DEFAULT_POOL_SIZE,
+        proxy_url: str | None = None,
+        proxy_hosts: tuple[str, ...] | list[str] = (),
+    ) -> None:
         self._pool_size = pool_size
         self._ssl_context = ssl.create_default_context()
+        self._proxy = _parse_proxy_url(proxy_url)
+        self._proxy_hosts = tuple(
+            item.strip().lower().lstrip(".") for item in proxy_hosts if item and item.strip()
+        )
         self._pools_lock = threading.Lock()
-        self._pools: dict[tuple[str, str, int], _HostPool] = {}
+        self._pools: dict[tuple[str, str, int, str, int], _HostPool] = {}
 
-    def _pool_for(self, scheme: str, host: str, port: int) -> _HostPool:
-        key = (scheme, host, port)
+    def _proxy_for_host(self, hostname: str) -> _ProxyConfig | None:
+        if self._proxy is None or not self._proxy_hosts:
+            return None
+        if _host_matches_proxy(hostname, self._proxy_hosts):
+            return self._proxy
+        return None
+
+    def _pool_for(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        proxy: _ProxyConfig | None,
+    ) -> _HostPool:
+        key = (
+            scheme,
+            host,
+            port,
+            proxy.host if proxy is not None else "",
+            proxy.port if proxy is not None else 0,
+        )
         pool = self._pools.get(key)
         if pool is not None:
             return pool
@@ -195,7 +285,12 @@ class HttpGateway:
             pool = self._pools.get(key)
             if pool is None:
                 pool = _HostPool(
-                    scheme, host, port, self._ssl_context, max_size=self._pool_size
+                    scheme,
+                    host,
+                    port,
+                    self._ssl_context,
+                    max_size=self._pool_size,
+                    proxy=proxy,
                 )
                 self._pools[key] = pool
             return pool
@@ -213,9 +308,7 @@ class HttpGateway:
         if scheme not in ("http", "https") or not parsed.hostname:
             raise HttpTransportError(f"Unsupported URL: {url}", status_code=502)
         port = parsed.port or (443 if scheme == "https" else 80)
-        target = parsed.path or "/"
-        if parsed.query:
-            target = f"{target}?{parsed.query}"
+        proxy = self._proxy_for_host(parsed.hostname)
 
         req_headers = dict(headers)
         if not any(k.lower() == "connection" for k in req_headers):
@@ -223,7 +316,18 @@ class HttpGateway:
         if not any(k.lower() == "accept-encoding" for k in req_headers):
             req_headers["Accept-Encoding"] = "gzip"
 
-        pool = self._pool_for(scheme, parsed.hostname, port)
+        if scheme == "http" and proxy is not None:
+            target = url
+            if proxy.auth_header and not any(
+                k.lower() == "proxy-authorization" for k in req_headers
+            ):
+                req_headers["Proxy-Authorization"] = proxy.auth_header
+        else:
+            target = parsed.path or "/"
+            if parsed.query:
+                target = f"{target}?{parsed.query}"
+
+        pool = self._pool_for(scheme, parsed.hostname, port, proxy)
 
         for attempt in range(2):
             conn, reused = pool.acquire(timeout)
@@ -396,4 +500,7 @@ def build_url(url: str, params: dict[str, Any] | None = None) -> str:
 
 
 # 全局共享 Steam 长连接池网关；进程退出时由 main.lifespan 统一关闭。
-http_gateway = HttpGateway()
+http_gateway = HttpGateway(
+    proxy_url=config.STEAM_HTTP_PROXY,
+    proxy_hosts=config.STEAM_PROXY_HOSTS,
+)

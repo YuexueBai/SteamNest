@@ -8,6 +8,8 @@
 
 import asyncio
 import logging
+import math
+import secrets
 import threading
 import time
 from datetime import datetime, timedelta
@@ -17,23 +19,26 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 import app.features as features
+import app.game_pricing as game_pricing
 import app.gift_eligibility as gift_eligibility
 import app.service_accounts as service_accounts
 import app.service_friends as service_friends
 import app.steam_service as steam_service
-from app import events
+import app.steam_store_cache as steam_store_cache
+from app import cache as redis_store, config, events
+from app.framework.cache import Singleflight, app_cache
 from app.config import (
     STEAM_GAME_AUTO_PURCHASE,
     STEAM_GAME_AUTO_PURCHASE_COUNTRY,
     STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS,
     STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
-    STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS,
     STEAM_GAME_AUTO_PURCHASE_MAX_CENTS,
     STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS,
     STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS,
     STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS,
     STEAM_ORDER_HOLD_SECONDS,
-    STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS,
+    STEAM_STORE_COUNTRY,
+    STEAM_STORE_LANGUAGE,
 )
 from app.database import SessionLocal
 from app.domain_types import (
@@ -41,7 +46,6 @@ from app.domain_types import (
     GameOrderStatus,
     GamePurchaseStatus,
     SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL,
-    ServiceGiftStatus,
     WalletBalanceStatus,
     extract_steam_id_from_login_secure,
     require_bound_steam_account,
@@ -49,8 +53,6 @@ from app.domain_types import (
 from app.models import (
     GameOrder,
     ServiceFriend,
-    ServiceGift,
-    ServiceGiftSync,
     SteamAccount,
 )
 from app.security import ensure_utc, utc_now
@@ -67,15 +69,96 @@ _wallet_purchase_lock = threading.Lock()
 _last_purchase_at: dict[str, float] = {}
 _PURCHASE_STALE_SECONDS = 600
 
-# 兼容常量别名（权威定义位于 app.domain_types）。
+# Steam 服务账号同一时刻只有一个全局购物车；试算（quote）与正式扣款必须共用同一把互斥锁。
+# 当前为单进程线程锁；后续多进程部署时应替换为 Redis 分布式锁。
+_cart_locks_guard = threading.Lock()
+_cart_locks: dict[str, threading.Lock] = {}
+
+# 报价缓存（默认 300s 成功 / 60s 不可赠）与报价快照（600s），统一迁入 app_cache + Singleflight；
+# 显式 refresh=True 增加 15s 单用户+标的冷却节流，防止重复点击穿透购物车试算。
+_QUOTE_SNAPSHOT_TTL_SECONDS = 600
+_QUOTE_REFRESH_COOLDOWN_SECONDS = 15.0
+_QUOTE_CACHE_TAG = "game_quote"
+_quote_flight = Singleflight()
+
+_QUOTE_EXPIRED_ERROR = "The quote has expired; please refresh the price and try again"
+
+
+def _cart_lock_for(service_steam_id: str) -> threading.Lock:
+    """获取指定服务账号的购物车互斥锁，确保试算与自动购买不会并发污染同一购物车。"""
+
+    with _cart_locks_guard:
+        lock = _cart_locks.get(service_steam_id)
+        if lock is None:
+            lock = threading.Lock()
+            _cart_locks[service_steam_id] = lock
+        return lock
+
+
+def _get_cached_quote(cache_key: str) -> dict | None:
+    cached = app_cache.get(cache_key, clone=True)
+    if isinstance(cached, dict):
+        return cached
+    remote = redis_store.get_json(f"steamnest:c:{cache_key}")
+    if isinstance(remote, dict):
+        ttl = (
+            config.STEAM_QUOTE_CACHE_TTL_SECONDS
+            if remote.get("giftable")
+            else config.STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS
+        )
+        app_cache.set(
+            cache_key,
+            remote,
+            ttl=ttl,
+            tags=(_QUOTE_CACHE_TAG,),
+            use_redis=False,
+        )
+        return dict(remote)
+    return None
+
+
+def _set_cached_quote(cache_key: str, payload: dict, ttl_seconds: float) -> None:
+    app_cache.set(
+        cache_key,
+        dict(payload),
+        ttl=max(float(ttl_seconds), 1.0),
+        tags=(_QUOTE_CACHE_TAG,),
+        use_redis=True,
+    )
+
+
+def _store_quote_snapshot(quote_id: str, snapshot: dict, ttl_seconds: int) -> None:
+    key = f"quote_snap:{quote_id}"
+    app_cache.set(
+        key,
+        dict(snapshot),
+        ttl=max(float(ttl_seconds), 1.0),
+        tags=(_QUOTE_CACHE_TAG,),
+        use_redis=True,
+    )
+
+
+def _load_quote_snapshot(quote_id: str) -> dict | None:
+    key = f"quote_snap:{quote_id}"
+    cached = app_cache.get(key, clone=True)
+    if isinstance(cached, dict):
+        return cached
+    remote = redis_store.get_json(f"steamnest:c:{key}")
+    if isinstance(remote, dict):
+        return dict(remote)
+    return None
+
+
+def _clear_quote_memory_for_tests() -> None:
+    """清理进程内报价缓存与快照（仅供单元测试隔离使用）。"""
+
+    app_cache.invalidate(tags=(_QUOTE_CACHE_TAG,))
+
+# 模块内短别名（权威定义位于 app.domain_types）。
 PENDING_PAYMENT = GameOrderStatus.PENDING_PAYMENT.value
 PAID = GameOrderStatus.PAID.value
 GIFTED = GameOrderStatus.GIFTED.value
 CANCELLED = GameOrderStatus.CANCELLED.value
-
-GIFT_AVAILABLE = ServiceGiftStatus.AVAILABLE.value
-GIFT_RESERVED = ServiceGiftStatus.RESERVED.value
-GIFT_SENT = ServiceGiftStatus.SENT.value
 
 PURCHASE_NONE = GamePurchaseStatus.NONE.value
 PURCHASE_PURCHASING = GamePurchaseStatus.PURCHASING.value
@@ -137,6 +220,40 @@ _PURCHASE_PACKAGE_ERROR = (
 _PURCHASE_ATTEMPTS_ERROR = (
     "Automatic purchase attempts are exhausted for this order; verify Steam before resetting"
 )
+_DELIVERY_DISABLED_ERROR = (
+    "Game delivery is disabled by configuration; "
+    "payment confirmed without sending the Steam gift"
+)
+
+
+def is_delivery_enabled() -> bool:
+    """是否执行游戏赠送的最终交货步骤（Steam 扣款与发礼物）。"""
+
+    return bool(config.STEAM_GAME_DELIVERY_ENABLED)
+
+
+def record_delivery_disabled(db: Session, order: GameOrder) -> GameOrder:
+    """关闭交货开关时，在 paid 订单上记录明确提示且不触发任何 Steam 交货调用。"""
+
+    now = utc_now()
+    _set_error(order, _DELIVERY_DISABLED_ERROR, now)
+    db.commit()
+    db.refresh(order)
+    logger.info(
+        "Skipped final Steam game delivery for order %s (STEAM_GAME_DELIVERY_ENABLED=false)",
+        order.id,
+    )
+    return order
+
+
+def _order_steam_price_cents(order: GameOrder) -> int:
+    """订单对应的 Steam 商店实际结账金额（分）；旧订单无快照时回退取预扣或实收金额。"""
+
+    if order.steam_price_cents is not None:
+        return int(order.steam_price_cents)
+    if order.reserved_cents:
+        return int(order.reserved_cents)
+    return int(order.price_cents)
 
 
 def _publish_order_event(order: GameOrder, event_type: str, **extra: object) -> None:
@@ -148,6 +265,8 @@ def _publish_order_event(order: GameOrder, event_type: str, **extra: object) -> 
         "app_id": order.app_id,
         "status": order.status,
         "price_cents": order.price_cents,
+        "steam_price_cents": _order_steam_price_cents(order),
+        "discount_rate_bps": order.discount_rate_bps,
         "currency": order.currency,
         "reserved_cents": order.reserved_cents,
         "reserved_currency": order.reserved_currency,
@@ -189,8 +308,7 @@ def _format_price(price: dict) -> str | None:
     cents = price.get("final_cents")
     if cents is None:
         return None
-    currency = price.get("currency") or ""
-    return f"{currency} {cents / 100:.2f}".strip()
+    return game_pricing.format_price_cents(cents, price.get("currency"))
 
 
 # --- 余额预扣 ---
@@ -240,25 +358,50 @@ def reserved_cents(
 
 
 def _fetch_available_wallet_balance(
-    db: Session, account, price_currency: str | None
+    db: Session,
+    account,
+    price_currency: str | None,
+    *,
+    required_cents: int = 0,
 ) -> tuple[dict, int]:
-    """强制回源读取钱包余额，返回 (余额结构, 扣除未释放预扣后的可用金额)。
+    """方案 A 余额校验：默认信任「缓存快照 - 本地实时预扣」，仅缓存异常或余量吃紧时兜底回源。
 
-    下单必须用实时余额：60 秒缓存可能已经低于上一单预扣后的真实余额。余额未知、
-    币种不一致时直接拒绝下单，避免先收钱再发现付不出去。
+    - 缓存可用且扣除预扣后的估算可用余额 >= ``ceil(required_cents * STEAM_ORDER_TIGHT_BALANCE_RATIO)``
+      时直接放行，零同步 Steam 请求，随后由下单事件置脏、后台 30 秒合并校平；
+    - 若缓存状态非 READY / 缺失，或估算可用余额吃紧，则强制回源一次防止超卖。
     """
 
-    balance = service_accounts.cached_wallet_balance(account, refresh=True)
-    available = balance.get("balance_cents")
-    if balance.get("balance_status") != WalletBalanceStatus.READY or available is None:
+    balance = service_accounts.cached_wallet_balance(account, refresh=False)
+    cents = balance.get("balance_cents")
+    wallet_currency = currency_code(balance.get("balance_currency"))
+    price_code = currency_code(price_currency)
+
+    needs_refresh = (
+        balance.get("balance_status") != WalletBalanceStatus.READY or cents is None
+    )
+    if not needs_refresh:
+        held = reserved_cents(db, account.steam_id, wallet_currency or price_code)
+        estimated_available = max(0, int(cents) - held)
+        tight_threshold = (
+            int(math.ceil(required_cents * config.STEAM_ORDER_TIGHT_BALANCE_RATIO))
+            if required_cents > 0
+            else 0
+        )
+        if required_cents > 0 and estimated_available < tight_threshold:
+            needs_refresh = True
+
+    if needs_refresh:
+        balance = service_accounts.cached_wallet_balance(account, refresh=True)
+        cents = balance.get("balance_cents")
+        wallet_currency = currency_code(balance.get("balance_currency"))
+
+    if balance.get("balance_status") != WalletBalanceStatus.READY or cents is None:
         raise SteamServiceError(
             _BALANCE_UNAVAILABLE_ERROR,
             status_code=503,
             code="balance_unavailable",
         )
 
-    wallet_currency = currency_code(balance.get("balance_currency"))
-    price_code = currency_code(price_currency)
     if wallet_currency and price_code and wallet_currency != price_code:
         raise SteamServiceError(
             _BALANCE_CURRENCY_ERROR,
@@ -267,7 +410,7 @@ def _fetch_available_wallet_balance(
         )
 
     held = reserved_cents(db, account.steam_id, wallet_currency or price_code)
-    return balance, max(0, int(available) - held)
+    return balance, max(0, int(cents) - held)
 
 
 def _release_reservation(order: GameOrder, now: datetime) -> None:
@@ -283,10 +426,11 @@ def _release_reservation(order: GameOrder, now: datetime) -> None:
 
 
 def _select_matching_store_package_id(details: dict, order: GameOrder) -> int:
-    """按订单价格挑选对应的 Steam package，避免买到同 app 的其它版本。"""
+    """按订单的 Steam 下单价挑选对应的 Steam package，避免买到同 app 的其它版本。"""
 
+    expected_steam_cents = _order_steam_price_cents(order)
     price = details.get("price") or {}
-    if price.get("final_cents") != order.price_cents:
+    if price.get("final_cents") != expected_steam_cents:
         raise SteamServiceError(
             _PURCHASE_PRICE_CHANGED_ERROR,
             status_code=409,
@@ -298,8 +442,8 @@ def _select_matching_store_package_id(details: dict, order: GameOrder) -> int:
         for item in details.get("packages") or []
         if isinstance(item, dict) and item.get("package_id") is not None
     ]
-    matching = [item for item in packages if item.get("final_cents") == order.price_cents]
-    if not matching and len(packages) == 1 and packages[0].get("final_cents") in (None, order.price_cents):
+    matching = [item for item in packages if item.get("final_cents") == expected_steam_cents]
+    if not matching and len(packages) == 1 and packages[0].get("final_cents") in (None, expected_steam_cents):
         matching = packages
     if not matching:
         raise SteamServiceError(
@@ -328,33 +472,49 @@ def _today_purchased_cents(db: Session, service_steam_id: str) -> int:
     return total
 
 
-def _wait_for_gift_copy(
-    db: Session, order: GameOrder, service_steam_id: str
-) -> ServiceGift | None:
-    """扣款成功后短时间轮询库存；副本是「已经买过」的最终证据。"""
+def _resolve_order_package_id(order: GameOrder) -> int:
+    """优先复用商店详情缓存映射 package_id，缓存未命中或价格不符时回源刷新一次。
 
-    deadline = time.monotonic() + max(0.0, STEAM_GAME_AUTO_PURCHASE_GIFT_WAIT_SECONDS)
-    while True:
-        gift = _ensure_gift_for_delivery(db, order, service_steam_id)
-        if gift is not None:
-            return gift
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return None
-        time.sleep(min(2.0, remaining))
+    真实结账金额仍会由现代购物车 AddItemsToCart + checkout/getfinalprice 双重权威核对。
+    """
+
+    try:
+        cached = steam_store_cache.get_game_details(order.app_id)
+        if isinstance(cached, dict):
+            return _select_matching_store_package_id(cached, order)
+    except SteamServiceError:
+        pass
+    details = steam_store_cache.get_game_details(order.app_id, force=True)
+    return _select_matching_store_package_id(details, order)
+
+
+def _resolve_order_target(order: GameOrder) -> tuple[int | None, int | None]:
+    """解析订单锁定的 Steam 购买标的，返回 ``(package_id, bundle_id)``。
+
+    新订单直接按持久化的 ``package_id`` / ``bundle_id`` 精准履约；
+    仅当历史旧订单两列均为空时才回退到旧的按金额反查 ``package_id`` 逻辑。
+    """
+
+    if order.item_type == "bundle" and order.bundle_id is not None:
+        return None, int(order.bundle_id)
+    if order.package_id is not None:
+        return int(order.package_id), None
+    return _resolve_order_package_id(order), None
 
 
 def _auto_purchase_gift(
     db: Session,
     order: GameOrder,
     account,
+    friend: ServiceFriend,
     session_id: str,
     login_secure: str,
-) -> ServiceGift | None:
-    """尝试用服务账号钱包买下订单游戏；调用方负责把异常写回订单。
+) -> GameOrder:
+    """用服务账号钱包通过现代账户购物车买下并直接赠送订单游戏。
 
+    现代直发礼物流成功扣款后即由 Steam 直接送达收礼人。
     失败分两类：确定没有扣款（failed）与无法确认是否扣款（unconfirmed）。
-    后者绝不允许再次自动扣款，只能等礼物副本出现或人工核对。
+    后者绝不允许再次自动扣款，只能由人工核对。
     """
 
     if not STEAM_GAME_AUTO_PURCHASE:
@@ -445,9 +605,11 @@ def _auto_purchase_gift(
                     code="purchase_in_progress",
                 )
 
+        expected_steam_cents = _order_steam_price_cents(order)
+
         if (
             STEAM_GAME_AUTO_PURCHASE_MAX_CENTS > 0
-            and order.price_cents > STEAM_GAME_AUTO_PURCHASE_MAX_CENTS
+            and expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_MAX_CENTS
         ):
             raise SteamServiceError(
                 _PURCHASE_LIMIT_ERROR,
@@ -457,7 +619,7 @@ def _auto_purchase_gift(
 
         if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS > 0:
             spent = _today_purchased_cents(db, service_steam_id)
-            if spent + order.price_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
+            if spent + expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
                 raise SteamServiceError(
                     _PURCHASE_DAILY_LIMIT_ERROR,
                     status_code=409,
@@ -514,8 +676,8 @@ def _auto_purchase_gift(
         _last_purchase_at[service_steam_id] = now_mono
 
         try:
-            details = steam_service.fetch_game_details(order.app_id)
-            package_id = _select_matching_store_package_id(details, order)
+            package_id, bundle_id = _resolve_order_target(order)
+            access_token = service_accounts.store_webapi_token(account)
         except SteamServiceError as exc:
             order.purchase_status = PURCHASE_FAILED
             order.purchase_error = exc.detail[:500]
@@ -524,18 +686,29 @@ def _auto_purchase_gift(
             raise
 
         try:
-            result = steam_service.purchase_gift_copy(
-                order.app_id,
-                package_id,
-                session_id=session_id,
-                login_secure=login_secure,
-                cookie_jar=service_accounts.cookie_jar(account),
-                country=STEAM_GAME_AUTO_PURCHASE_COUNTRY or "CN",
-                language="english",
-                expected_cents=order.price_cents,
-                expected_currency=order.currency,
-                dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
-            )
+            with _cart_lock_for(service_steam_id):
+                result = steam_service.purchase_gift_copy(
+                    order.app_id,
+                    package_id=package_id,
+                    bundle_id=bundle_id,
+                    recipient_steam_id=order.recipient_steam_id,
+                    recipient_name=friend.personaname,
+                    access_token=access_token,
+                    refresh_access_token=lambda: service_accounts.store_webapi_token(
+                        account, force=True
+                    ),
+                    checkout_session_loader=lambda force: service_accounts.checkout_session(
+                        account, force=force
+                    ),
+                    session_id=session_id,
+                    login_secure=login_secure,
+                    cookie_jar=service_accounts.cookie_jar(account),
+                    country=STEAM_GAME_AUTO_PURCHASE_COUNTRY or "CN",
+                    language="english",
+                    expected_cents=expected_steam_cents,
+                    expected_currency=order.currency,
+                    dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
+                )
         except SteamPurchaseUnconfirmed as exc:
             order.purchase_status = PURCHASE_UNCONFIRMED
             order.purchase_reference = exc.transid
@@ -585,19 +758,21 @@ def _auto_purchase_gift(
             else "Purchase completed; Steam transaction verification is pending"
         )
         order.updated_at = now
+        # 现代账户购物车直发礼物：finalizetransaction 完成即已直接送达收礼人。
+        order.status = GIFTED
+        order.gifted_at = now
+        order.error = None
+        _release_reservation(order, now)
         db.commit()
-
-    gift = _wait_for_gift_copy(db, order, service_steam_id)
-    if gift is None:
-        order.purchase_error = _PURCHASE_CONFIRMED_WAITING_ERROR
-        order.updated_at = utc_now()
-        db.commit()
-        raise SteamServiceError(
-            _PURCHASE_CONFIRMED_WAITING_ERROR,
-            status_code=409,
-            code="purchase_pending_gift",
+        db.refresh(order)
+        service_accounts.optimistic_deduct_wallet_balance(
+            service_steam_id,
+            order.purchase_cents or expected_steam_cents,
+            reason="game_order_purchased",
+            db=db,
         )
-    return gift
+        _publish_order_event(order, events.GAME_ORDER_GIFTED)
+        return order
 
 
 # --- 服务账号好友关系 ---
@@ -629,161 +804,364 @@ def ensure_service_friend(
     )
 
 
-# --- 服务账号礼物库存 ---
-
-
-def _gift_cache_needs_refresh(db: Session, service_steam_id: str) -> bool:
-    state = db.get(ServiceGiftSync, service_steam_id)
-    if state is None:
-        return True
-    return (
-        utc_now() - ensure_utc(state.synced_at)
-    ).total_seconds() >= STEAM_SERVICE_GIFT_CACHE_TTL_SECONDS
-
-
-def sync_service_gifts(
-    db: Session, *, force: bool = False, service_steam_id: str | None = None
-) -> list[ServiceGift]:
-    """读取指定服务账号库存中的礼物副本并更新本地缓存。"""
-
-    account = _require_service_account(service_steam_id)
-    service_steam_id = account.steam_id
-    if not force and not _gift_cache_needs_refresh(db, service_steam_id):
-        return list(
-            db.scalars(
-                select(ServiceGift)
-                .where(ServiceGift.service_steam_id == service_steam_id)
-                .order_by(ServiceGift.app_id, ServiceGift.gift_id)
-            ).all()
-        )
-
-    # 服务账号库存通常是私密的，读取时必须带上该账号的 Cookie。
-    remote_gifts = steam_service.fetch_gift_inventory(
-        service_steam_id,
-        cookie_jar=service_accounts.cookie_jar(account),
-    )
-    now = utc_now()
-    existing = {
-        gift.gift_id: gift
-        for gift in db.scalars(
-            select(ServiceGift).where(ServiceGift.service_steam_id == service_steam_id)
-        ).all()
-    }
-
-    seen: set[str] = set()
-    for item in remote_gifts:
-        gift_id = item["gift_id"]
-        seen.add(gift_id)
-        gift = existing.get(gift_id)
-        if gift is None:
-            gift = ServiceGift(
-                gift_id=gift_id,
-                service_steam_id=service_steam_id,
-                status=GIFT_AVAILABLE,
-                synced_at=now,
-            )
-            db.add(gift)
-        # 已被订单锁定或送出的礼物保留原状态，避免同步覆盖履约结果。
-        if gift.status == GIFT_AVAILABLE:
-            gift.app_id = item.get("app_id")
-            gift.game_name = item.get("game_name")
-        gift.synced_at = now
-
-    # 可用礼物已经不在库存中（被拆开/转走）时移除；锁定与送出记录保留用于追溯。
-    for gift_id, gift in existing.items():
-        if gift_id not in seen and gift.status == GIFT_AVAILABLE:
-            db.delete(gift)
-
-    state = db.get(ServiceGiftSync, service_steam_id)
-    if state is None:
-        state = ServiceGiftSync(service_steam_id=service_steam_id)
-        db.add(state)
-    state.synced_at = now
-    state.gift_count = len(seen)
-    try:
-        db.commit()
-    except IntegrityError:
-        # 并发同步可能同时插入同一份礼物，回滚后直接读取已提交的库存。
-        db.rollback()
-
-    return list(
-        db.scalars(
-            select(ServiceGift)
-            .where(ServiceGift.service_steam_id == service_steam_id)
-            .order_by(ServiceGift.app_id, ServiceGift.gift_id)
-        ).all()
-    )
-
-
-def _reserve_gift(
-    db: Session, order: GameOrder, service_steam_id: str
-) -> ServiceGift | None:
-    """原子地把一份同 appid 的可用礼物锁定到订单，避免并发重复出售。"""
-
-    candidates = list(
-        db.scalars(
-            select(ServiceGift.gift_id)
-            .where(
-                ServiceGift.service_steam_id == service_steam_id,
-                ServiceGift.app_id == order.app_id,
-                ServiceGift.status == GIFT_AVAILABLE,
-            )
-            .order_by(ServiceGift.gift_id)
-        ).all()
-    )
-    now = utc_now()
-    for gift_id in candidates:
-        result = db.execute(
-            update(ServiceGift)
-            .where(
-                ServiceGift.gift_id == gift_id,
-                ServiceGift.status == GIFT_AVAILABLE,
-            )
-            .values(status=GIFT_RESERVED, order_id=order.id, reserved_at=now)
-        )
-        if result.rowcount == 1:
-            db.flush()
-            return db.get(ServiceGift, gift_id)
-    return None
-
-
-def _release_gift(db: Session, order: GameOrder) -> None:
-    """把订单锁定但尚未送出的礼物放回可用库存。"""
-
-    if not order.gift_id:
-        return
-    db.execute(
-        update(ServiceGift)
-        .where(
-            ServiceGift.gift_id == order.gift_id,
-            ServiceGift.status == GIFT_RESERVED,
-            ServiceGift.order_id == order.id,
-        )
-        .values(status=GIFT_AVAILABLE, order_id=None, reserved_at=None)
-    )
-
-
 def _set_error(order: GameOrder, message: str, now: datetime) -> None:
     order.error = message[:500]
     order.updated_at = now
 
 
-# --- 订单 ---
+# --- 订单与实时报价试算 ---
+
+
+def _cached_purchasable_state(
+    db: Session, account, steam_price_cents: int, price_currency: str | None
+) -> tuple[bool | None, str | None]:
+    balance = service_accounts.cached_wallet_balance(account)
+    cents = balance.get("balance_cents")
+    if balance.get("balance_status") != WalletBalanceStatus.READY or cents is None:
+        return None, None
+    held = reserved_cents(
+        db,
+        account.steam_id,
+        currency_code(balance.get("balance_currency")) or currency_code(price_currency),
+    )
+    available = max(0, int(cents) - held)
+    if available >= int(steam_price_cents):
+        return True, None
+    return False, "insufficient_balance"
+
+
+def _resolve_recipient_display_name(
+    db: Session, service_steam_id: str, binding: SteamAccount
+) -> str | None:
+    friend = db.scalar(
+        select(ServiceFriend).where(
+            ServiceFriend.service_steam_id == service_steam_id,
+            ServiceFriend.friend_steam_id == binding.steam_id,
+        )
+    )
+    if friend is not None and friend.personaname:
+        return friend.personaname
+    return None
+
+
+def quote_gift_option(
+    db: Session,
+    user_id: int,
+    *,
+    item_type: str = "package",
+    package_id: int | None = None,
+    bundle_id: int | None = None,
+    app_id: int | None = None,
+    target_app_id: int | None = None,
+    option_name: str | None = None,
+    list_price_cents: int | None = None,
+    service_steam_id: str | None = None,
+    refresh: bool = False,
+) -> dict:
+    """按指定收礼人实时试算价格与可赠资格，签发短时有效 ``quote_id`` 快照。"""
+
+    normalized_type = "bundle" if item_type == "bundle" else "package"
+    if normalized_type == "bundle":
+        if bundle_id is None or bundle_id <= 0:
+            raise SteamServiceError(
+                "Quote requires a valid bundle_id",
+                status_code=400,
+                code="purchase_item_required",
+            )
+        item_id = int(bundle_id)
+        effective_package_id = None
+        effective_bundle_id = item_id
+    else:
+        if package_id is None or package_id <= 0:
+            raise SteamServiceError(
+                "Quote requires a valid package_id",
+                status_code=400,
+                code="purchase_item_required",
+            )
+        item_id = int(package_id)
+        effective_package_id = item_id
+        effective_bundle_id = None
+
+    binding = require_bound_steam_account(db, user_id)
+    account = _require_service_account(service_steam_id)
+    resolved_service_id = account.steam_id
+    session_id, login_secure = _require_service_store_session(account)
+    gift_eligibility.ensure_service_gift_eligibility(
+        db, user_id, service_steam_id=resolved_service_id
+    )
+    recipient_name = _resolve_recipient_display_name(db, resolved_service_id, binding)
+
+    cache_key = (
+        f"steam:quote:{resolved_service_id}:"
+        f"{binding.steam_id}:{normalized_type}:{item_id}"
+    )
+    allow_refresh = refresh
+    if refresh:
+        cooldown_key = f"cooldown:{cache_key}"
+        if not app_cache.try_acquire_cooldown(
+            cooldown_key, _QUOTE_REFRESH_COOLDOWN_SECONDS
+        ):
+            allow_refresh = False
+
+    raw = None if allow_refresh else _get_cached_quote(cache_key)
+
+    if raw is None:
+        def _load_quote() -> dict:
+            if not allow_refresh:
+                again = _get_cached_quote(cache_key)
+                if again is not None:
+                    return again
+            access_token = service_accounts.store_webapi_token(account)
+            try:
+                with _cart_lock_for(resolved_service_id):
+                    quoted = steam_service.quote_gift_item(
+                        app_id=int(app_id or 0),
+                        package_id=effective_package_id,
+                        bundle_id=effective_bundle_id,
+                        recipient_steam_id=binding.steam_id,
+                        recipient_name=recipient_name,
+                        access_token=access_token,
+                        refresh_access_token=lambda: service_accounts.store_webapi_token(
+                            account, force=True
+                        ),
+                        checkout_session_loader=lambda force: service_accounts.checkout_session(
+                            account, force=force
+                        ),
+                        session_id=session_id,
+                        login_secure=login_secure,
+                        cookie_jar=service_accounts.cookie_jar(account),
+                        country=STEAM_GAME_AUTO_PURCHASE_COUNTRY or "CN",
+                        language="english",
+                    )
+                result = {"giftable": True, **quoted}
+                _set_cached_quote(
+                    cache_key, result, config.STEAM_QUOTE_CACHE_TTL_SECONDS
+                )
+                return result
+            except SteamServiceError as exc:
+                if exc.code in ("missing_base_game", "recipient_already_owns", "not_giftable"):
+                    required_app_id = None
+                    if isinstance(exc.params, dict):
+                        raw_req = exc.params.get("required_app_id")
+                        if isinstance(raw_req, int) and raw_req > 0:
+                            required_app_id = raw_req
+                    result = {
+                        "giftable": False,
+                        "block_reason": exc.code,
+                        "block_message": exc.detail,
+                        "required_app_id": required_app_id,
+                    }
+                    _set_cached_quote(
+                        cache_key, result, config.STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS
+                    )
+                    return result
+                raise
+
+        raw = _quote_flight.do(cache_key, _load_quote)
+
+    if not raw.get("giftable"):
+        return {
+            "giftable": False,
+            "block_reason": raw.get("block_reason"),
+            "block_message": raw.get("block_message"),
+            "required_app_id": raw.get("required_app_id"),
+            "quote_id": None,
+            "expires_at": None,
+            "price": None,
+            "base_cents": None,
+            "discount_cents": None,
+            "list_price_cents": list_price_cents,
+            "deducted_cents": None,
+            "included_packages": [],
+            "purchasable": False,
+            "purchase_block_reason": raw.get("block_reason"),
+        }
+
+    total_cents = raw.get("total_cents")
+    if total_cents is None or int(total_cents) <= 0:
+        raise SteamServiceError(
+            "Steam did not return a valid quoted price",
+            status_code=502,
+            code="purchase_quote_failed",
+        )
+    steam_price_cents = int(total_cents)
+    currency = str(raw.get("currency") or "CNY").upper()
+    base_cents = raw.get("base_cents")
+    discount_cents = raw.get("discount_cents")
+    effective_initial_cents = (
+        int(list_price_cents)
+        if list_price_cents is not None and int(list_price_cents) >= steam_price_cents
+        else int(base_cents)
+        if base_cents is not None and int(base_cents) >= steam_price_cents
+        else steam_price_cents
+    )
+    deducted_cents: int | None = None
+    if list_price_cents is not None and int(list_price_cents) > 0:
+        deducted_cents = max(0, int(list_price_cents) - steam_price_cents)
+
+    discount_percent = (
+        round((effective_initial_cents - steam_price_cents) * 100 / effective_initial_cents)
+        if effective_initial_cents > steam_price_cents and effective_initial_cents > 0
+        else 0
+    )
+    base_price = {
+        "currency": currency,
+        "initial_cents": effective_initial_cents,
+        "final_cents": steam_price_cents,
+        "discount_percent": discount_percent,
+        "initial_formatted": game_pricing.format_price_cents(
+            effective_initial_cents, currency
+        ),
+        "final_formatted": raw.get("formatted_total")
+        or game_pricing.format_price_cents(steam_price_cents, currency),
+    }
+    enriched_price = game_pricing.enrich_game_price(base_price)
+    purchasable, purchase_block_reason = _cached_purchasable_state(
+        db, account, steam_price_cents, currency
+    )
+
+    now = utc_now()
+    expires_at = now + timedelta(seconds=_QUOTE_SNAPSHOT_TTL_SECONDS)
+    quote_id = secrets.token_urlsafe(24)
+    snapshot = {
+        "user_id": user_id,
+        "recipient_steam_id": binding.steam_id,
+        "service_steam_id": resolved_service_id,
+        "item_type": normalized_type,
+        "package_id": effective_package_id,
+        "bundle_id": effective_bundle_id,
+        "app_id": int(app_id) if app_id is not None and app_id > 0 else None,
+        "target_app_id": int(target_app_id) if target_app_id is not None and target_app_id > 0 else None,
+        "option_name": (option_name or "").strip()[:512] or None,
+        "steam_price_cents": steam_price_cents,
+        "currency": currency,
+        "expires_at": expires_at.isoformat(),
+    }
+    _store_quote_snapshot(quote_id, snapshot, _QUOTE_SNAPSHOT_TTL_SECONDS)
+
+    return {
+        "giftable": True,
+        "block_reason": None,
+        "block_message": None,
+        "required_app_id": None,
+        "quote_id": quote_id,
+        "expires_at": expires_at,
+        "price": enriched_price,
+        "base_cents": int(base_cents) if base_cents is not None else None,
+        "discount_cents": int(discount_cents) if discount_cents is not None else None,
+        "list_price_cents": list_price_cents,
+        "deducted_cents": deducted_cents,
+        "included_packages": raw.get("quoted_packages") or [],
+        "purchasable": purchasable,
+        "purchase_block_reason": purchase_block_reason,
+    }
+
+
+def _raise_if_quote_blocked(quote_result: dict) -> None:
+    if quote_result.get("giftable"):
+        return
+    reason = str(quote_result.get("block_reason") or "not_giftable")
+    message = str(
+        quote_result.get("block_message")
+        or "Steam does not allow this game to be purchased as a gift"
+    )
+    required_app_id = quote_result.get("required_app_id")
+    params = (
+        {"required_app_id": required_app_id}
+        if isinstance(required_app_id, int) and required_app_id > 0
+        else None
+    )
+    raise SteamServiceError(message, status_code=409, code=reason, params=params)
+
+
+def _lookup_package_catalog_info(package_id: int) -> tuple[int, str, str, int | None]:
+    """查询单个 Steam package 的权威价格、币种、名称与关联主 app_id（复用商店目录缓存）。"""
+
+    item = steam_store_cache.get_package_browse_item(package_id)
+    if not isinstance(item, dict):
+        raise SteamServiceError(
+            "The game is free or has no purchasable price in the configured store region",
+            status_code=400,
+            code="not_purchasable",
+        )
+    po = (
+        item.get("best_purchase_option")
+        if isinstance(item.get("best_purchase_option"), dict)
+        else None
+    )
+    if po is None:
+        for candidate in item.get("purchase_options") or []:
+            if (
+                isinstance(candidate, dict)
+                and steam_service._as_int(candidate.get("packageid")) == package_id
+            ):
+                po = candidate
+                break
+    if po is None and (item.get("purchase_options") or []):
+        first_po = item["purchase_options"][0]
+        if isinstance(first_po, dict):
+            po = first_po
+    if po is None:
+        raise SteamServiceError(
+            "The game is free or has no purchasable price in the configured store region",
+            status_code=400,
+            code="not_purchasable",
+        )
+    if po.get("user_can_purchase_as_gift") is False:
+        raise SteamServiceError(
+            "Steam does not allow this game to be purchased as a gift",
+            status_code=409,
+            code="not_giftable",
+        )
+    price = steam_service._browse_purchase_option_price(po)
+    final_cents = (price or {}).get("final_cents")
+    if item.get("is_free") is True or price is None or final_cents is None or final_cents <= 0:
+        raise SteamServiceError(
+            "The game is free or has no purchasable price in the configured store region",
+            status_code=400,
+            code="not_purchasable",
+        )
+    currency = str(price.get("currency") or "CNY").upper()
+    name = (
+        str(po.get("purchase_option_name") or item.get("name") or f"Package #{package_id}").strip()
+    )
+    included = steam_service._extract_browse_included_items(item)
+    first_app_id = next(
+        (entry["app_id"] for entry in included if entry.get("app_id")),
+        None,
+    )
+    return int(final_cents), currency, name, first_app_id
 
 
 def create_order(
     db: Session,
     user_id: int,
-    app_id: int,
-    message: str | None,
-    signature: str | None,
+    app_id: int | None = None,
     service_steam_id: str | None = None,
+    *,
+    item_type: str = "package",
+    package_id: int | None = None,
+    bundle_id: int | None = None,
+    target_app_id: int | None = None,
+    option_name: str | None = None,
+    quote_id: str | None = None,
 ) -> GameOrder:
-    """创建待支付订单，并按所选服务账号的 Steam 钱包余额预扣。
+    """创建待支付订单，锁定精确购买标的并按所选服务账号的 Steam 钱包余额预扣。
 
-    不再读取或锁定服务账号库存：余额足够即可下单，支付后再匹配礼物副本。
-    读余额、算预扣、写订单全程持模块锁，避免同一余额被并发订单重复占用。
+    支持 4 种入口：
+    1. 携带 ``quote_id``：校验 Redis/本地报价快照并使用权威试算价；
+    2. ``item_type == "bundle"`` 且未带 ``quote_id``：现场执行试算拿权威价与可赠校验；
+    3. ``item_type == "package"`` 且指定 ``package_id``：支持版本/DLC/原声带并前置试算拦截缺本体/已拥有；
+    4. 兼容旧客户端仅传 ``app_id``：沿用商店详情读取默认可赠包。
     """
+
+    normalized_type = "bundle" if item_type == "bundle" or bundle_id is not None else "package"
+    if normalized_type == "bundle" and (bundle_id is None or bundle_id <= 0):
+        raise SteamServiceError(
+            "Bundle order requires a valid bundle_id",
+            status_code=400,
+            code="purchase_item_required",
+        )
 
     with _order_creation_lock:
         # 先取消本用户已超时的订单，释放它们占用的预扣，再计算可用余额。
@@ -791,61 +1169,229 @@ def create_order(
 
         binding = require_bound_steam_account(db, user_id)
         account = _require_service_account(service_steam_id)
-        service_steam_id = account.steam_id
+        resolved_service_id = account.steam_id
         _require_service_store_session(account)
         # 下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
         # 赠送限制；不满足时不创建订单、不预扣余额，避免付款后无法赠送。
         gift_eligibility.ensure_service_gift_eligibility(
-            db, user_id, service_steam_id=service_steam_id
+            db, user_id, service_steam_id=resolved_service_id
         )
 
-        details = steam_service.fetch_game_details(app_id)
+        resolved_item_type = normalized_type
+        resolved_package_id: int | None = package_id if normalized_type == "package" else None
+        resolved_bundle_id: int | None = bundle_id if normalized_type == "bundle" else None
+        resolved_target_app_id: int | None = target_app_id
+        resolved_app_id: int = int(app_id) if app_id is not None and app_id > 0 else 0
+        resolved_option_name: str = (option_name or "").strip()
+        steam_price_cents: int
+        price_currency: str | None
 
-        # 避免 DLC、工具与视频等非游戏条目走单品游戏赠送流程。
-        if details.get("type") not in (None, "game"):
-            raise SteamServiceError(
-                "Only Steam games can be purchased with this flow",
-                status_code=400,
-                code="not_a_game",
+        if quote_id:
+            snapshot = _load_quote_snapshot(quote_id)
+            if not isinstance(snapshot, dict):
+                raise SteamServiceError(
+                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+                )
+            try:
+                snap_expires = ensure_utc(datetime.fromisoformat(str(snapshot["expires_at"])))
+            except (KeyError, ValueError, TypeError):
+                raise SteamServiceError(
+                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+                )
+            if snap_expires <= utc_now():
+                raise SteamServiceError(
+                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+                )
+
+            snap_item_type = snapshot.get("item_type")
+            snap_pkg_id = snapshot.get("package_id")
+            snap_bnd_id = snapshot.get("bundle_id")
+            if (
+                snapshot.get("user_id") != user_id
+                or snapshot.get("recipient_steam_id") != binding.steam_id
+                or snapshot.get("service_steam_id") != resolved_service_id
+                or snap_item_type != resolved_item_type
+                or (
+                    resolved_item_type == "bundle"
+                    and resolved_bundle_id is not None
+                    and snap_bnd_id != resolved_bundle_id
+                )
+                or (
+                    resolved_item_type == "package"
+                    and resolved_package_id is not None
+                    and snap_pkg_id != resolved_package_id
+                )
+            ):
+                raise SteamServiceError(
+                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+                )
+
+            resolved_package_id = snap_pkg_id
+            resolved_bundle_id = snap_bnd_id
+            if not resolved_app_id and snapshot.get("app_id"):
+                resolved_app_id = int(snapshot["app_id"])
+            if resolved_target_app_id is None and snapshot.get("target_app_id"):
+                resolved_target_app_id = int(snapshot["target_app_id"])
+            if not resolved_option_name and snapshot.get("option_name"):
+                resolved_option_name = str(snapshot["option_name"]).strip()
+            steam_price_cents = int(snapshot["steam_price_cents"])
+            price_currency = str(snapshot.get("currency") or "") or None
+
+            if not resolved_option_name:
+                if resolved_item_type == "bundle" and resolved_bundle_id:
+                    try:
+                        entity = steam_store_cache.get_store_entity_options(
+                            "bundle", resolved_bundle_id
+                        )
+                        resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
+                        if not resolved_app_id and entity.get("app_id"):
+                            resolved_app_id = int(entity["app_id"])
+                    except SteamServiceError:
+                        resolved_option_name = f"Bundle #{resolved_bundle_id}"
+                elif resolved_package_id:
+                    resolved_option_name = f"Package #{resolved_package_id}"
+
+        elif resolved_item_type == "bundle":
+            assert resolved_bundle_id is not None
+            quote_res = quote_gift_option(
+                db,
+                user_id,
+                item_type="bundle",
+                bundle_id=resolved_bundle_id,
+                app_id=resolved_app_id or None,
+                option_name=resolved_option_name or None,
+                service_steam_id=resolved_service_id,
+            )
+            _raise_if_quote_blocked(quote_res)
+            quoted_price = quote_res.get("price") or {}
+            steam_price_cents = int(quoted_price["final_cents"])
+            price_currency = str(quoted_price.get("currency") or "") or None
+            if not resolved_option_name or not resolved_app_id:
+                try:
+                    entity = steam_store_cache.get_store_entity_options(
+                        "bundle", resolved_bundle_id
+                    )
+                    if not resolved_option_name:
+                        resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
+                    if not resolved_app_id and entity.get("app_id"):
+                        resolved_app_id = int(entity["app_id"])
+                except SteamServiceError:
+                    if not resolved_option_name:
+                        resolved_option_name = f"Bundle #{resolved_bundle_id}"
+
+        elif resolved_package_id is not None:
+            catalog_cents, catalog_currency, catalog_name, first_app_id = (
+                _lookup_package_catalog_info(resolved_package_id)
+            )
+            if not resolved_option_name:
+                resolved_option_name = catalog_name
+            if not resolved_app_id:
+                resolved_app_id = resolved_target_app_id or first_app_id or 0
+            # 前置试算（复用 5 分钟缓存）：提前拦截 DLC 缺本体（detail=24）和已拥有（detail=70）。
+            quote_res = quote_gift_option(
+                db,
+                user_id,
+                item_type="package",
+                package_id=resolved_package_id,
+                app_id=resolved_app_id or None,
+                target_app_id=resolved_target_app_id,
+                option_name=resolved_option_name,
+                service_steam_id=resolved_service_id,
+            )
+            _raise_if_quote_blocked(quote_res)
+            quoted_price = quote_res.get("price") or {}
+            steam_price_cents = int(quoted_price.get("final_cents") or catalog_cents)
+            price_currency = str(quoted_price.get("currency") or catalog_currency) or None
+
+        else:
+            # 向后兼容旧版仅传 app_id 的调用。
+            if resolved_app_id <= 0:
+                raise SteamServiceError(
+                    "Invalid app_id", status_code=400, code="invalid_app_id"
+                )
+            details = steam_store_cache.get_game_details(resolved_app_id)
+            if details.get("type") not in (None, "game"):
+                raise SteamServiceError(
+                    "Only Steam games can be purchased with this flow",
+                    status_code=400,
+                    code="not_a_game",
+                )
+            price = details.get("price")
+            if details.get("is_free") or not price or price.get("final_cents") is None:
+                raise SteamServiceError(
+                    "The game is free or has no purchasable price in the configured store region",
+                    status_code=400,
+                    code="not_purchasable",
+                )
+            steam_price_cents = int(price["final_cents"])
+            price_currency = str(price.get("currency") or "") or None
+            if not resolved_option_name:
+                resolved_option_name = str(details.get("name") or f"App {resolved_app_id}").strip()
+            resolved_target_app_id = resolved_app_id
+            # 若商店详情中可直接匹配到对应价格的 package_id，一并锁定入库。
+            packages = [
+                p
+                for p in details.get("packages") or []
+                if isinstance(p, dict) and p.get("package_id") is not None
+            ]
+            matched = [p for p in packages if p.get("final_cents") == steam_price_cents]
+            if not matched and len(packages) == 1 and packages[0].get("final_cents") in (None, steam_price_cents):
+                matched = packages
+            if matched:
+                resolved_package_id = int(matched[0]["package_id"])
+
+        if resolved_app_id <= 0 and resolved_target_app_id:
+            resolved_app_id = int(resolved_target_app_id)
+        if not resolved_option_name:
+            resolved_option_name = (
+                f"Bundle #{resolved_bundle_id}"
+                if resolved_bundle_id
+                else f"Package #{resolved_package_id}"
+                if resolved_package_id
+                else f"App {resolved_app_id}"
             )
 
-        price = details.get("price")
-        if details.get("is_free") or not price or price.get("final_cents") is None:
-            raise SteamServiceError(
-                "The game is free or has no purchasable price in the configured store region",
-                status_code=400,
-                code="not_purchasable",
-            )
-
-        price_cents = int(price["final_cents"])
-        price_currency = str(price.get("currency") or "") or None
-        balance, available = _fetch_available_wallet_balance(db, account, price_currency)
-        if available < price_cents:
+        balance, available = _fetch_available_wallet_balance(
+            db, account, price_currency, required_cents=steam_price_cents
+        )
+        if available < steam_price_cents:
             raise SteamServiceError(
                 _INSUFFICIENT_BALANCE_ERROR,
                 status_code=409,
                 code="insufficient_balance",
             )
 
+        pricing = game_pricing.get_game_pricing()
+        payable_cents = game_pricing.compute_payable_cents(
+            steam_price_cents, pricing.rate_bps
+        )
+        currency = price_currency or "CNY"
+
         now = utc_now()
+        display_name = resolved_option_name[:512]
         order = GameOrder(
             user_id=user_id,
-            app_id=app_id,
-            game_name=details["name"][:512],
+            app_id=resolved_app_id,
+            game_name=display_name,
+            item_type=resolved_item_type,
+            package_id=resolved_package_id,
+            bundle_id=resolved_bundle_id,
+            target_app_id=resolved_target_app_id,
+            option_name=display_name,
             recipient_steam_id=binding.steam_id,
-            service_steam_id=service_steam_id,
-            price_cents=price_cents,
-            currency=price_currency or "CNY",
-            price_formatted=price.get("final_formatted") or _format_price(price),
-            reserved_cents=price_cents,
+            service_steam_id=resolved_service_id,
+            price_cents=payable_cents,
+            steam_price_cents=steam_price_cents,
+            discount_rate_bps=pricing.rate_bps,
+            currency=currency,
+            price_formatted=game_pricing.format_price_cents(payable_cents, currency),
+            reserved_cents=steam_price_cents,
             reserved_currency=(
                 currency_code(balance.get("balance_currency"))
                 or currency_code(price_currency)
                 or "CNY"
             ),
             status=PENDING_PAYMENT,
-            message=message or None,
-            signature=signature or None,
             created_at=now,
             updated_at=now,
             expires_at=now + timedelta(seconds=STEAM_ORDER_HOLD_SECONDS),
@@ -853,6 +1399,9 @@ def create_order(
         db.add(order)
         db.commit()
         db.refresh(order)
+        service_accounts.mark_wallet_balance_dirty(
+            resolved_service_id, "game_order_created", db=db
+        )
         _publish_order_event(order, events.GAME_ORDER_CREATED)
         return order
 
@@ -874,41 +1423,20 @@ def list_orders(db: Session, user_id: int) -> list[GameOrder]:
     )
 
 
-def _ensure_gift_for_delivery(
-    db: Session, order: GameOrder, service_steam_id: str
-) -> ServiceGift | None:
-    """支付后匹配可用于赠送的礼物副本；没有时返回 None，不再视为缺货失败。
-
-    先复用订单已锁定的副本（旧流程订单），再同步库存尝试锁定一份新副本。
-    找不到副本说明服务账号还没购买该游戏，由调用方保持 paid 并提示采购。
-    """
-
-    gift = db.get(ServiceGift, order.gift_id) if order.gift_id else None
-    if gift is not None and gift.service_steam_id != service_steam_id:
-        # 服务账号已切换，旧账号锁定的礼物不能再用新会话赠送。
-        gift = None
-    if gift is not None and gift.status == GIFT_RESERVED and gift.order_id == order.id:
-        return gift
-    if gift is not None and gift.status == GIFT_SENT:
-        return gift
-
-    # 锁定丢失或服务账号库存发生变化：重新同步并锁定。
-    sync_service_gifts(db, force=True, service_steam_id=service_steam_id)
-    gift = _reserve_gift(db, order, service_steam_id)
-    if gift is None:
-        return None
-    order.gift_id = gift.gift_id
-    db.commit()
-    return gift
-
-
 def deliver_order(db: Session, order: GameOrder) -> GameOrder:
-    """用服务账号库存副本赠送；没有副本且开启自动购买时先扣款购买。"""
+    """通过服务账号钱包直发礼物履约订单。"""
 
     if order.status == GIFTED:
         return order
     if order.status != PAID:
         raise SteamServiceError("Order is not ready for gifting", status_code=409)
+    if not is_delivery_enabled():
+        record_delivery_disabled(db, order)
+        raise SteamServiceError(
+            _DELIVERY_DISABLED_ERROR,
+            status_code=409,
+            code="game_delivery_disabled",
+        )
 
     now = utc_now()
     binding = db.get(SteamAccount, order.user_id)
@@ -940,25 +1468,9 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
         _publish_order_event(order, events.GAME_ORDER_FAILED, error=exc.detail[:200])
         raise
 
-    gift = _ensure_gift_for_delivery(db, order, service_steam_id)
-    if gift is None and STEAM_GAME_AUTO_PURCHASE:
-        try:
-            gift = _auto_purchase_gift(db, order, account, session_id, login_secure)
-        except SteamServiceError as exc:
-            # 自动扣款失败（或无法确认）时保留 paid 与预扣，写回原因供排查/重试。
-            _set_error(order, exc.detail, utc_now())
-            db.commit()
-            _publish_order_event(
-                order,
-                events.GAME_ORDER_FAILED,
-                error=exc.detail[:200],
-                code=exc.code,
-            )
-            raise
-    # 自动购买可能耗时几十秒，后续时间戳必须重新取，不能沿用函数入口的 now。
-    now = utc_now()
-    if gift is None:
-        # 未开启自动购买：保留 paid，等服务账号人工采购后重试赠送。
+    if not STEAM_GAME_AUTO_PURCHASE:
+        # 未开启自动购买：保留 paid，待开启或人工履约后重试。
+        now = utc_now()
         _set_error(order, _PURCHASE_REQUIRED_ERROR, now)
         db.commit()
         _publish_order_event(
@@ -972,63 +1484,22 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
             status_code=409,
             code="purchase_required",
         )
-    if gift.status == GIFT_SENT:
-        order.status = GIFTED
-        order.gifted_at = now
-        order.updated_at = now
-        order.error = None
-        _release_reservation(order, now)
-        db.commit()
-        db.refresh(order)
-        _publish_order_event(order, events.GAME_ORDER_GIFTED)
-        return order
 
     try:
-        steam_service.send_service_gift(
-            gift.gift_id,
-            order.recipient_steam_id,
-            friend.personaname,
-            order.message,
-            order.signature,
-            cookie_jar=service_accounts.cookie_jar(account),
-            session_id=session_id,
-            login_secure=login_secure,
+        return _auto_purchase_gift(
+            db, order, account, friend, session_id, login_secure
         )
     except SteamServiceError as exc:
-        # Steam 明确表示好友时长不足时，把订单错误统一成资格判断的文案；订单保持
-        # paid，后续可等待好友时长满足后重试，或由外部退款流程处理。
-        if exc.code == "friend_duration_restricted":
-            detail = gift_eligibility.friendship_too_recent_detail()
-            _set_error(order, detail, now)
-            db.commit()
-            _publish_order_event(
-                order,
-                events.GAME_ORDER_FAILED,
-                error=detail,
-                code="friendship_too_recent",
-            )
-            raise SteamServiceError(
-                detail,
-                status_code=409,
-                code="friendship_too_recent",
-            ) from exc
-        _set_error(order, exc.detail, now)
+        # 自动扣款失败（或无法确认）时保留 paid 与预扣，写回原因供排查/重试。
+        _set_error(order, exc.detail, utc_now())
         db.commit()
-        _publish_order_event(order, events.GAME_ORDER_FAILED, error=exc.detail[:200])
+        _publish_order_event(
+            order,
+            events.GAME_ORDER_FAILED,
+            error=exc.detail[:200],
+            code=exc.code,
+        )
         raise
-
-    gift.status = GIFT_SENT
-    gift.synced_at = now
-    order.status = GIFTED
-    order.gifted_at = now
-    order.updated_at = now
-    order.error = None
-    # 副本已经送出，钱包里的对应金额不再需要继续占用；余额缓存下次读取会反映实际扣款。
-    _release_reservation(order, now)
-    db.commit()
-    db.refresh(order)
-    _publish_order_event(order, events.GAME_ORDER_GIFTED)
-    return order
 
 
 def mark_paid(
@@ -1047,7 +1518,6 @@ def mark_paid(
     if order.status == PENDING_PAYMENT:
         now = utc_now()
         if order.expires_at is not None and ensure_utc(order.expires_at) <= now:
-            _release_gift(db, order)
             _release_reservation(order, now)
             order.status = CANCELLED
             order.expires_at = None
@@ -1064,11 +1534,16 @@ def mark_paid(
         order.error = None
         db.commit()
         db.refresh(order)
+        service_accounts.mark_wallet_balance_dirty(
+            order.service_steam_id, "game_order_paid", db=db
+        )
         _publish_order_event(order, events.GAME_ORDER_PAID)
 
     # paid（包括之前赠送失败后重试）继续执行赠送。
     if not deliver:
         return order
+    if not is_delivery_enabled():
+        return record_delivery_disabled(db, order)
     return deliver_order(db, order)
 
 
@@ -1079,6 +1554,9 @@ def deliver_order_by_id(order_id: int) -> None:
     try:
         order = db.get(GameOrder, order_id)
         if order is None or order.status != PAID:
+            return
+        if not is_delivery_enabled():
+            record_delivery_disabled(db, order)
             return
         try:
             deliver_order(db, order)
@@ -1112,6 +1590,9 @@ def retry_paid_orders_once(limit: int = 5) -> int:
     只处理 ``none`` / ``failed`` / ``dry_run`` / ``purchased``：
     ``purchasing`` 由正在执行的请求负责，``unconfirmed`` 必须人工核对。
     """
+
+    if not is_delivery_enabled():
+        return 0
 
     db = SessionLocal()
     processed = 0
@@ -1212,7 +1693,6 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> GameOrder:
         raise SteamServiceError("Order is not awaiting payment", status_code=409)
 
     now = utc_now()
-    _release_gift(db, order)
     _release_reservation(order, now)
     order.status = CANCELLED
     order.expires_at = None
@@ -1220,6 +1700,9 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> GameOrder:
     order.error = None
     db.commit()
     db.refresh(order)
+    service_accounts.mark_wallet_balance_dirty(
+        order.service_steam_id, "game_order_cancelled", db=db
+    )
     _publish_order_event(order, events.GAME_ORDER_CANCELLED)
     return order
 
@@ -1232,7 +1715,7 @@ def retry_delivery(db: Session, user_id: int, order_id: int) -> GameOrder:
 
 
 def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
-    """取消超过支付期限的订单并释放预扣余额（以及旧流程锁定的礼物副本）。"""
+    """取消超过支付期限的订单并释放预扣余额。"""
 
     now = utc_now()
     statement = select(GameOrder).where(GameOrder.status == PENDING_PAYMENT)
@@ -1248,13 +1731,16 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
         return 0
 
     for order in expired:
-        _release_gift(db, order)
         _release_reservation(order, now)
         order.status = CANCELLED
         order.expires_at = None
         order.updated_at = now
         _set_error(order, "Order has expired", now)
     db.commit()
+    for steam_id in {o.service_steam_id for o in expired if o.service_steam_id}:
+        service_accounts.mark_wallet_balance_dirty(
+            steam_id, "game_order_expired", db=db
+        )
     for order in expired:
         _publish_order_event(
             order, events.GAME_ORDER_CANCELLED, reason="expired"
@@ -1275,7 +1761,6 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
         ).all()
     )
     for order in orders:
-        _release_gift(db, order)
         _release_reservation(order, now)
         order.status = CANCELLED
         order.expires_at = None
@@ -1283,6 +1768,10 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
         _set_error(order, "Steam account unbound", now)
     if orders:
         db.commit()
+        for steam_id in {o.service_steam_id for o in orders if o.service_steam_id}:
+            service_accounts.mark_wallet_balance_dirty(
+                steam_id, "game_order_unbound", db=db
+            )
         for order in orders:
             _publish_order_event(
                 order, events.GAME_ORDER_CANCELLED, reason="steam_unbound"

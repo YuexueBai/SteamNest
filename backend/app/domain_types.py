@@ -53,14 +53,6 @@ class GamePurchaseStatus(StrEnum):
     DRY_RUN = "dry_run"
 
 
-class ServiceGiftStatus(StrEnum):
-    """服务账号 Steam 礼物库存副本状态。"""
-
-    AVAILABLE = "available"
-    RESERVED = "reserved"
-    SENT = "sent"
-
-
 class WalletBalanceStatus(StrEnum):
     """服务账号 Steam 钱包余额可用状态。"""
 
@@ -88,6 +80,7 @@ class GiftEligibilityReason(StrEnum):
     TOO_RECENT = "friendship_too_recent"
     UNKNOWN = "friend_since_unknown"
     CHECK_DISABLED = "check_disabled"
+    UNCHECKED = "unchecked"
     UNAVAILABLE = "unavailable"
 
 
@@ -222,7 +215,9 @@ def require_bound_steam_account(db: Session, user_id: int):
 
     binding = db.get(SteamAccount, user_id)
     if binding is None:
-        raise SteamServiceError(BIND_STEAM_FIRST_DETAIL, status_code=409)
+        raise SteamServiceError(
+            BIND_STEAM_FIRST_DETAIL, status_code=409, code="steam_not_bound"
+        )
     return binding
 
 
@@ -242,7 +237,6 @@ __all__ = [
     "GiftEligibilityReason",
     "MailMode",
     "SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL",
-    "ServiceGiftStatus",
     "WalletBalanceStatus",
     "extract_steam_id_from_login_secure",
     "is_valid_steam_id64",

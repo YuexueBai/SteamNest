@@ -52,6 +52,8 @@ def ensure_schema_updates() -> None:
             # 逐列补齐，避免只在缺 service_steam_id 时才迁移；新增列必须可空或带默认值。
             additions = {
                 "service_steam_id": "VARCHAR(17)",
+                "steam_price_cents": "INTEGER",
+                "discount_rate_bps": "INTEGER",
                 "reserved_cents": "INTEGER NOT NULL DEFAULT 0",
                 "reserved_currency": "VARCHAR(8)",
                 "reservation_released_at": "DATETIME",
@@ -62,6 +64,11 @@ def ensure_schema_updates() -> None:
                 "purchase_currency": "VARCHAR(8)",
                 "purchased_at": "DATETIME",
                 "purchase_error": "VARCHAR(512)",
+                "item_type": "VARCHAR(16) NOT NULL DEFAULT 'package'",
+                "package_id": "INTEGER",
+                "bundle_id": "INTEGER",
+                "target_app_id": "INTEGER",
+                "option_name": "VARCHAR(512)",
             }
             for name, ddl in additions.items():
                 if name not in columns:
@@ -90,13 +97,23 @@ def ensure_schema_updates() -> None:
             logger.warning("Unable to create the active game purchase index: %s", exc)
 
 
-    # 补齐 award_orders 高频查询的复合索引（与 models.py 声明一致）。
+    # 补齐 award_orders 高频查询的复合索引（与 models.py 声明一致），并清理历史 free_mode 列。
     try:
         with engine.begin() as connection:
-            has_award_orders = bool(
-                connection.exec_driver_sql("PRAGMA table_info(award_orders)").fetchall()
-            )
-            if has_award_orders:
+            pricing_cols = {
+                row[1]
+                for row in connection.exec_driver_sql("PRAGMA table_info(award_pricing)")
+            }
+            if "free_mode" in pricing_cols:
+                connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
+
+            order_cols = {
+                row[1]
+                for row in connection.exec_driver_sql("PRAGMA table_info(award_orders)")
+            }
+            if "free_mode" in order_cols:
+                connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
+            if order_cols:
                 connection.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS ix_award_orders_provider_status "
                     "ON award_orders (provider_steam_id, status)"
@@ -114,7 +131,7 @@ def ensure_schema_updates() -> None:
                     "ON award_orders (status, expires_at)"
                 )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to create award_orders composite indexes: %s", exc)
+        logger.warning("Unable to migrate award_pricing/award_orders schema: %s", exc)
 
 
     # 补齐 users 表新增邮箱绑定列与唯一索引（兼容存量老用户 email 为 NULL）。
@@ -139,6 +156,24 @@ def ensure_schema_updates() -> None:
                 )
     except Exception as exc:  # noqa: BLE001
         logger.warning("Unable to migrate users email columns: %s", exc)
+
+    # 确保 L3 缓存快照表索引齐全（兼容存量 SQLite 数据库）。
+    try:
+        with engine.begin() as connection:
+            has_cache_snapshots = bool(
+                connection.exec_driver_sql("PRAGMA table_info(cache_snapshots)").fetchall()
+            )
+            if has_cache_snapshots:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_category "
+                    "ON cache_snapshots (category)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_dirty_at "
+                    "ON cache_snapshots (dirty_at)"
+                )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unable to ensure cache_snapshots indexes: %s", exc)
 
 
 def get_db() -> Generator[Session, None, None]:
