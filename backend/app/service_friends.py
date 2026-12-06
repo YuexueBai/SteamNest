@@ -265,7 +265,8 @@ def sync_service_friends(
 
         if fetched_friends is None:
             fetched_friends = steam_service.fetch_service_friends(
-                service_steam_id, cookie_jar=service_accounts.cookie_jar(account)
+                service_steam_id,
+                cookie_jar=service_accounts.prepare_community_cookie_jar(account),
             )
             since_map = _fetch_friend_since_map(service_steam_id, api_key=api_key)
         return fetched_friends, since_map

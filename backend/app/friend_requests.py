@@ -263,7 +263,8 @@ def _fetch_friend_ids(service_steam_id: str | None = None) -> set[str] | None:
 
     try:
         friends = steam_service.fetch_service_friends(
-            account.steam_id, cookie_jar=service_accounts.cookie_jar(account)
+            account.steam_id,
+            cookie_jar=service_accounts.prepare_community_cookie_jar(account),
         )
         return {friend["steam_id"] for friend in friends}
     except SteamServiceError:

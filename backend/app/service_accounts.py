@@ -1022,6 +1022,79 @@ def clear_community_session_cache() -> None:
         _community_session_cache.clear()
 
 
+def _community_jwt_state(jar: CookieJar, expected_steam_id: str) -> str:
+    """判断 CookieJar 中 steamcommunity.com 的 steamLoginSecure 状态。
+
+    返回值：
+    - ``valid``：存在未过期且归属一致的 JWT；
+    - ``expired``：存在可解析的 JWT，但全部已过期或归属不匹配（需经 ``jwt/refresh`` 换发）；
+    - ``opaque``：存在非 JWT 格式的旧/测试占位 Cookie；
+    - ``missing``：缺少 ``steamcommunity.com`` 域下的 ``steamLoginSecure``。
+    """
+
+    now = int(time.time())
+    saw_jwt = False
+    saw_opaque = False
+
+    for cookie in jar:
+        if cookie.name != "steamLoginSecure":
+            continue
+        domain = (cookie.domain or "").lower().lstrip(".")
+        if domain != "steamcommunity.com":
+            continue
+        raw_value = unquote(cookie.value or "").strip()
+        if not raw_value:
+            continue
+        if "||" not in raw_value:
+            saw_opaque = True
+            continue
+        steam_id, token = raw_value.split("||", 1)
+        token = token.strip()
+        payload = _decode_jwt_payload(token)
+        if payload is None:
+            saw_opaque = True
+            continue
+        saw_jwt = True
+        if steam_id.strip() != expected_steam_id:
+            continue
+        sub = str(payload.get("sub") or "").strip()
+        if sub and sub != expected_steam_id:
+            continue
+        exp = parse_optional_int(payload.get("exp"))
+        if exp is not None and exp > now + _JWT_EXPIRY_LEEWAY_SECONDS:
+            return "valid"
+
+    if saw_jwt:
+        return "expired"
+    if saw_opaque:
+        return "opaque"
+    return "missing"
+
+
+def _has_login_refresh_cookie(jar: CookieJar) -> bool:
+    """判断 CookieJar 是否携带 login.steampowered.com 的 steamRefresh_steam。"""
+
+    for cookie in jar:
+        if cookie.name != "steamRefresh_steam":
+            continue
+        domain = (cookie.domain or "").lower().lstrip(".")
+        if domain == "login.steampowered.com" and (cookie.value or "").strip():
+            return True
+    return False
+
+
+def prepare_community_cookie_jar(account: ServiceAccount) -> CookieJar:
+    """构造可供 steamcommunity.com 请求使用的 CookieJar；若社区 JWT 已过期则先换发。"""
+
+    jar = cookie_jar(account)
+    if (
+        _community_jwt_state(jar, account.steam_id) in ("expired", "missing")
+        and _has_login_refresh_cookie(jar)
+    ):
+        ensure_community_session_with_source(jar, account.steam_id)
+    return jar
+
+
 def ensure_community_session_with_source(
     jar: CookieJar,
     profile_steam_id: str,
@@ -1030,15 +1103,17 @@ def ensure_community_session_with_source(
 ) -> tuple[str, bool]:
     """确保 CookieJar 具备 steamcommunity.com 会话，返回 ``(session_id, from_cache)``。
 
-    浏览器访问社区页面时 Steam 会下发 ``sessionid``（并可能经 ``jwt/refresh`` 刷新
-    ``steamLoginSecure``）。配置里通常只有商店域的 sessionid，因此首次访问社区页后
-    会把 ``steamcommunity.com`` 域下的会话 Cookie 缓存在进程内存中，TTL 内复用，
-    避免每次发送/撤回好友请求都重复下载社区主页 HTML。
+    浏览器访问社区页面时 Steam 会下发 ``sessionid``；但当 ``steamcommunity.com`` 的
+    ``steamLoginSecure`` JWT 已过期时，直接访问公开的 ``/profiles/<id>/`` 页面可能只返回
+    游客 ``sessionid`` 而不会自动重定向到 ``login.steampowered.com/jwt/refresh``。
+    因此检测到社区 JWT 过期/缺失且持有 ``steamRefresh_steam`` 时，先显式走
+    ``https://login.steampowered.com/jwt/refresh?redir=...`` 换发新鲜的社区登录态，
+    再把 ``steamcommunity.com`` 域下的会话 Cookie 缓存在进程内存中复用。
     """
 
     if not force:
         session_id = _jar_session_id(jar, ("steamcommunity.com",))
-        if session_id:
+        if session_id and _community_jwt_state(jar, profile_steam_id) in ("valid", "opaque"):
             return session_id, False
 
     fingerprint = _community_cookie_fingerprint(jar)
@@ -1052,8 +1127,13 @@ def ensure_community_session_with_source(
             and entry.fingerprint == fingerprint
             and (now - entry.cached_at) < _COMMUNITY_SESSION_CACHE_TTL_SECONDS
         ):
-            _apply_community_cookies(jar, entry.cookies)
-            return entry.session_id, True
+            probe_jar = CookieJar()
+            for cookie in jar:
+                probe_jar.set_cookie(cookie)
+            _apply_community_cookies(probe_jar, entry.cookies)
+            if _community_jwt_state(probe_jar, profile_steam_id) in ("valid", "opaque"):
+                _apply_community_cookies(jar, entry.cookies)
+                return entry.session_id, True
 
     def _bootstrap() -> _CachedCommunitySession:
         # force=True 时先清理可能陈旧的社区 sessionid，确保 Steam 下发新值。
@@ -1072,6 +1152,11 @@ def ensure_community_session_with_source(
 
         before = _snapshot_community_cookie_values(jar)
         initial_cookies = list(jar)
+        profile_url = f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{profile_steam_id}/"
+        jwt_state_before = _community_jwt_state(jar, profile_steam_id)
+        use_jwt_refresh = _has_login_refresh_cookie(jar) and (
+            force or jwt_state_before in ("expired", "missing")
+        )
         final_url = ""
         for attempt in range(2):
             if attempt > 0:
@@ -1079,11 +1164,20 @@ def ensure_community_session_with_source(
                 for cookie in initial_cookies:
                     jar.set_cookie(cookie)
             try:
-                _, final_url = steam_service.request_text_get_with_jar(
-                    f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{profile_steam_id}/",
-                    jar,
-                    timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
-                )
+                if use_jwt_refresh:
+                    _, final_url = steam_service.request_text_get_with_jar(
+                        "https://login.steampowered.com/jwt/refresh",
+                        jar,
+                        params={"redir": profile_url},
+                        headers={"Referer": f"{steam_service.STEAM_COMMUNITY_BASE}/"},
+                        timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
+                    )
+                else:
+                    _, final_url = steam_service.request_text_get_with_jar(
+                        profile_url,
+                        jar,
+                        timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
+                    )
                 break
             except SteamServiceError as exc:
                 if (
@@ -1104,6 +1198,30 @@ def ensure_community_session_with_source(
             )
 
         session_id = _jar_session_id(jar, ("steamcommunity.com",))
+        if use_jwt_refresh and not session_id:
+            _, final_url = steam_service.request_text_get_with_jar(
+                profile_url,
+                jar,
+                timeout=steam_service.STEAM_HTTP_TIMEOUT_SECONDS,
+            )
+            lowered_url = (final_url or "").lower()
+            if "/login/" in lowered_url or "login.steampowered.com" in lowered_url:
+                invalidate_community_session(profile_steam_id)
+                raise SteamServiceError(
+                    "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
+                    status_code=502,
+                    code="cookie_expired",
+                )
+            session_id = _jar_session_id(jar, ("steamcommunity.com",))
+
+        if _community_jwt_state(jar, profile_steam_id) == "expired":
+            invalidate_community_session(profile_steam_id)
+            raise SteamServiceError(
+                "Steam service cookie is invalid or expired; update STEAM_AWARD_ACCOUNT_CONFIG",
+                status_code=502,
+                code="cookie_expired",
+            )
+
         if not session_id:
             raise SteamServiceError(
                 "Steam service cookie is missing sessionid; cannot send friend requests",

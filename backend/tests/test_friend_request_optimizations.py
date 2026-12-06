@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 from http.cookiejar import Cookie, CookieJar
+import base64
+import json
+import subprocess
 import sys
 import threading
 import time
@@ -50,6 +53,16 @@ def _make_cookie(
         rest={},
         rfc2109=False,
     )
+
+
+def _make_jwt(steam_id: str, exp: int) -> str:
+    header = base64.urlsafe_b64encode(
+        json.dumps({"alg": "EdDSA", "typ": "JWT"}).encode("utf-8")
+    ).rstrip(b"=").decode("ascii")
+    payload = base64.urlsafe_b64encode(
+        json.dumps({"sub": steam_id, "exp": exp}).encode("utf-8")
+    ).rstrip(b"=").decode("ascii")
+    return f"{steam_id}||{header}.{payload}.sig"
 
 
 def _make_account(
@@ -223,13 +236,13 @@ class CommunitySessionCacheTests(unittest.TestCase):
         account = _make_account()
         bootstrap_count = 0
 
-        def fake_get(url: str, jar: CookieJar, **kwargs):
+        def fake_get(url: str, jar: CookieJar, params=None, **kwargs):
             nonlocal bootstrap_count
             bootstrap_count += 1
             jar.set_cookie(
                 _make_cookie("sessionid", f"sid_{bootstrap_count}", "steamcommunity.com")
             )
-            return "<html>ok</html>", url
+            return "<html>ok</html>", (params or {}).get("redir", url)
 
         seen_sids: list[str] = []
 
@@ -288,6 +301,89 @@ class CommunitySessionCacheTests(unittest.TestCase):
         self.assertEqual(calls, 1)
         self.assertEqual(bootstrap_count, 1)
         self.assertIn(account.steam_id, service_accounts._community_session_cache)
+
+    def test_expired_community_jwt_uses_login_jwt_refresh_and_caches_fresh_session(
+        self,
+    ) -> None:
+        steam_id = "76561199000000001"
+        expired_jwt = _make_jwt(steam_id, int(time.time()) - 3600)
+        fresh_jwt = _make_jwt(steam_id, int(time.time()) + 7200)
+        account = _make_account(steam_id=steam_id, login_secure=expired_jwt)
+        seen_calls: list[tuple[str, dict | None]] = []
+
+        def fake_get(url: str, jar: CookieJar, params=None, **kwargs):
+            seen_calls.append((url, params))
+            if "login.steampowered.com/jwt/refresh" in url:
+                jar.set_cookie(_make_cookie("steamLoginSecure", fresh_jwt, ".steamcommunity.com"))
+                jar.set_cookie(_make_cookie("sessionid", "fresh_comm_sid", "steamcommunity.com"))
+                return "<html>ok</html>", (params or {}).get("redir", url)
+            return "<html>guest</html>", url
+
+        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+            jar1 = service_accounts.cookie_jar(account)
+            # 即使配置里事先带了旧的 sessionid，社区 JWT 已过期时也不能直接放行。
+            jar1.set_cookie(_make_cookie("sessionid", "stale_config_sid", "steamcommunity.com"))
+            sid1, from_cache1 = service_accounts.ensure_community_session_with_source(
+                jar1, steam_id
+            )
+            self.assertEqual(sid1, "fresh_comm_sid")
+            self.assertFalse(from_cache1)
+            self.assertEqual(len(seen_calls), 1)
+            self.assertEqual(seen_calls[0][0], "https://login.steampowered.com/jwt/refresh")
+            self.assertEqual(
+                seen_calls[0][1],
+                {"redir": f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{steam_id}/"},
+            )
+
+            # 第二次应直接命中缓存并注入新鲜 JWT，零额外请求。
+            jar2 = service_accounts.cookie_jar(account)
+            sid2, from_cache2 = service_accounts.ensure_community_session_with_source(
+                jar2, steam_id
+            )
+            self.assertEqual(sid2, "fresh_comm_sid")
+            self.assertTrue(from_cache2)
+            self.assertEqual(len(seen_calls), 1)
+            self.assertEqual(service_accounts._community_jwt_state(jar2, steam_id), "valid")
+
+    def test_expired_community_jwt_not_refreshed_raises_cookie_expired_without_caching(
+        self,
+    ) -> None:
+        steam_id = "76561199000000001"
+        expired_jwt = _make_jwt(steam_id, int(time.time()) - 3600)
+        account = _make_account(steam_id=steam_id, login_secure=expired_jwt)
+
+        def fake_get(url: str, jar: CookieJar, params=None, **kwargs):
+            # 模拟只拿到游客 sessionid、未换发新 JWT 的异常返回
+            jar.set_cookie(_make_cookie("sessionid", "guest_sid", "steamcommunity.com"))
+            return "<html>guest</html>", (params or {}).get("redir", url)
+
+        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+            with self.assertRaises(SteamServiceError) as ctx:
+                service_accounts.ensure_community_session(
+                    service_accounts.cookie_jar(account), steam_id
+                )
+
+        self.assertEqual(ctx.exception.code, "cookie_expired")
+        self.assertNotIn(steam_id, service_accounts._community_session_cache)
+
+    def test_fresh_process_imports_without_circular_import(self) -> None:
+        for snippet in (
+            "import app.steam_service as ss, app.service_accounts as sa",
+            "import app.models as m; from app.framework import refresh_coordinator",
+            "import app.domain_types as d; import app.framework.refresh as r",
+        ):
+            proc = subprocess.run(
+                [sys.executable, "-c", snippet],
+                cwd=str(BACKEND_DIR),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"Import failed for {snippet!r}: {proc.stderr}",
+            )
 
 
 class FetchFriendIdsOptimizationTests(unittest.TestCase):

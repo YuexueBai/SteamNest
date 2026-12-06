@@ -4,6 +4,10 @@
 业务模块只声明领域规则，减少重复样板与代码阅读成本。
 """
 
+from __future__ import annotations
+
+from typing import Any
+
 from app.framework.cache import CacheResult, Singleflight, TieredCache, app_cache
 from app.framework.contracts import (
     AppError,
@@ -13,13 +17,26 @@ from app.framework.contracts import (
 )
 from app.framework.locks import StripedLock
 from app.framework.metrics import MetricsMiddleware, MetricsRegistry, metrics_registry
-from app.framework.refresh import (
-    RefreshCoordinator,
-    SnapshotMeta,
-    SnapshotStore,
-    refresh_coordinator,
-    snapshot_store,
+
+_LAZY_REFRESH_EXPORTS = frozenset(
+    {
+        "RefreshCoordinator",
+        "SnapshotMeta",
+        "SnapshotStore",
+        "refresh_coordinator",
+        "snapshot_store",
+    }
 )
+
+
+def __getattr__(name: str) -> Any:
+    """延迟导出依赖 ORM 模型的 refresh 符号，避免 app.domain_types <-> app.models 循环导入。"""
+
+    if name in _LAZY_REFRESH_EXPORTS:
+        from app.framework import refresh
+
+        return getattr(refresh, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 __all__ = [
     "AppError",
