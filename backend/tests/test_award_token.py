@@ -190,6 +190,92 @@ class AwardTokenRetrievalTests(unittest.TestCase):
 
         self.assertEqual(ctx.exception.code, "cookie_expired")
 
+    def test_loyalty_request_retries_on_transient_error(self) -> None:
+        fresh_jwt = _make_jwt("76561199385361456", int(time.time()) + 3600)
+        account = _make_account(store_jwt=fresh_jwt)
+        calls = 0
+
+        def fake_get_json(url: str, params: dict, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise SteamServiceError(
+                    "Unable to reach Steam: EOF occurred in violation of protocol",
+                    status_code=502,
+                )
+            return {"response": {"reactions": []}}
+
+        with (
+            patch.object(
+                award_service, "_get_webapi_token", return_value=fresh_jwt
+            ),
+            patch.object(
+                steam_service, "request_json_get", side_effect=fake_get_json
+            ),
+            patch.object(award_service.time, "sleep") as mock_sleep,
+        ):
+            payload = award_service._loyalty_request(account, "GetReactionConfig")
+
+        self.assertEqual(payload, {"response": {"reactions": []}})
+        self.assertEqual(calls, 2)
+        mock_sleep.assert_called_once_with(0.4)
+
+    def test_fetch_awards_upstream_filters_expired_and_non_profile_awards(self) -> None:
+        now = int(time.time())
+        fresh_jwt = _make_jwt("76561199385361456", now + 3600)
+        account = _make_account(store_jwt=fresh_jwt)
+        response_payload = {
+            "response": {
+                "reactions": [
+                    {
+                        "reactionid": 24,
+                        "purchaseable": True,
+                        "valid_target_types": [3],
+                        "available_until": 0,
+                        "points_cost": 300,
+                        "localized_title": {"schinese": "深思熟虑"},
+                    },
+                    {
+                        "reactionid": 25,
+                        "purchaseable": True,
+                        "valid_target_types": [3],
+                        "available_until": now - 10,
+                        "points_cost": 600,
+                        "title": "Expired",
+                    },
+                    {
+                        "reactionid": 26,
+                        "purchaseable": True,
+                        "valid_target_types": [1],
+                        "available_until": now + 3600,
+                        "points_cost": 300,
+                        "title": "ReviewOnly",
+                    },
+                    {
+                        "reactionid": 27,
+                        "purchaseable": True,
+                        "valid_target_types": [3],
+                        "available_until": now + 3600,
+                        "points_cost": 1200,
+                        "title": "FutureValid",
+                    },
+                ]
+            }
+        }
+
+        with patch.object(
+            award_service, "_loyalty_request", return_value=response_payload
+        ):
+            awards = award_service._fetch_awards_upstream(account)
+
+        self.assertEqual(
+            awards,
+            [
+                {"reactionid": "24", "title": "深思熟虑", "points_cost": 300},
+                {"reactionid": "27", "title": "FutureValid", "points_cost": 1200},
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

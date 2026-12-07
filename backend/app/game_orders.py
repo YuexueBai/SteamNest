@@ -14,13 +14,15 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import select, update
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+import app.alipay_service as alipay_service
 import app.features as features
 import app.game_pricing as game_pricing
 import app.gift_eligibility as gift_eligibility
+import app.payment_lifecycle as payment_lifecycle
 import app.service_accounts as service_accounts
 import app.service_friends as service_friends
 import app.steam_service as steam_service
@@ -40,7 +42,7 @@ from app.config import (
     STEAM_STORE_COUNTRY,
     STEAM_STORE_LANGUAGE,
 )
-from app.database import SessionLocal
+from app.database import SessionLocal, begin_immediate
 from app.domain_types import (
     FeatureKey,
     GameOrderStatus,
@@ -159,6 +161,8 @@ PENDING_PAYMENT = GameOrderStatus.PENDING_PAYMENT.value
 PAID = GameOrderStatus.PAID.value
 GIFTED = GameOrderStatus.GIFTED.value
 CANCELLED = GameOrderStatus.CANCELLED.value
+REFUNDING = GameOrderStatus.REFUNDING.value
+REFUNDED = GameOrderStatus.REFUNDED.value
 
 PURCHASE_NONE = GamePurchaseStatus.NONE.value
 PURCHASE_PURCHASING = GamePurchaseStatus.PURCHASING.value
@@ -167,8 +171,8 @@ PURCHASE_FAILED = GamePurchaseStatus.FAILED.value
 PURCHASE_UNCONFIRMED = GamePurchaseStatus.UNCONFIRMED.value
 PURCHASE_DRY_RUN = GamePurchaseStatus.DRY_RUN.value
 
-# 未释放预扣计入可用余额的订单状态；gifted / cancelled 不再占用。
-_RESERVING_STATUSES = (PENDING_PAYMENT, PAID)
+# 未释放预扣计入可用余额的订单状态；gifted / cancelled / refunded 不再占用。
+_RESERVING_STATUSES = (PENDING_PAYMENT, PAID, REFUNDING)
 
 _SERVICE_NOT_FRIEND_ERROR = "The service account has not added this Steam account as a friend"
 _SERVICE_STORE_SESSION_ERROR = (
@@ -227,9 +231,21 @@ _DELIVERY_DISABLED_ERROR = (
 
 
 def is_delivery_enabled() -> bool:
-    """是否执行游戏赠送的最终交货步骤（Steam 扣款与发礼物）。"""
+    """是否执行游戏赠送的最终交货步骤（Steam 扣款与发礼物）。
 
-    return bool(config.STEAM_GAME_DELIVERY_ENABLED)
+    沙箱支付宝模式下默认阻止真实 Steam 扣款交付，除非显式开启
+    ``STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true``。
+    """
+
+    if not config.STEAM_GAME_DELIVERY_ENABLED:
+        return False
+    if (
+        alipay_service.is_alipay_enabled()
+        and config.ALIPAY_IS_SANDBOX
+        and not config.STEAM_ALLOW_SANDBOX_REAL_DELIVERY
+    ):
+        return False
+    return True
 
 
 def record_delivery_disabled(db: Session, order: GameOrder) -> GameOrder:
@@ -617,15 +633,6 @@ def _auto_purchase_gift(
                 code="purchase_limit_exceeded",
             )
 
-        if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS > 0:
-            spent = _today_purchased_cents(db, service_steam_id)
-            if spent + expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
-                raise SteamServiceError(
-                    _PURCHASE_DAILY_LIMIT_ERROR,
-                    status_code=409,
-                    code="purchase_daily_limit",
-                )
-
         now_mono = time.monotonic()
         last = _last_purchase_at.get(service_steam_id, 0.0)
         if now_mono - last < STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS:
@@ -635,10 +642,20 @@ def _auto_purchase_gift(
                 code="purchase_rate_limited",
             )
 
-        # 原子领取扣款权：即使多个进程/线程同时到达，也只有一个能把状态从
-        # none/failed/dry_run 改成 purchasing，避免同一订单重复扣款。
-        # 数据库的 uq_game_orders_active_purchase 还会保证同一服务账号只有一笔 purchasing。
+        # 原子领取扣款权：在 SQLite 上通过 BEGIN IMMEDIATE 跨进程串行化日限额检查与
+        # purchasing 状态领取；数据库的 uq_game_orders_active_purchase 还会保证同一服务账号只有一笔 purchasing。
         try:
+            begin_immediate(db)
+            if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS > 0:
+                spent = _today_purchased_cents(db, service_steam_id)
+                if spent + expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
+                    db.rollback()
+                    raise SteamServiceError(
+                        _PURCHASE_DAILY_LIMIT_ERROR,
+                        status_code=409,
+                        code="purchase_daily_limit",
+                    )
+
             claimed = db.execute(
                 update(GameOrder)
                 .where(
@@ -654,6 +671,7 @@ def _auto_purchase_gift(
                     purchase_error=None,
                     updated_at=utc_now(),
                 )
+                .execution_options(synchronize_session=False)
             )
             if claimed.rowcount != 1:
                 db.rollback()
@@ -747,22 +765,64 @@ def _auto_purchase_gift(
             )
 
         now = utc_now()
-        order.purchase_status = PURCHASE_PURCHASED
-        order.purchase_reference = str(result.get("transid") or "") or None
-        order.purchase_cents = result.get("total_cents")
-        order.purchase_currency = result.get("currency") or order.currency
-        order.purchased_at = now
-        order.purchase_error = (
+        purchase_ref = str(result.get("transid") or "") or None
+        purchase_cents_val = result.get("total_cents")
+        purchase_currency_val = result.get("currency") or order.currency
+        purchase_err_val = (
             None
             if result.get("verified")
             else "Purchase completed; Steam transaction verification is pending"
         )
-        order.updated_at = now
-        # 现代账户购物车直发礼物：finalizetransaction 完成即已直接送达收礼人。
-        order.status = GIFTED
-        order.gifted_at = now
-        order.error = None
-        _release_reservation(order, now)
+        # 条件 UPDATE 落库 gifted，防止任何并发退款或异常状态被静默覆盖。
+        finalized = db.execute(
+            update(GameOrder)
+            .where(
+                GameOrder.id == order.id,
+                GameOrder.status == PAID,
+                GameOrder.purchase_status == PURCHASE_PURCHASING,
+            )
+            .values(
+                purchase_status=PURCHASE_PURCHASED,
+                purchase_reference=purchase_ref,
+                purchase_cents=purchase_cents_val,
+                purchase_currency=purchase_currency_val,
+                purchased_at=now,
+                purchase_error=purchase_err_val,
+                updated_at=now,
+                status=GIFTED,
+                gifted_at=now,
+                error=None,
+                reservation_released_at=func.coalesce(
+                    GameOrder.reservation_released_at, now
+                ),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if finalized.rowcount != 1:
+            # Steam 已扣款但订单状态发生分歧：仅记录 purchase_status=purchased 与告警，不覆盖订单主状态。
+            db.execute(
+                update(GameOrder)
+                .where(GameOrder.id == order.id)
+                .values(
+                    purchase_status=PURCHASE_PURCHASED,
+                    purchase_reference=purchase_ref,
+                    purchase_cents=purchase_cents_val,
+                    purchase_currency=purchase_currency_val,
+                    purchased_at=now,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            db.commit()
+            db.refresh(order)
+            logger.critical(
+                "Steam gift purchase succeeded for game order #%s (transid=%s) "
+                "but order status diverged to %s; manual reconciliation required",
+                order.id,
+                purchase_ref,
+                order.status,
+            )
+            return order
         db.commit()
         db.refresh(order)
         service_accounts.optimistic_deduct_wallet_balance(
@@ -1366,6 +1426,24 @@ def create_order(
             steam_price_cents, pricing.rate_bps
         )
         currency = price_currency or "CNY"
+        reserved_curr = (
+            currency_code(balance.get("balance_currency"))
+            or currency_code(price_currency)
+            or "CNY"
+        )
+        wallet_balance_cents = balance.get("balance_cents")
+
+        # SQLite 下升级为 BEGIN IMMEDIATE，确保“重算预扣总和 → 写入订单”跨进程严格串行，防超卖。
+        begin_immediate(db)
+        if wallet_balance_cents is not None:
+            fresh_held = reserved_cents(db, resolved_service_id, reserved_curr)
+            if max(0, int(wallet_balance_cents) - fresh_held) < steam_price_cents:
+                db.rollback()
+                raise SteamServiceError(
+                    _INSUFFICIENT_BALANCE_ERROR,
+                    status_code=409,
+                    code="insufficient_balance",
+                )
 
         now = utc_now()
         display_name = resolved_option_name[:512]
@@ -1386,11 +1464,7 @@ def create_order(
             currency=currency,
             price_formatted=game_pricing.format_price_cents(payable_cents, currency),
             reserved_cents=steam_price_cents,
-            reserved_currency=(
-                currency_code(balance.get("balance_currency"))
-                or currency_code(price_currency)
-                or "CNY"
-            ),
+            reserved_currency=reserved_curr,
             status=PENDING_PAYMENT,
             created_at=now,
             updated_at=now,
@@ -1499,6 +1573,11 @@ def deliver_order(db: Session, order: GameOrder) -> GameOrder:
             error=exc.detail[:200],
             code=exc.code,
         )
+        # 确认因 Steam 涨价中止（绝未扣 Steam 钱包）时，自动原路退回支付宝款项并释放预扣。
+        if exc.code == "purchase_price_changed":
+            refunded = payment_lifecycle.auto_refund_price_changed_game_order(db, order)
+            if refunded is not None:
+                return order
         raise
 
 
@@ -1508,36 +1587,106 @@ def mark_paid(
     payment_reference: str | None,
     *,
     deliver: bool = True,
+    paid_at: datetime | None = None,
 ) -> GameOrder:
-    """确认支付并触发赠送；``deliver=False`` 时只落支付状态，由调用方后台履约。"""
+    """原子确认支付并触发赠送；``deliver=False`` 时只落支付状态，由调用方后台履约。"""
 
+    db.refresh(order)
     if order.status == GIFTED:
         return order
+    if order.status in (REFUNDED, REFUNDING):
+        raise SteamServiceError(
+            "Order has already been refunded", status_code=409, code="order_refunded"
+        )
     if order.status == CANCELLED:
-        raise SteamServiceError("Order is not awaiting payment", status_code=409)
+        raise SteamServiceError(
+            "Order is not awaiting payment", status_code=409, code="order_cancelled"
+        )
     if order.status == PENDING_PAYMENT:
         now = utc_now()
-        if order.expires_at is not None and ensure_utc(order.expires_at) <= now:
-            _release_reservation(order, now)
-            order.status = CANCELLED
-            order.expires_at = None
-            order.updated_at = now
-            _set_error(order, "Order has expired", now)
-            db.commit()
-            raise SteamServiceError("Order has expired", status_code=409, code="order_expired")
-
-        order.status = PAID
-        order.paid_at = now
-        order.updated_at = now
-        order.expires_at = None
-        order.payment_reference = payment_reference[:128] if payment_reference else None
-        order.error = None
-        db.commit()
-        db.refresh(order)
-        service_accounts.mark_wallet_balance_dirty(
-            order.service_steam_id, "game_order_paid", db=db
-        )
-        _publish_order_event(order, events.GAME_ORDER_PAID)
+        effective_paid_at = ensure_utc(paid_at) if paid_at is not None else now
+        grace = timedelta(seconds=config.ALIPAY_LATE_PAYMENT_GRACE_SECONDS)
+        if order.expires_at is not None and effective_paid_at > ensure_utc(order.expires_at) + grace:
+            expired = db.execute(
+                update(GameOrder)
+                .where(
+                    GameOrder.id == order.id,
+                    GameOrder.status == PENDING_PAYMENT,
+                )
+                .values(
+                    status=CANCELLED,
+                    reservation_released_at=func.coalesce(
+                        GameOrder.reservation_released_at, now
+                    ),
+                    expires_at=None,
+                    updated_at=now,
+                    error="Order has expired",
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if expired.rowcount == 1:
+                db.commit()
+                db.refresh(order)
+                raise SteamServiceError(
+                    "Order has expired", status_code=409, code="order_expired"
+                )
+            db.rollback()
+            db.refresh(order)
+            if order.status == GIFTED:
+                return order
+            if order.status in (REFUNDED, REFUNDING):
+                raise SteamServiceError(
+                    "Order has already been refunded",
+                    status_code=409,
+                    code="order_refunded",
+                )
+            if order.status == CANCELLED:
+                raise SteamServiceError(
+                    "Order has expired", status_code=409, code="order_expired"
+                )
+        else:
+            clean_ref = payment_reference[:128] if payment_reference else None
+            claimed = db.execute(
+                update(GameOrder)
+                .where(
+                    GameOrder.id == order.id,
+                    GameOrder.status == PENDING_PAYMENT,
+                )
+                .values(
+                    status=PAID,
+                    paid_at=effective_paid_at,
+                    updated_at=now,
+                    expires_at=None,
+                    payment_reference=clean_ref,
+                    error=None,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if claimed.rowcount != 1:
+                db.rollback()
+                db.refresh(order)
+                if order.status == GIFTED:
+                    return order
+                if order.status in (REFUNDED, REFUNDING):
+                    raise SteamServiceError(
+                        "Order has already been refunded",
+                        status_code=409,
+                        code="order_refunded",
+                    )
+                if order.status == CANCELLED:
+                    raise SteamServiceError(
+                        "Order is not awaiting payment",
+                        status_code=409,
+                        code="order_cancelled",
+                    )
+                # 另一并发请求已先完成 pending_payment -> paid，直接进入幂等路径。
+            else:
+                db.commit()
+                db.refresh(order)
+                service_accounts.mark_wallet_balance_dirty(
+                    order.service_steam_id, "game_order_paid", db=db
+                )
+                _publish_order_event(order, events.GAME_ORDER_PAID)
 
     # paid（包括之前赠送失败后重试）继续执行赠送。
     if not deliver:
@@ -1689,21 +1838,37 @@ async def maintenance_loop() -> None:
 
 def cancel_order(db: Session, user_id: int, order_id: int) -> GameOrder:
     order = get_order(db, user_id, order_id)
-    if order.status != PENDING_PAYMENT:
+    now = utc_now()
+    cancelled = db.execute(
+        update(GameOrder)
+        .where(
+            GameOrder.id == order.id,
+            GameOrder.user_id == user_id,
+            GameOrder.status == PENDING_PAYMENT,
+        )
+        .values(
+            status=CANCELLED,
+            reservation_released_at=func.coalesce(
+                GameOrder.reservation_released_at, now
+            ),
+            expires_at=None,
+            updated_at=now,
+            error=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if cancelled.rowcount != 1:
+        db.rollback()
+        db.refresh(order)
         raise SteamServiceError("Order is not awaiting payment", status_code=409)
 
-    now = utc_now()
-    _release_reservation(order, now)
-    order.status = CANCELLED
-    order.expires_at = None
-    order.updated_at = now
-    order.error = None
     db.commit()
     db.refresh(order)
     service_accounts.mark_wallet_balance_dirty(
         order.service_steam_id, "game_order_cancelled", db=db
     )
     _publish_order_event(order, events.GAME_ORDER_CANCELLED)
+    payment_lifecycle.close_alipay_trade_best_effort("game", order, reason="user_cancel")
     return order
 
 
@@ -1715,44 +1880,66 @@ def retry_delivery(db: Session, user_id: int, order_id: int) -> GameOrder:
 
 
 def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
-    """取消超过支付期限的订单并释放预扣余额。"""
+    """取消超过支付期限的订单并释放预扣余额（条件 UPDATE 防并发覆盖已支付订单）。"""
 
     now = utc_now()
     statement = select(GameOrder).where(GameOrder.status == PENDING_PAYMENT)
     if user_id is not None:
         statement = statement.where(GameOrder.user_id == user_id)
 
-    expired = [
+    candidates = [
         order
         for order in db.scalars(statement).all()
         if order.expires_at is None or ensure_utc(order.expires_at) <= now
     ]
-    if not expired:
+    if not candidates:
         return 0
 
-    for order in expired:
-        _release_reservation(order, now)
-        order.status = CANCELLED
-        order.expires_at = None
-        order.updated_at = now
-        _set_error(order, "Order has expired", now)
+    actually_expired: list[GameOrder] = []
+    for order in candidates:
+        res = db.execute(
+            update(GameOrder)
+            .where(
+                GameOrder.id == order.id,
+                GameOrder.status == PENDING_PAYMENT,
+            )
+            .values(
+                status=CANCELLED,
+                reservation_released_at=func.coalesce(
+                    GameOrder.reservation_released_at, now
+                ),
+                expires_at=None,
+                updated_at=now,
+                error="Order has expired",
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount == 1:
+            actually_expired.append(order)
+    if not actually_expired:
+        db.rollback()
+        return 0
+
     db.commit()
-    for steam_id in {o.service_steam_id for o in expired if o.service_steam_id}:
+    for order in actually_expired:
+        db.refresh(order)
+    for steam_id in {o.service_steam_id for o in actually_expired if o.service_steam_id}:
         service_accounts.mark_wallet_balance_dirty(
             steam_id, "game_order_expired", db=db
         )
-    for order in expired:
+    for order in actually_expired:
         _publish_order_event(
             order, events.GAME_ORDER_CANCELLED, reason="expired"
         )
-    return len(expired)
+        payment_lifecycle.close_alipay_trade_best_effort("game", order, reason="expired")
+    return len(actually_expired)
 
 
 def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
     """解绑 Steam 账号时取消尚未支付的订单，已支付订单保留由人工处理。"""
 
     now = utc_now()
-    orders = list(
+    candidates = list(
         db.scalars(
             select(GameOrder).where(
                 GameOrder.user_id == user_id,
@@ -1760,20 +1947,48 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
             )
         ).all()
     )
-    for order in orders:
-        _release_reservation(order, now)
-        order.status = CANCELLED
-        order.expires_at = None
-        order.updated_at = now
-        _set_error(order, "Steam account unbound", now)
-    if orders:
-        db.commit()
-        for steam_id in {o.service_steam_id for o in orders if o.service_steam_id}:
-            service_accounts.mark_wallet_balance_dirty(
-                steam_id, "game_order_unbound", db=db
+    if not candidates:
+        return 0
+
+    actually_cancelled: list[GameOrder] = []
+    for order in candidates:
+        res = db.execute(
+            update(GameOrder)
+            .where(
+                GameOrder.id == order.id,
+                GameOrder.user_id == user_id,
+                GameOrder.status == PENDING_PAYMENT,
             )
-        for order in orders:
-            _publish_order_event(
-                order, events.GAME_ORDER_CANCELLED, reason="steam_unbound"
+            .values(
+                status=CANCELLED,
+                reservation_released_at=func.coalesce(
+                    GameOrder.reservation_released_at, now
+                ),
+                expires_at=None,
+                updated_at=now,
+                error="Steam account unbound",
             )
-    return len(orders)
+            .execution_options(synchronize_session=False)
+        )
+        if res.rowcount == 1:
+            actually_cancelled.append(order)
+
+    if not actually_cancelled:
+        db.rollback()
+        return 0
+
+    db.commit()
+    for order in actually_cancelled:
+        db.refresh(order)
+    for steam_id in {o.service_steam_id for o in actually_cancelled if o.service_steam_id}:
+        service_accounts.mark_wallet_balance_dirty(
+            steam_id, "game_order_unbound", db=db
+        )
+    for order in actually_cancelled:
+        _publish_order_event(
+            order, events.GAME_ORDER_CANCELLED, reason="steam_unbound"
+        )
+        payment_lifecycle.close_alipay_trade_best_effort(
+            "game", order, reason="steam_unbound"
+        )
+    return len(actually_cancelled)

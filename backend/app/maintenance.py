@@ -35,6 +35,7 @@ from app import (
     features,
     friend_requests,
     game_orders,
+    payment_lifecycle,
     service_accounts,
     service_friends,
     steam_store_cache,
@@ -309,6 +310,26 @@ def _recover_stalled_award_deliveries(db: Session) -> None:
         db.rollback()
 
 
+def _process_pending_refund_tasks(db: Session) -> None:
+    try:
+        processed = payment_lifecycle.process_pending_refund_tasks(db)
+        if processed:
+            logger.info("Completed %s pending Alipay refund retry task(s)", processed)
+    except Exception:
+        logger.exception("Pending refund task retry failed")
+        db.rollback()
+    try:
+        reconciled = payment_lifecycle.reconcile_recent_cancelled_orders_once(db)
+        if reconciled:
+            logger.info(
+                "Auto-refunded %s late-paid cancelled order(s) during reconciliation",
+                reconciled,
+            )
+    except Exception:
+        logger.exception("Cancelled-order late payment reconciliation failed")
+        db.rollback()
+
+
 def _cleanup_email_verification_codes(db: Session) -> None:
     try:
         expired_count, deleted_count = email_verification.cleanup_verification_codes(db)
@@ -528,6 +549,7 @@ def run_steam_maintenance_once() -> None:
         _expire_overdue_game_orders(db, game_shop_enabled=game_shop_enabled)
         _expire_overdue_award_orders(db)
         _recover_stalled_award_deliveries(db)
+        _process_pending_refund_tasks(db)
         _cleanup_email_verification_codes(db)
     except Exception:
         logger.exception("Steam maintenance task failed")

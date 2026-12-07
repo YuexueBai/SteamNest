@@ -446,6 +446,10 @@ class GameOrderOut(BaseModel):
     purchase_currency: str | None = None
     purchased_at: UtcDatetime | None = None
     purchase_error: str | None = None
+    refund_reference: str | None = None
+    refunded_cents: int | None = None
+    refunded_at: UtcDatetime | None = None
+    refund_reason: str | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime
     expires_at: UtcDatetime | None = None
@@ -461,12 +465,13 @@ class PaymentCallbackIn(BaseModel):
 
 
 class PaymentConfigOut(BaseModel):
-    """公开支付配置：告知前端当前支付模式、沙箱标记与最终交货开关状态。"""
+    """公开支付配置：告知前端当前支付模式、PC 展示模式、沙箱标记与最终交货开关状态。"""
 
     payment_mode: Literal["alipay", "callback"]
     alipay_enabled: bool
     alipay_sandbox: bool
-    alipay_flow: Literal["qr"] = "qr"
+    alipay_pc_mode: Literal["embed", "redirect"] = "redirect"
+    alipay_wap_enabled: bool = True
     game_delivery_enabled: bool = True
     award_delivery_enabled: bool = True
 
@@ -474,7 +479,10 @@ class PaymentConfigOut(BaseModel):
 class AlipayCheckoutRequest(BaseModel):
     order_type: Literal["game", "award"]
     order_id: int = Field(gt=0)
+    channel: Literal["auto", "page", "wap"] = "auto"
+    qr_width: int | None = Field(default=None, ge=120, le=320)
     return_origin: str | None = Field(default=None, max_length=256)
+    quit_url: str | None = Field(default=None, max_length=400)
 
 
 class AlipayCheckoutOut(BaseModel):
@@ -483,7 +491,12 @@ class AlipayCheckoutOut(BaseModel):
     out_trade_no: str
     subject: str
     total_amount: str
-    qr_code: str
+    flow: Literal["page", "wap"] = "page"
+    pc_mode: Literal["embed", "redirect"] | None = None
+    pay_url: str
+    form_html: str
+    embed_pay_url: str | None = None
+    embed_form_html: str | None = None
     expires_at: UtcDatetime | None = None
     sandbox: bool
 
@@ -496,6 +509,24 @@ class AlipaySyncOut(BaseModel):
     order_status: str
     trade_status: str | None = None
     trade_no: str | None = None
+    message: str
+
+
+class AdminRefundRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=256)
+    offline: bool = False
+    force: bool = False
+
+
+class AdminRefundOut(BaseModel):
+    order_type: Literal["game", "award"]
+    order_id: int
+    order_status: str
+    refund_reference: str | None = None
+    refunded_cents: int
+    refund_reason: str | None = None
+    alipay_refunded: bool = False
+    already_refunded: bool = False
     message: str
 
 
@@ -645,6 +676,10 @@ class AwardOrderOut(BaseModel):
     points_before: int | None = None
     points_after: int | None = None
     payment_reference: str | None = None
+    refund_reference: str | None = None
+    refunded_cents: int | None = None
+    refunded_at: UtcDatetime | None = None
+    refund_reason: str | None = None
     error: str | None = None
     created_at: UtcDatetime
     updated_at: UtcDatetime

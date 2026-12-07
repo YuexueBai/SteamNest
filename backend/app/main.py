@@ -10,6 +10,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
+    alipay_service,
     avatar_store,
     award_orders,
     cache as redis_store,
@@ -18,7 +19,14 @@ from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
     maintenance,
     models,
 )
-from app.database import Base, SessionLocal, engine, ensure_schema_updates
+from app.database import (
+    Base,
+    SessionLocal,
+    acquire_sqlite_single_process_lock,
+    engine,
+    ensure_schema_updates,
+    release_sqlite_single_process_lock,
+)
 from app.framework.contracts import register_exception_handlers
 from app.framework.http_client import http_gateway
 from app.framework.metrics import MetricsMiddleware
@@ -36,6 +44,14 @@ from app.routers.system import router as system_router
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    # 启动安全护栏：SQLite 单进程锁 + 支付宝配置/沙箱禁真实交付校验。
+    acquire_sqlite_single_process_lock()
+    try:
+        alipay_service.validate_payment_runtime_config()
+    except Exception:
+        release_sqlite_single_process_lock()
+        raise
+
     # 首次启动自动建表；已有 SQLite 库通过 ensure_schema_updates 补齐增量列与索引。
     Base.metadata.create_all(bind=engine)
     ensure_schema_updates()
@@ -72,6 +88,7 @@ async def lifespan(_app: FastAPI):
         redis_store.close()
         avatar_store.shutdown()
         http_gateway.close()
+        release_sqlite_single_process_lock()
 
 
 app = FastAPI(

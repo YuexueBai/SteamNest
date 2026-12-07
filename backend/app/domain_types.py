@@ -37,6 +37,8 @@ class GameOrderStatus(StrEnum):
     PAID = "paid"
     GIFTED = "gifted"
     CANCELLED = "cancelled"
+    REFUNDING = "refunding"
+    REFUNDED = "refunded"
 
 
 class GamePurchaseStatus(StrEnum):
@@ -107,6 +109,16 @@ class AwardOrderStatus(StrEnum):
     PARTIALLY_DELIVERED = "partially_delivered"
     FAILED = "failed"
     CANCELLED = "cancelled"
+    REFUNDING = "refunding"
+    REFUNDED = "refunded"
+
+
+class RefundTaskStatus(StrEnum):
+    """持久化异步退款重试任务状态。"""
+
+    PENDING = "pending"
+    SUCCEEDED = "succeeded"
+    EXHAUSTED = "exhausted"
 
 
 class AwardOrderItemStatus(StrEnum):
@@ -236,6 +248,7 @@ __all__ = [
     "GamePurchaseStatus",
     "GiftEligibilityReason",
     "MailMode",
+    "RefundTaskStatus",
     "SERVICE_STEAM_ID_NOT_CONFIGURED_DETAIL",
     "WalletBalanceStatus",
     "extract_steam_id_from_login_secure",

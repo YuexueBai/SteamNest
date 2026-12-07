@@ -1,4 +1,11 @@
-"""支付宝电脑网站支付（alipay.trade.page.pay）与交易查询（alipay.trade.query）服务。
+"""支付宝官方全链路支付服务（电脑网站支付 / 手机网站支付 / 查单 / 关单 / 退款）。
+
+支持产品与接口：
+- 电脑网站支付：``alipay.trade.page.pay``（``product_code=FAST_INSTANT_TRADE_PAY``，支持 ``qr_pay_mode=4`` 嵌入式扫码与整页跳转）
+- 手机网站支付：``alipay.trade.wap.pay``（``product_code=QUICK_WAP_WAY``）
+- 交易查询：``alipay.trade.query``
+- 交易关闭：``alipay.trade.close``
+- 统一退款与退款查询：``alipay.trade.refund`` / ``alipay.trade.fastpay.refund.query``
 
 基于 ``cryptography`` 实现标准 RSA2（SHA256WithRSA）签名与验签，复用项目内置的
 ``http_gateway`` 长连接池与支付宝网关通信；同时兼容沙箱与正式环境。
@@ -11,12 +18,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
+import html
 import json
 import logging
 from pathlib import Path
 import re
 from typing import Any, Literal
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlparse
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -30,12 +38,44 @@ from app.security import ensure_utc
 logger = logging.getLogger(__name__)
 
 OrderType = Literal["game", "award"]
+AlipayCheckoutFlow = Literal["page", "wap"]
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
 _OUT_TRADE_NO_RE = re.compile(r"^SN([GA])(\d+)T(\d+)$")
+_REFUND_REQ_NO_RE = re.compile(r"^RF([GA])(\d+)T(\d+)$")
 _SUBJECT_FORBIDDEN_RE = re.compile(r"[\r\n\t&=\\/]+")
 
 PAID_TRADE_STATUSES = frozenset({"TRADE_SUCCESS", "TRADE_FINISHED"})
+_PROD_GATEWAY_HOSTS = frozenset({"openapi.alipay.com"})
+_SANDBOX_GATEWAY_HOSTS = frozenset(
+    {
+        "openapi-sandbox.dl.alipaydev.com",
+        "openapi.alipaydev.com",
+        "openapi.alipay.com",
+    }
+)
+
+
+def validate_gateway_url(gateway_url: str, *, is_sandbox: bool) -> str:
+    """校验支付宝网关地址为官方 HTTPS 白名单域名，禁止 HTTP 或任意外部代理地址。"""
+
+    cleaned = (gateway_url or "").strip()
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").lower()
+    allowed_hosts = _SANDBOX_GATEWAY_HOSTS if is_sandbox else _PROD_GATEWAY_HOSTS
+    if (
+        parsed.scheme.lower() != "https"
+        or not host
+        or host not in allowed_hosts
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        raise AlipayError(
+            f"Disallowed Alipay gateway URL: {cleaned!r}",
+            status_code=500,
+            code="alipay_invalid_gateway",
+        )
+    return cleaned
 
 
 class AlipayError(AppError):
@@ -57,11 +97,14 @@ class AlipaySettings:
 
 
 @dataclass(frozen=True)
-class AlipayPrecreateResult:
+class AlipayPagePayResult:
+    """电脑网站支付 / 手机网站支付生成的跳转链接与自动提交表单。"""
+
+    flow: Literal["page", "wap"]
     out_trade_no: str
-    qr_code: str
-    code: str
-    msg: str
+    pay_url: str
+    form_html: str
+    params: dict[str, str]
 
 
 @dataclass(frozen=True)
@@ -73,6 +116,50 @@ class AlipayTradeQueryResult:
     trade_status: str | None
     total_amount_cents: int | None
     buyer_logon_id: str | None
+    code: str
+    msg: str
+    sub_code: str | None = None
+    sub_msg: str | None = None
+    send_pay_date: datetime | None = None
+
+
+@dataclass(frozen=True)
+class AlipayCloseResult:
+    closed: bool
+    already_absent: bool
+    out_trade_no: str | None
+    trade_no: str | None
+    code: str
+    msg: str
+    sub_code: str | None = None
+    sub_msg: str | None = None
+
+
+@dataclass(frozen=True)
+class AlipayRefundResult:
+    accepted: bool
+    fund_change: bool
+    out_trade_no: str | None
+    trade_no: str | None
+    out_request_no: str
+    refund_fee_cents: int | None
+    gmt_refund_pay: str | None
+    code: str
+    msg: str
+    sub_code: str | None = None
+    sub_msg: str | None = None
+
+
+@dataclass(frozen=True)
+class AlipayRefundQueryResult:
+    refunded: bool
+    out_trade_no: str | None
+    trade_no: str | None
+    out_request_no: str
+    refund_status: str | None
+    refund_amount_cents: int | None
+    total_amount_cents: int | None
+    gmt_refund_pay: str | None
     code: str
     msg: str
     sub_code: str | None = None
@@ -122,6 +209,75 @@ def parse_out_trade_no(out_trade_no: str | None) -> tuple[OrderType, int, int] |
     prefix, order_id_str, ts_str = match.groups()
     order_type: OrderType = "game" if prefix == "G" else "award"
     return order_type, int(order_id_str), int(ts_str)
+
+
+def build_refund_request_no(
+    order_type: OrderType, order_id: int, created_at: datetime
+) -> str:
+    """生成稳定幂等的退款请求号（同一全额退款重试保持一致，防止重复退款）。"""
+
+    prefix = "G" if order_type == "game" else "A"
+    timestamp = int(ensure_utc(created_at).timestamp())
+    return f"RF{prefix}{int(order_id)}T{timestamp}"
+
+
+def parse_refund_request_no(
+    out_request_no: str | None,
+) -> tuple[OrderType, int, int] | None:
+    """解析退款请求号，返回 ``(order_type, order_id, created_ts)``。"""
+
+    if not out_request_no:
+        return None
+    match = _REFUND_REQ_NO_RE.match(out_request_no.strip())
+    if not match:
+        return None
+    prefix, order_id_str, ts_str = match.groups()
+    order_type: OrderType = "game" if prefix == "G" else "award"
+    return order_type, int(order_id_str), int(ts_str)
+
+
+def format_time_expire(expires_at: datetime) -> str:
+    """将 UTC/带时区截止时间换算为支付宝要求的北京时间绝对超时串 ``yyyy-MM-dd HH:mm:ss``。
+
+    严格与本地订单 ``expires_at`` 对齐，不人为将支付宝截止时间延后于本地过期时间。
+    """
+
+    target_utc = ensure_utc(expires_at)
+    return target_utc.astimezone(_BEIJING_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def parse_alipay_beijing_time(value: str | None) -> datetime | None:
+    """将支付宝返回的北京时间串（``yyyy-MM-dd HH:mm:ss``）解析为 UTC datetime。"""
+
+    text = (value or "").strip()
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M:%S.%f"):
+        try:
+            dt = datetime.strptime(text, fmt).replace(tzinfo=_BEIJING_TZ)
+            return dt.astimezone(timezone.utc)
+        except ValueError:
+            continue
+    return None
+
+
+def build_auto_submit_form(gateway_url: str, params: dict[str, str]) -> str:
+    """生成可直接渲染并自动 POST 提交到支付宝收银台的 HTML 表单。"""
+
+    separator = "&" if "?" in gateway_url else "?"
+    action = html.escape(f"{gateway_url}{separator}charset=utf-8", quote=True)
+    hidden_inputs = "\n".join(
+        f'<input type="hidden" name="{html.escape(key, quote=True)}" '
+        f'value="{html.escape(value, quote=True)}" />'
+        for key, value in params.items()
+    )
+    return (
+        f'<form id="alipay_submit" name="alipay_submit" action="{action}" method="POST">\n'
+        f"{hidden_inputs}\n"
+        '<input type="submit" value="前往支付宝收银台" style="display:none;" />\n'
+        "</form>\n"
+        "<script>document.forms['alipay_submit'].submit();</script>"
+    )
 
 
 def sanitize_subject(subject: str, max_length: int = 96) -> str:
@@ -237,42 +393,146 @@ def build_sign_content(
     return "&".join(f"{k}={v}" for k, v in items)
 
 
-def extract_json_object_raw(raw_body: str, field_name: str) -> str | None:
-    """从支付宝响应原文中精确提取指定字段对应的原始 JSON 对象子串，用于响应验签。"""
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = value
+    return result
 
-    marker = f'"{field_name}"'
-    pos = raw_body.find(marker)
-    if pos < 0:
-        return None
-    colon = raw_body.find(":", pos + len(marker))
-    if colon < 0:
-        return None
-    start = raw_body.find("{", colon + 1)
-    if start < 0:
-        return None
 
-    depth = 0
-    in_string = False
+def _loads_strict_json(raw_text: str) -> Any:
+    return json.loads(raw_text, object_pairs_hook=_reject_duplicate_json_keys)
+
+
+def _skip_ws(text: str, index: int) -> int:
+    length = len(text)
+    while index < length and text[index] in " \t\r\n":
+        index += 1
+    return index
+
+
+def _scan_json_string(text: str, index: int) -> tuple[str, int] | None:
+    """从引号位置扫描完整 JSON 字符串，返回解码后的字符串与结束后的下一个下标。"""
+
+    if index >= len(text) or text[index] != '"':
+        return None
+    i = index + 1
+    length = len(text)
     escaped = False
-    for index in range(start, len(raw_body)):
-        ch = raw_body[index]
-        if in_string:
-            if escaped:
-                escaped = False
-            elif ch == "\\":
-                escaped = True
-            elif ch == '"':
-                in_string = False
-            continue
+    while i < length:
+        ch = text[i]
+        if escaped:
+            escaped = False
+        elif ch == "\\":
+            escaped = True
+        elif ch == '"':
+            try:
+                decoded = json.loads(text[index : i + 1])
+            except ValueError:
+                return None
+            return decoded, i + 1
+        i += 1
+    return None
 
-        if ch == '"':
-            in_string = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                return raw_body[start : index + 1]
+
+def _scan_json_value(text: str, index: int) -> int | None:
+    """从值起始位置扫描单个合法 JSON 值，返回其结束后的下一个下标。"""
+
+    index = _skip_ws(text, index)
+    length = len(text)
+    if index >= length:
+        return None
+    ch = text[index]
+    if ch == '"':
+        scanned = _scan_json_string(text, index)
+        return scanned[1] if scanned is not None else None
+    if ch in "{[":
+        open_ch, close_ch = ch, ("}" if ch == "{" else "]")
+        depth = 0
+        in_string = False
+        escaped = False
+        for i in range(index, length):
+            c = text[i]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif c == "\\":
+                    escaped = True
+                elif c == '"':
+                    in_string = False
+                continue
+            if c == '"':
+                in_string = True
+            elif c == open_ch:
+                depth += 1
+            elif c == close_ch:
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+        return None
+    # number / true / false / null
+    i = index
+    while i < length and text[i] not in ",}] \t\r\n":
+        i += 1
+    if i == index:
+        return None
+    return i
+
+
+def extract_json_object_raw(raw_body: str, field_name: str) -> str | None:
+    """按顶层 JSON 对象结构精确提取指定字段对应的原始 JSON 对象子串，用于响应验签。
+
+    相比朴素子串查找：
+    - 仅匹配顶层对象键名，绝不误匹配字符串值或嵌套对象内出现的同名片段；
+    - 若顶层对象存在任何重复键，直接返回 None 拒绝解析，防范重复 key 验签绕过。
+    """
+
+    length = len(raw_body)
+    pos = _skip_ws(raw_body, 0)
+    if pos >= length or raw_body[pos] != "{":
+        return None
+    pos = _skip_ws(raw_body, pos + 1)
+    if pos < length and raw_body[pos] == "}":
+        return None
+
+    seen_keys: set[str] = set()
+    matched_raw: str | None = None
+
+    while pos < length:
+        scanned_key = _scan_json_string(raw_body, pos)
+        if scanned_key is None:
+            return None
+        key_text, pos = scanned_key
+        if key_text in seen_keys:
+            return None
+        seen_keys.add(key_text)
+
+        pos = _skip_ws(raw_body, pos)
+        if pos >= length or raw_body[pos] != ":":
+            return None
+        val_start = _skip_ws(raw_body, pos + 1)
+        val_end = _scan_json_value(raw_body, val_start)
+        if val_end is None:
+            return None
+
+        if key_text == field_name:
+            if val_start < length and raw_body[val_start] == "{":
+                matched_raw = raw_body[val_start:val_end]
+            else:
+                return None
+
+        pos = _skip_ws(raw_body, val_end)
+        if pos >= length:
+            return None
+        if raw_body[pos] == ",":
+            pos = _skip_ws(raw_body, pos + 1)
+            continue
+        if raw_body[pos] == "}":
+            tail = _skip_ws(raw_body, pos + 1)
+            return matched_raw if tail == length else None
+        return None
     return None
 
 
@@ -280,6 +540,7 @@ class AlipayClient:
     """支付宝网关客户端（电脑网站支付与交易查单）。"""
 
     def __init__(self, settings: AlipaySettings) -> None:
+        validate_gateway_url(settings.gateway_url, is_sandbox=settings.is_sandbox)
         self.settings = settings
         self._private_key = load_private_key(settings.app_private_key)
         self._public_key = load_public_key(settings.alipay_public_key)
@@ -358,46 +619,36 @@ class AlipayClient:
             ),
         }
 
-    def precreate_trade(
+    def _post_gateway_json(
         self,
+        method: str,
+        biz_content: dict[str, Any],
+        response_key: str,
         *,
-        out_trade_no: str,
-        total_amount_cents: int,
-        subject: str,
         notify_url: str | None = None,
-        expires_at: datetime | None = None,
-    ) -> AlipayPrecreateResult:
-        """调用当面付扫码接口（alipay.trade.precreate）获取付款二维码链接。"""
+    ) -> dict[str, Any]:
+        """向支付宝开放平台网关发起服务端同步请求并完成 RSA2 响应验签。"""
 
-        biz_content: dict[str, Any] = {
-            "out_trade_no": out_trade_no,
-            "total_amount": format_amount_yuan(total_amount_cents),
-            "subject": sanitize_subject(subject),
-        }
-        if expires_at is not None:
-            remaining_seconds = (
-                ensure_utc(expires_at) - datetime.now(timezone.utc)
-            ).total_seconds()
-            remaining_minutes = max(1, min(1440, int((remaining_seconds + 59) // 60)))
-            biz_content["timeout_express"] = f"{remaining_minutes}m"
-
-        params = self._common_params("alipay.trade.precreate", biz_content)
-        effective_notify = (notify_url or self.settings.notify_url).strip()
-        if effective_notify:
-            params["notify_url"] = effective_notify
+        params = self._common_params(method, biz_content)
+        if notify_url:
+            params["notify_url"] = notify_url.strip()
         params["sign"] = self.sign_params(params)
         form_bytes = urlencode(params, encoding="utf-8").encode("utf-8")
 
+        gateway_url = validate_gateway_url(
+            self.settings.gateway_url, is_sandbox=self.settings.is_sandbox
+        )
         try:
             response = http_gateway.request(
                 "POST",
-                self.settings.gateway_url,
+                gateway_url,
                 headers={
                     "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
                     "Accept": "application/json",
                 },
                 data=form_bytes,
                 timeout=self.settings.timeout_seconds,
+                follow_redirects=False,
             )
         except HttpTransportError as exc:
             raise AlipayError(
@@ -405,48 +656,156 @@ class AlipayClient:
                 status_code=exc.status_code,
             ) from exc
 
+        if 300 <= response.status < 400:
+            logger.warning(
+                "Alipay gateway returned unexpected HTTP %s redirect for %s",
+                response.status,
+                method,
+            )
+            raise AlipayError(
+                "Unexpected redirect from Alipay gateway",
+                status_code=502,
+                code="alipay_unexpected_redirect",
+            )
+
         raw_text = _decode_gateway_body(response.body, response.headers.get("content-type"))
         try:
-            payload = json.loads(raw_text)
+            payload = _loads_strict_json(raw_text)
         except ValueError as exc:
-            logger.warning("Invalid JSON from Alipay precreate: %s", raw_text[:240])
+            logger.warning("Invalid JSON from Alipay %s: %s", method, raw_text[:240])
             raise AlipayError("Invalid response from Alipay gateway", status_code=502) from exc
 
-        response_key = "alipay_trade_precreate_response"
-        body = payload.get(response_key)
-        if not isinstance(body, dict):
+        if not isinstance(payload, dict):
             raise AlipayError("Unexpected response structure from Alipay gateway", status_code=502)
 
         sign = payload.get("sign")
-        if sign and not self.verify_gateway_response(raw_text, response_key, str(sign)):
+        if not isinstance(sign, str) or not sign.strip():
+            raise AlipayError(
+                "Missing Alipay gateway response signature",
+                status_code=502,
+                code="alipay_missing_signature",
+            )
+
+        raw_section = extract_json_object_raw(raw_text, response_key)
+        if not raw_section:
+            raise AlipayError("Unexpected response structure from Alipay gateway", status_code=502)
+
+        verified = self.verify_text(raw_section, sign) or (
+            "\\/" in raw_section and self.verify_text(raw_section.replace("\\/", "/"), sign)
+        )
+        if not verified:
             raise AlipayError(
                 "Failed to verify Alipay gateway response signature",
                 status_code=502,
                 code="alipay_invalid_signature",
             )
 
-        code = str(body.get("code") or "")
-        msg = str(body.get("msg") or "")
-        sub_code = str(body.get("sub_code")) if body.get("sub_code") else None
-        sub_msg = str(body.get("sub_msg")) if body.get("sub_msg") else None
+        try:
+            body = _loads_strict_json(raw_section)
+        except ValueError as exc:
+            raise AlipayError("Invalid response section from Alipay gateway", status_code=502) from exc
+        if not isinstance(body, dict):
+            raise AlipayError("Unexpected response structure from Alipay gateway", status_code=502)
+        return body
 
-        if code != "10000":
-            detail = sub_msg or msg or "Alipay QR precreate failed"
-            raise AlipayError(
-                f"Alipay precreate error ({sub_code or code}): {detail}",
-                status_code=409 if sub_code == "ACQ.TRADE_HAS_SUCCESS" else 502,
-                code="alipay_trade_has_success" if sub_code == "ACQ.TRADE_HAS_SUCCESS" else "alipay_precreate_error",
-            )
+    def build_page_pay(
+        self,
+        *,
+        out_trade_no: str,
+        total_amount_cents: int,
+        subject: str,
+        return_url: str | None = None,
+        notify_url: str | None = None,
+        expires_at: datetime | None = None,
+        qr_pay_mode: str | None = None,
+        qrcode_width: int | None = None,
+    ) -> AlipayPagePayResult:
+        """构造电脑网站支付（``alipay.trade.page.pay``）签名跳转链接与自动提交表单。"""
 
-        qr_code = str(body.get("qr_code") or "").strip()
-        if not qr_code:
-            raise AlipayError("Alipay gateway did not return qr_code", status_code=502)
+        biz_content: dict[str, Any] = {
+            "out_trade_no": out_trade_no,
+            "product_code": "FAST_INSTANT_TRADE_PAY",
+            "total_amount": format_amount_yuan(total_amount_cents),
+            "subject": sanitize_subject(subject),
+        }
+        if expires_at is not None:
+            biz_content["time_expire"] = format_time_expire(expires_at)
+        if qr_pay_mode in ("0", "1", "2", "3", "4"):
+            biz_content["qr_pay_mode"] = qr_pay_mode
+            if qr_pay_mode == "4" and qrcode_width and qrcode_width > 0:
+                biz_content["qrcode_width"] = int(qrcode_width)
 
-        return AlipayPrecreateResult(
-            out_trade_no=str(body.get("out_trade_no") or out_trade_no),
-            qr_code=qr_code,
-            code=code,
-            msg=msg,
+        params = self._common_params("alipay.trade.page.pay", biz_content)
+        # 显式传空字符串 ""（例如 qr_pay_mode=4 iframe 内嵌）时不带 return_url，避免同步回跳挤进小框。
+        effective_return = (
+            self.settings.return_url.strip()
+            if return_url is None
+            else return_url.strip()
+        )
+        if effective_return:
+            params["return_url"] = effective_return
+        effective_notify = (notify_url or self.settings.notify_url).strip()
+        if effective_notify:
+            params["notify_url"] = effective_notify
+        params["sign"] = self.sign_params(params)
+
+        separator = "&" if "?" in self.settings.gateway_url else "?"
+        pay_url = f"{self.settings.gateway_url}{separator}{urlencode(params, encoding='utf-8')}"
+        form_html = build_auto_submit_form(self.settings.gateway_url, params)
+        return AlipayPagePayResult(
+            flow="page",
+            out_trade_no=out_trade_no,
+            pay_url=pay_url,
+            form_html=form_html,
+            params=params,
+        )
+
+    def build_wap_pay(
+        self,
+        *,
+        out_trade_no: str,
+        total_amount_cents: int,
+        subject: str,
+        return_url: str | None = None,
+        notify_url: str | None = None,
+        quit_url: str | None = None,
+        expires_at: datetime | None = None,
+    ) -> AlipayPagePayResult:
+        """构造手机网站支付（``alipay.trade.wap.pay``）签名跳转链接与自动提交表单。"""
+
+        biz_content: dict[str, Any] = {
+            "out_trade_no": out_trade_no,
+            "product_code": "QUICK_WAP_WAY",
+            "total_amount": format_amount_yuan(total_amount_cents),
+            "subject": sanitize_subject(subject),
+        }
+        if quit_url and quit_url.strip():
+            biz_content["quit_url"] = quit_url.strip()[:400]
+        if expires_at is not None:
+            biz_content["time_expire"] = format_time_expire(expires_at)
+
+        params = self._common_params("alipay.trade.wap.pay", biz_content)
+        effective_return = (
+            self.settings.return_url.strip()
+            if return_url is None
+            else return_url.strip()
+        )
+        if effective_return:
+            params["return_url"] = effective_return
+        effective_notify = (notify_url or self.settings.notify_url).strip()
+        if effective_notify:
+            params["notify_url"] = effective_notify
+        params["sign"] = self.sign_params(params)
+
+        separator = "&" if "?" in self.settings.gateway_url else "?"
+        pay_url = f"{self.settings.gateway_url}{separator}{urlencode(params, encoding='utf-8')}"
+        form_html = build_auto_submit_form(self.settings.gateway_url, params)
+        return AlipayPagePayResult(
+            flow="wap",
+            out_trade_no=out_trade_no,
+            pay_url=pay_url,
+            form_html=form_html,
+            params=params,
         )
 
     def query_trade(
@@ -466,46 +825,11 @@ class AlipayClient:
         if trade_no:
             biz_content["trade_no"] = trade_no
 
-        params = self._common_params("alipay.trade.query", biz_content)
-        params["sign"] = self.sign_params(params)
-        form_bytes = urlencode(params, encoding="utf-8").encode("utf-8")
-
-        try:
-            response = http_gateway.request(
-                "POST",
-                self.settings.gateway_url,
-                headers={
-                    "Content-Type": "application/x-www-form-urlencoded;charset=utf-8",
-                    "Accept": "application/json",
-                },
-                data=form_bytes,
-                timeout=self.settings.timeout_seconds,
-            )
-        except HttpTransportError as exc:
-            raise AlipayError(
-                f"Unable to reach Alipay gateway: {exc.message}",
-                status_code=exc.status_code,
-            ) from exc
-
-        raw_text = _decode_gateway_body(response.body, response.headers.get("content-type"))
-        try:
-            payload = json.loads(raw_text)
-        except ValueError as exc:
-            logger.warning("Invalid JSON from Alipay gateway: %s", raw_text[:240])
-            raise AlipayError("Invalid response from Alipay gateway", status_code=502) from exc
-
-        response_key = "alipay_trade_query_response"
-        body = payload.get(response_key)
-        if not isinstance(body, dict):
-            raise AlipayError("Unexpected response structure from Alipay gateway", status_code=502)
-
-        sign = payload.get("sign")
-        if sign and not self.verify_gateway_response(raw_text, response_key, str(sign)):
-            raise AlipayError(
-                "Failed to verify Alipay gateway response signature",
-                status_code=502,
-                code="alipay_invalid_signature",
-            )
+        body = self._post_gateway_json(
+            "alipay.trade.query",
+            biz_content,
+            "alipay_trade_query_response",
+        )
 
         code = str(body.get("code") or "")
         msg = str(body.get("msg") or "")
@@ -548,6 +872,194 @@ class AlipayClient:
             msg=msg,
             sub_code=sub_code,
             sub_msg=sub_msg,
+            send_pay_date=parse_alipay_beijing_time(body.get("send_pay_date")),
+        )
+
+    def close_trade(
+        self,
+        *,
+        out_trade_no: str | None = None,
+        trade_no: str | None = None,
+    ) -> AlipayCloseResult:
+        """调用 ``alipay.trade.close`` 关闭支付宝侧尚未付款的交易，防止取消/超时后晚到支付。"""
+
+        if not out_trade_no and not trade_no:
+            raise AlipayError("out_trade_no or trade_no is required", status_code=400)
+
+        biz_content: dict[str, Any] = {}
+        if out_trade_no:
+            biz_content["out_trade_no"] = out_trade_no
+        if trade_no:
+            biz_content["trade_no"] = trade_no
+
+        body = self._post_gateway_json(
+            "alipay.trade.close",
+            biz_content,
+            "alipay_trade_close_response",
+        )
+        code = str(body.get("code") or "")
+        msg = str(body.get("msg") or "")
+        sub_code = str(body.get("sub_code")) if body.get("sub_code") else None
+        sub_msg = str(body.get("sub_msg")) if body.get("sub_msg") else None
+
+        if code == "10000":
+            return AlipayCloseResult(
+                closed=True,
+                already_absent=False,
+                out_trade_no=str(body.get("out_trade_no") or out_trade_no or "") or None,
+                trade_no=str(body.get("trade_no") or trade_no or "") or None,
+                code=code,
+                msg=msg,
+                sub_code=sub_code,
+                sub_msg=sub_msg,
+            )
+
+        if code == "40004" and sub_code in (
+            "ACQ.TRADE_NOT_EXIST",
+            "ACQ.TRADE_STATUS_ERROR",
+        ):
+            return AlipayCloseResult(
+                closed=False,
+                already_absent=(sub_code == "ACQ.TRADE_NOT_EXIST"),
+                out_trade_no=out_trade_no,
+                trade_no=trade_no,
+                code=code,
+                msg=msg,
+                sub_code=sub_code,
+                sub_msg=sub_msg,
+            )
+
+        detail = sub_msg or msg or "Alipay trade close failed"
+        raise AlipayError(
+            f"Alipay close error ({sub_code or code}): {detail}",
+            status_code=502,
+            code="alipay_close_error",
+        )
+
+    def refund_trade(
+        self,
+        *,
+        out_trade_no: str | None = None,
+        trade_no: str | None = None,
+        refund_amount_cents: int,
+        out_request_no: str,
+        refund_reason: str | None = None,
+    ) -> AlipayRefundResult:
+        """调用 ``alipay.trade.refund`` 发起原路退款（以 ``out_request_no`` 保证幂等）。"""
+
+        if not out_trade_no and not trade_no:
+            raise AlipayError("out_trade_no or trade_no is required", status_code=400)
+        if not out_request_no or not out_request_no.strip():
+            raise AlipayError("out_request_no is required", status_code=400)
+
+        biz_content: dict[str, Any] = {
+            "refund_amount": format_amount_yuan(refund_amount_cents),
+            "out_request_no": out_request_no.strip()[:64],
+        }
+        if out_trade_no:
+            biz_content["out_trade_no"] = out_trade_no
+        if trade_no:
+            biz_content["trade_no"] = trade_no
+        if refund_reason:
+            biz_content["refund_reason"] = sanitize_subject(refund_reason, max_length=256)
+
+        body = self._post_gateway_json(
+            "alipay.trade.refund",
+            biz_content,
+            "alipay_trade_refund_response",
+        )
+        code = str(body.get("code") or "")
+        msg = str(body.get("msg") or "")
+        sub_code = str(body.get("sub_code")) if body.get("sub_code") else None
+        sub_msg = str(body.get("sub_msg")) if body.get("sub_msg") else None
+
+        if code != "10000":
+            detail = sub_msg or msg or "Alipay refund failed"
+            raise AlipayError(
+                f"Alipay refund error ({sub_code or code}): {detail}",
+                status_code=502,
+                code="alipay_refund_error",
+            )
+
+        fund_change = str(body.get("fund_change") or "").strip().upper() == "Y"
+        return AlipayRefundResult(
+            accepted=True,
+            fund_change=fund_change,
+            out_trade_no=str(body.get("out_trade_no") or out_trade_no or "") or None,
+            trade_no=str(body.get("trade_no") or trade_no or "") or None,
+            out_request_no=out_request_no.strip(),
+            refund_fee_cents=parse_amount_to_cents(body.get("refund_fee")),
+            gmt_refund_pay=str(body.get("gmt_refund_pay")) if body.get("gmt_refund_pay") else None,
+            code=code,
+            msg=msg,
+            sub_code=sub_code,
+            sub_msg=sub_msg,
+        )
+
+    def query_refund(
+        self,
+        *,
+        out_trade_no: str | None = None,
+        trade_no: str | None = None,
+        out_request_no: str,
+    ) -> AlipayRefundQueryResult:
+        """调用 ``alipay.trade.fastpay.refund.query`` 核验指定退款单的真实到账状态。"""
+
+        if not out_trade_no and not trade_no:
+            raise AlipayError("out_trade_no or trade_no is required", status_code=400)
+        if not out_request_no or not out_request_no.strip():
+            raise AlipayError("out_request_no is required", status_code=400)
+
+        req_no = out_request_no.strip()[:64]
+        biz_content: dict[str, Any] = {
+            "out_request_no": req_no,
+            "query_options": ["gmt_refund_pay"],
+        }
+        if out_trade_no:
+            biz_content["out_trade_no"] = out_trade_no
+        if trade_no:
+            biz_content["trade_no"] = trade_no
+
+        body = self._post_gateway_json(
+            "alipay.trade.fastpay.refund.query",
+            biz_content,
+            "alipay_trade_fastpay_refund_query_response",
+        )
+        code = str(body.get("code") or "")
+        msg = str(body.get("msg") or "")
+        sub_code = str(body.get("sub_code")) if body.get("sub_code") else None
+        sub_msg = str(body.get("sub_msg")) if body.get("sub_msg") else None
+
+        if code != "10000":
+            detail = sub_msg or msg or "Alipay refund query failed"
+            raise AlipayError(
+                f"Alipay refund query error ({sub_code or code}): {detail}",
+                status_code=502,
+                code="alipay_refund_query_error",
+            )
+
+        refund_status = str(body.get("refund_status") or "").strip().upper() or None
+        refund_amount_cents = parse_amount_to_cents(body.get("refund_amount"))
+        returned_req_no = str(body.get("out_request_no") or "").strip() or None
+        refunded = refund_status == "REFUND_SUCCESS" or (
+            refund_status is None
+            and refund_amount_cents is not None
+            and refund_amount_cents > 0
+            and returned_req_no == req_no
+        )
+        return AlipayRefundQueryResult(
+            refunded=refunded,
+            out_trade_no=str(body.get("out_trade_no") or out_trade_no or "") or None,
+            trade_no=str(body.get("trade_no") or trade_no or "") or None,
+            out_request_no=returned_req_no or req_no,
+            refund_status=refund_status,
+            refund_amount_cents=refund_amount_cents,
+            total_amount_cents=parse_amount_to_cents(body.get("total_amount")),
+            gmt_refund_pay=str(body.get("gmt_refund_pay")) if body.get("gmt_refund_pay") else None,
+            code=code,
+            msg=msg,
+            sub_code=sub_code,
+            sub_msg=sub_msg,
         )
 
 
@@ -579,6 +1091,38 @@ def is_alipay_configured() -> bool:
 
 def is_alipay_enabled() -> bool:
     return config.STEAM_PAYMENT_MODE == "alipay" and is_alipay_configured()
+
+
+def validate_payment_runtime_config() -> None:
+    """应用启动期支付安全护栏校验（网关白名单、沙箱禁真实交付、生产必填项告警）。"""
+
+    if not is_alipay_enabled():
+        return
+
+    validate_gateway_url(config.ALIPAY_GATEWAY_URL, is_sandbox=config.ALIPAY_IS_SANDBOX)
+
+    if (
+        config.ALIPAY_IS_SANDBOX
+        and (config.STEAM_GAME_DELIVERY_ENABLED or config.STEAM_AWARD_DELIVERY_ENABLED)
+        and not config.STEAM_ALLOW_SANDBOX_REAL_DELIVERY
+    ):
+        raise RuntimeError(
+            "Unsafe payment configuration: Alipay sandbox mode is active while real Steam "
+            "delivery (STEAM_GAME_DELIVERY_ENABLED / STEAM_AWARD_DELIVERY_ENABLED) is enabled. "
+            "Disable delivery switches in sandbox mode or explicitly set "
+            "STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true."
+        )
+
+    if not config.ALIPAY_IS_SANDBOX:
+        if not config.ALIPAY_NOTIFY_URL or not config.ALIPAY_NOTIFY_URL.startswith("https://"):
+            logger.error(
+                "Production Alipay mode is active but ALIPAY_NOTIFY_URL is missing or not HTTPS: %r",
+                config.ALIPAY_NOTIFY_URL,
+            )
+        if not config.ALIPAY_SELLER_ID:
+            logger.error(
+                "Production Alipay mode is active but ALIPAY_SELLER_ID is not configured"
+            )
 
 
 @lru_cache(maxsize=1)

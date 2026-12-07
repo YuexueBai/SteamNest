@@ -1,10 +1,12 @@
 """管理后台控制台接口（管理员 Bearer Token 鉴权）：登录、功能开关与领域事件审计。"""
 
+from typing import Literal
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from app import cache, config, mail_accounts, maintenance
+from app import cache, config, mail_accounts, maintenance, payment_lifecycle
 from app.database import get_db
 from app.dependencies import admin_auth_service, get_current_admin
 from app.features import (
@@ -13,9 +15,11 @@ from app.features import (
     set_feature_enabled,
 )
 from app.framework.refresh import refresh_coordinator
-from app.models import AdminUser
+from app.models import AdminUser, AwardOrder, GameOrder
 from app.schemas import (
     AdminOut,
+    AdminRefundOut,
+    AdminRefundRequest,
     Credentials,
     FeatureListOut,
     FeatureOut,
@@ -157,3 +161,50 @@ def admin_cache_refresh(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail=str(exc),
         ) from exc
+
+
+@router.post(
+    "/orders/{order_type}/{order_id}/refund",
+    response_model=AdminRefundOut,
+)
+def admin_refund_order(
+    order_type: Literal["game", "award"],
+    order_id: int,
+    payload: AdminRefundRequest | None = None,
+    current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> AdminRefundOut:
+    """管理端对未交付的已支付订单发起支付宝原路退款或线下退款记账并释放预扣。"""
+
+    order: GameOrder | AwardOrder | None = (
+        db.get(GameOrder, order_id)
+        if order_type == "game"
+        else db.get(AwardOrder, order_id)
+    )
+    if order is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Order not found",
+        )
+
+    req = payload or AdminRefundRequest()
+    reason = req.reason or f"管理员 {current_admin.username} 审核退款"
+    outcome = payment_lifecycle.refund_order(
+        db,
+        order_type,
+        order,
+        reason=reason,
+        offline=req.offline,
+        force=req.force,
+    )
+    return AdminRefundOut(
+        order_type=outcome.order_type,
+        order_id=outcome.order_id,
+        order_status=outcome.order_status,
+        refund_reference=outcome.refund_reference,
+        refunded_cents=outcome.refunded_cents,
+        refund_reason=outcome.refund_reason,
+        alipay_refunded=outcome.alipay_refunded,
+        already_refunded=outcome.already_refunded,
+        message=outcome.message,
+    )

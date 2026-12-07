@@ -133,7 +133,7 @@ STEAM_AWARD_DELIVERY_ENABLED = os.getenv(
     "STEAM_AWARD_DELIVERY_ENABLED", "true"
 ).strip().lower() in ("1", "true", "yes", "on")
 
-# --- 支付宝支付（电脑网站支付 alipay.trade.page.pay，兼容沙箱与正式环境）---
+# --- 支付宝支付（电脑网站支付 alipay.trade.page.pay / 手机网站支付 alipay.trade.wap.pay）---
 ALIPAY_APP_ID = os.getenv("ALIPAY_APP_ID", "").strip()
 ALIPAY_SELLER_ID = os.getenv("ALIPAY_SELLER_ID", "").strip()
 ALIPAY_GATEWAY_URL = os.getenv(
@@ -143,6 +143,15 @@ ALIPAY_GATEWAY_URL = os.getenv(
 ALIPAY_APP_PRIVATE_KEY = os.getenv("ALIPAY_APP_PRIVATE_KEY", "").strip()
 ALIPAY_PUBLIC_KEY = os.getenv("ALIPAY_PUBLIC_KEY", "").strip()
 ALIPAY_SIGN_TYPE = os.getenv("ALIPAY_SIGN_TYPE", "RSA2").strip().upper() or "RSA2"
+# PC 端展示模式：redirect（默认，新标签页打开支付宝官方收银台，原页保留深色等待弹窗同步结果）/ embed（在站点深色弹窗内嵌 qr_pay_mode=4 纯二维码）
+ALIPAY_PC_MODE = os.getenv("ALIPAY_PC_MODE", "redirect").strip().lower() or "redirect"
+# 是否已签约手机网站支付（alipay.trade.wap.pay）；开启后移动端浏览器自动走 H5 唤起支付宝 App。
+ALIPAY_WAP_ENABLED = os.getenv("ALIPAY_WAP_ENABLED", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 # 异步通知地址（公网可访问或内网穿透时配置；本地联调可留空，依靠同步回跳 + 主动查单闭环）。
 ALIPAY_NOTIFY_URL = os.getenv("ALIPAY_NOTIFY_URL", "").strip()
 # 同步回跳地址（浏览器付完款跳转回本站的后端入口，经前端同源代理或直连后端）。
@@ -156,11 +165,38 @@ ALIPAY_FRONTEND_URL = os.getenv(
     "http://127.0.0.1:5173",
 ).strip().rstrip("/")
 ALIPAY_TIMEOUT_SECONDS = float(os.getenv("ALIPAY_TIMEOUT_SECONDS", "15"))
+# 游戏订单因 Steam 涨价中止自动采购时，是否自动调用 alipay.trade.refund 原路全额退款。
+ALIPAY_AUTO_REFUND_ON_PRICE_CHANGE = os.getenv(
+    "ALIPAY_AUTO_REFUND_ON_PRICE_CHANGE", "true"
+).strip().lower() in ("1", "true", "yes", "on")
+# 取消或超时关闭未支付订单时，是否尽力调用 alipay.trade.close 关闭支付宝侧待支付交易。
+ALIPAY_CLOSE_ON_CANCEL = os.getenv("ALIPAY_CLOSE_ON_CANCEL", "true").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+    "on",
+)
 _ALIPAY_SANDBOX_RAW = os.getenv("ALIPAY_IS_SANDBOX", "").strip().lower()
 ALIPAY_IS_SANDBOX = (
     _ALIPAY_SANDBOX_RAW in ("1", "true", "yes", "on")
     if _ALIPAY_SANDBOX_RAW
     else ("sandbox" in ALIPAY_GATEWAY_URL.lower() or "alipaydev.com" in ALIPAY_GATEWAY_URL.lower())
+)
+# 沙箱支付模式下默认禁止真实 Steam 钱包扣款/点数发放，防止误用沙箱款项换取真实商品；
+# 仅当显式设置 STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true 时才允许放行。
+STEAM_ALLOW_SANDBOX_REAL_DELIVERY = os.getenv(
+    "STEAM_ALLOW_SANDBOX_REAL_DELIVERY", "false"
+).strip().lower() in ("1", "true", "yes", "on")
+# 支付宝付款时间相对本地订单 expires_at 的宽限秒数（覆盖异步通知延迟与轻微时钟偏差）。
+ALIPAY_LATE_PAYMENT_GRACE_SECONDS = float(
+    os.getenv("ALIPAY_LATE_PAYMENT_GRACE_SECONDS", "300")
+)
+# 退款失败后的持久化重试上限与退避基数（秒）。
+ALIPAY_REFUND_RETRY_MAX_ATTEMPTS = int(
+    os.getenv("ALIPAY_REFUND_RETRY_MAX_ATTEMPTS", "10")
+)
+ALIPAY_REFUND_RETRY_BASE_SECONDS = float(
+    os.getenv("ALIPAY_REFUND_RETRY_BASE_SECONDS", "30")
 )
 
 # --- 自动购买（服务账号 Steam 钱包扣款）---
@@ -265,6 +301,10 @@ STEAM_AWARD_DELIVERY_WORKERS = int(
 STEAM_AWARD_DELIVERY_STALE_SECONDS = float(
     os.getenv("STEAM_AWARD_DELIVERY_STALE_SECONDS", "300")
 )
+# 奖励交付执行期间定期刷新租约心跳的间隔（秒），防止长耗时订单被误判僵死并重复发放。
+STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS = float(
+    os.getenv("STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS", "30")
+)
 # 奖励价格与免费开关的管理 API 共享密钥（X-Admin-Token）；为空时管理接口返回 503。
 STEAM_ADMIN_TOKEN = os.getenv("STEAM_ADMIN_TOKEN", "").strip()
 
@@ -367,14 +407,24 @@ if STEAM_AWARD_DELIVERY_WORKERS < 1:
     raise ValueError("STEAM_AWARD_DELIVERY_WORKERS must be at least 1")
 if STEAM_AWARD_DELIVERY_STALE_SECONDS <= 0:
     raise ValueError("STEAM_AWARD_DELIVERY_STALE_SECONDS must be greater than zero")
+if STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS <= 0:
+    raise ValueError("STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS must be greater than zero")
 if STEAM_PAYMENT_MODE not in ("alipay", "callback"):
     raise ValueError("STEAM_PAYMENT_MODE must be 'alipay' or 'callback'")
 if STEAM_PAYMENT_MODE == "callback" and not STEAM_PAYMENT_CALLBACK_SECRET:
     raise ValueError("STEAM_PAYMENT_CALLBACK_SECRET is required when STEAM_PAYMENT_MODE=callback")
 if ALIPAY_SIGN_TYPE != "RSA2":
     raise ValueError("ALIPAY_SIGN_TYPE must be 'RSA2'")
+if ALIPAY_PC_MODE not in ("embed", "redirect"):
+    raise ValueError("ALIPAY_PC_MODE must be 'embed' or 'redirect'")
 if ALIPAY_TIMEOUT_SECONDS <= 0:
     raise ValueError("ALIPAY_TIMEOUT_SECONDS must be greater than zero")
+if ALIPAY_LATE_PAYMENT_GRACE_SECONDS < 0:
+    raise ValueError("ALIPAY_LATE_PAYMENT_GRACE_SECONDS must be zero or greater")
+if ALIPAY_REFUND_RETRY_MAX_ATTEMPTS < 1:
+    raise ValueError("ALIPAY_REFUND_RETRY_MAX_ATTEMPTS must be at least 1")
+if ALIPAY_REFUND_RETRY_BASE_SECONDS <= 0:
+    raise ValueError("ALIPAY_REFUND_RETRY_BASE_SECONDS must be greater than zero")
 
 # --- 基础设施：Redis / Kafka（Docker Compose 提供）---
 # 两者均可选：留空时对应集成完全关闭，直接在本机运行 uvicorn 不受影响。

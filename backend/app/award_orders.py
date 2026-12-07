@@ -8,28 +8,33 @@
 
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, as_completed, wait
-from datetime import timedelta
+from datetime import datetime, timedelta
 import logging
 import math
+import secrets
 import threading
 import time
 
 from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+import app.alipay_service as alipay_service
 import app.award_service as award_service
 import app.avatar_store as avatar_store
+import app.payment_lifecycle as payment_lifecycle
 import app.service_accounts as service_accounts
 import app.steam_service as steam_service
 from app import config, events
 from app.config import (
     STEAM_AWARD_DELIVERY_CONCURRENCY,
+    STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS,
     STEAM_AWARD_DELIVERY_RETRIES,
     STEAM_AWARD_DELIVERY_STALE_SECONDS,
     STEAM_AWARD_DELIVERY_WORKERS,
     STEAM_AWARD_ORDER_HOLD_SECONDS,
 )
+from app.database import begin_immediate
 from app.domain_types import (
     AwardOrderItemStatus,
     AwardOrderStatus,
@@ -55,6 +60,8 @@ DELIVERED = AwardOrderStatus.DELIVERED.value
 PARTIALLY_DELIVERED = AwardOrderStatus.PARTIALLY_DELIVERED.value
 FAILED = AwardOrderStatus.FAILED.value
 CANCELLED = AwardOrderStatus.CANCELLED.value
+REFUNDING = AwardOrderStatus.REFUNDING.value
+REFUNDED = AwardOrderStatus.REFUNDED.value
 
 ITEM_PENDING = AwardOrderItemStatus.PENDING.value
 ITEM_SENT = AwardOrderItemStatus.SENT.value
@@ -66,8 +73,9 @@ INCOMPLETE_STATUSES = (
     DELIVERING,
     PARTIALLY_DELIVERED,
     FAILED,
+    REFUNDING,
 )
-TERMINAL_STATUSES = (DELIVERED, CANCELLED)
+TERMINAL_STATUSES = (DELIVERED, CANCELLED, REFUNDED)
 
 # 后台补偿宽限期：订单处于 paid 超过该秒数仍未被 Worker 领取时，由本地有界线程池兜底执行。
 _PAID_RECOVERY_GRACE_SECONDS = 15.0
@@ -114,9 +122,21 @@ _DELIVERY_DISABLED_ERROR = (
 
 
 def is_delivery_enabled() -> bool:
-    """是否执行社区奖励的最终交货步骤（Steam AddReaction）。"""
+    """是否执行社区奖励的最终交货步骤（Steam AddReaction）。
 
-    return bool(config.STEAM_AWARD_DELIVERY_ENABLED)
+    沙箱支付宝模式下默认阻止真实 Steam 点数发放，除非显式开启
+    ``STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true``。
+    """
+
+    if not config.STEAM_AWARD_DELIVERY_ENABLED:
+        return False
+    if (
+        alipay_service.is_alipay_enabled()
+        and config.ALIPAY_IS_SANDBOX
+        and not config.STEAM_ALLOW_SANDBOX_REAL_DELIVERY
+    ):
+        return False
+    return True
 
 
 def record_delivery_disabled(db: Session, order: AwardOrder) -> AwardOrder:
@@ -816,10 +836,14 @@ def create_order(
             if not did_force_refresh and (points - reserved) < tight_threshold:
                 needs_refresh_outside_lock = True
             else:
+                begin_immediate(db)
+                reserved = reserved_points(db, account.steam_id)
                 if points - reserved < required_points:
+                    db.rollback()
                     raise _provider_error("insufficient_points")
 
                 if _has_incomplete_order(db, user_id):
+                    db.rollback()
                     raise SteamServiceError(
                         "You already have an unfinished community award order",
                         status_code=409,
@@ -850,22 +874,30 @@ def create_order(
                     updated_at=now,
                     expires_at=now + timedelta(seconds=STEAM_AWARD_ORDER_HOLD_SECONDS),
                 )
-                db.add(order)
-                db.flush()
+                try:
+                    db.add(order)
+                    db.flush()
 
-                for reactionid in selected:
-                    award = remaining_by_id[reactionid]
-                    db.add(
-                        AwardOrderItem(
-                            order_id=order.id,
-                            reactionid=reactionid,
-                            title=award["title"],
-                            points_cost=award["points_cost"],
-                            status=ITEM_PENDING,
+                    for reactionid in selected:
+                        award = remaining_by_id[reactionid]
+                        db.add(
+                            AwardOrderItem(
+                                order_id=order.id,
+                                reactionid=reactionid,
+                                title=award["title"],
+                                points_cost=award["points_cost"],
+                                status=ITEM_PENDING,
+                            )
                         )
-                    )
 
-                db.commit()
+                    db.commit()
+                except IntegrityError as exc:
+                    db.rollback()
+                    raise SteamServiceError(
+                        "You already have an unfinished community award order",
+                        status_code=409,
+                        code="unfinished_order",
+                    ) from exc
                 db.refresh(order)
                 award_service.mark_points_dirty(
                     account.steam_id, "award_order_created", db=db
@@ -993,8 +1025,10 @@ def _run_delivery_pool(
     target_steam_id: str,
     items: list[AwardOrderItem],
     now,
+    *,
+    lease_lost: threading.Event | None = None,
 ) -> tuple[int, int]:
-    """并发交付：最多 N 个 AddReaction 在飞，失败项按配置重试。"""
+    """并发交付：最多 N 个 AddReaction 在飞，失败项按配置重试；租约失效时立刻中止新派发。"""
 
     if not items:
         return 0, 0
@@ -1019,13 +1053,22 @@ def _run_delivery_pool(
         max_workers=workers, thread_name_prefix="award-delivery"
     ) as pool:
         while pending or inflight:
+            if lease_lost is not None and lease_lost.is_set():
+                pending.clear()
+                if not inflight:
+                    break
             while pending and len(inflight) < workers:
+                if lease_lost is not None and lease_lost.is_set():
+                    pending.clear()
+                    break
                 item = pending.popleft()
                 attempts[id(item)] += 1
                 calls += 1
                 item.attempted_at = now
                 inflight[pool.submit(_call, item)] = item
 
+            if not inflight:
+                break
             done, _ = wait(list(inflight), return_when=FIRST_COMPLETED)
             for future in done:
                 item = inflight.pop(future)
@@ -1034,7 +1077,9 @@ def _run_delivery_pool(
                     item.status = ITEM_PENDING
                     item.error = None
                     continue
-                if attempts[id(item)] < limit:
+                if attempts[id(item)] < limit and not (
+                    lease_lost is not None and lease_lost.is_set()
+                ):
                     pending.append(item)
                     continue
                 item.status = ITEM_FAILED
@@ -1075,11 +1120,12 @@ def _is_stale_delivering(order: AwardOrder, now) -> bool:
     return age >= STEAM_AWARD_DELIVERY_STALE_SECONDS
 
 
-def _claim_delivery(db: Session, order_id: int) -> bool:
-    """原子领取订单交付权（跨进程安全：backend 与 Kafka worker 互斥，防止重复 AddReaction）。"""
+def _claim_delivery(db: Session, order_id: int) -> str | None:
+    """原子领取订单交付权并签发独占租约令牌（跨进程安全：防重复 AddReaction 与退款竞态）。"""
 
     now = utc_now()
     stale_before = now - timedelta(seconds=STEAM_AWARD_DELIVERY_STALE_SECONDS)
+    lease_token = secrets.token_hex(16)
     claimed = db.execute(
         update(AwardOrder)
         .where(
@@ -1092,14 +1138,129 @@ def _claim_delivery(db: Session, order_id: int) -> bool:
                 ),
             ),
         )
-        .values(status=DELIVERING, updated_at=now)
+        .values(
+            status=DELIVERING,
+            delivery_lease_token=lease_token,
+            updated_at=now,
+        )
         .execution_options(synchronize_session=False)
     )
     if claimed.rowcount != 1:
         db.rollback()
-        return False
+        return None
     db.commit()
-    return True
+    return lease_token
+
+
+class _DeliveryHeartbeat:
+    """后台租约续期心跳：长耗时奖励交付期间定期刷新 updated_at，防止被误判僵死抢占。"""
+
+    def __init__(
+        self,
+        bind,
+        order_id: int,
+        lease_token: str,
+        *,
+        interval_seconds: float | None = None,
+    ) -> None:
+        self._bind = bind
+        self._order_id = order_id
+        self._lease_token = lease_token
+        default_interval = min(
+            float(STEAM_AWARD_DELIVERY_HEARTBEAT_SECONDS),
+            max(1.0, float(STEAM_AWARD_DELIVERY_STALE_SECONDS) / 3.0),
+        )
+        self._interval = max(0.05, float(interval_seconds or default_interval))
+        self._stop = threading.Event()
+        self.lease_lost = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _beat_once(self) -> bool:
+        if self._bind is None:
+            return True
+        session_factory = sessionmaker(
+            bind=self._bind, class_=Session, autoflush=False, expire_on_commit=False
+        )
+        with session_factory() as hb_db:
+            res = hb_db.execute(
+                update(AwardOrder)
+                .where(
+                    AwardOrder.id == self._order_id,
+                    AwardOrder.status == DELIVERING,
+                    AwardOrder.delivery_lease_token == self._lease_token,
+                )
+                .values(updated_at=utc_now())
+                .execution_options(synchronize_session=False)
+            )
+            hb_db.commit()
+            return res.rowcount == 1
+
+    def _run(self) -> None:
+        consecutive_errors = 0
+        while not self._stop.wait(self._interval):
+            try:
+                if not self._beat_once():
+                    self.lease_lost.set()
+                    logger.warning(
+                        "Award delivery heartbeat lost lease for order %s",
+                        self._order_id,
+                    )
+                    return
+                consecutive_errors = 0
+            except Exception:  # noqa: BLE001 - 连续心跳失败达到阈值时主动放弃租约
+                consecutive_errors += 1
+                logger.warning(
+                    "Award delivery heartbeat error (%s/3) for order %s",
+                    consecutive_errors,
+                    self._order_id,
+                    exc_info=True,
+                )
+                if consecutive_errors >= 3:
+                    self.lease_lost.set()
+                    logger.error(
+                        "Award delivery heartbeat aborted after %s consecutive errors for order %s",
+                        consecutive_errors,
+                        self._order_id,
+                    )
+                    return
+
+    def __enter__(self) -> "_DeliveryHeartbeat":
+        # 仅对非内存库启用独立连接心跳；sqlite:///:memory: 多连接不共享内存库。
+        url_str = str(getattr(self._bind, "url", "")) if self._bind is not None else ""
+        if self._bind is not None and ":memory:" not in url_str:
+            self._thread = threading.Thread(
+                target=self._run,
+                name=f"award-hb-{self._order_id}",
+                daemon=True,
+            )
+            self._thread.start()
+        return self
+
+    def __exit__(self, *_exc_info) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2.0)
+
+
+def _write_back_with_lease(
+    db: Session,
+    order_id: int,
+    lease_token: str,
+    values: dict[str, object],
+) -> bool:
+    """校验租约令牌后写回订单状态；租约丢失时拒绝覆盖并发退款或新接管者的结果。"""
+
+    updated = db.execute(
+        update(AwardOrder)
+        .where(
+            AwardOrder.id == order_id,
+            AwardOrder.status == DELIVERING,
+            AwardOrder.delivery_lease_token == lease_token,
+        )
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return updated.rowcount == 1
 
 
 def deliver_order_by_id(order_id: int) -> AwardOrder | None:
@@ -1163,226 +1324,377 @@ def deliver_order(db: Session, order: AwardOrder) -> AwardOrder:
                 status_code=409,
             )
 
-        if not _claim_delivery(db, order.id):
+        lease_token = _claim_delivery(db, order.id)
+        if lease_token is None:
             db.refresh(order)
             return order
         db.refresh(order)
 
     now = utc_now()
     try:
-        try:
-            account = _require_order_provider(order)
-        except SteamServiceError as exc:
-            with _locks.acquire(f"order:{order.id}"):
-                order.status = _derive_fallback_delivery_status(order)
-                _set_error(order, exc.detail, now)
-                db.commit()
-                db.refresh(order)
-                _publish_delivery_event(order, error=exc.detail[:200])
-                return order
+        with _DeliveryHeartbeat(db.get_bind(), order.id, lease_token) as heartbeat:
+            try:
+                account = _require_order_provider(order)
+            except SteamServiceError as exc:
+                with _locks.acquire(f"order:{order.id}"):
+                    fallback_status = _derive_fallback_delivery_status(order)
+                    if _write_back_with_lease(
+                        db,
+                        order.id,
+                        lease_token,
+                        {
+                            "status": fallback_status,
+                            "delivery_lease_token": None,
+                            "error": exc.detail[:500],
+                            "updated_at": now,
+                        },
+                    ):
+                        db.commit()
+                        db.refresh(order)
+                        _publish_delivery_event(order, error=exc.detail[:200])
+                    else:
+                        db.rollback()
+                        db.refresh(order)
+                    return order
 
-        try:
-            pending_cost = sum(
-                item.points_cost for item in order.items if item.status != ITEM_SENT
-            )
-            points_before = award_service.fetch_points(account, force=False)
-            if (
-                pending_cost > 0
-                and points_before
-                < int(math.ceil(pending_cost * config.STEAM_ORDER_TIGHT_BALANCE_RATIO))
-            ):
-                points_before = award_service.fetch_points(account, force=True)
-            obtained = award_service.fetch_target_reactions(
-                account, order.target_steam_id, force=True
-            )
-        except SteamServiceError as exc:
-            with _locks.acquire(f"order:{order.id}"):
-                order.status = _derive_fallback_delivery_status(order)
-                _set_error(order, exc.detail, now)
-                db.commit()
-                db.refresh(order)
-                _publish_delivery_event(order, error=exc.detail[:200])
-                return order
+            try:
+                pending_cost = sum(
+                    item.points_cost for item in order.items if item.status != ITEM_SENT
+                )
+                points_before = award_service.fetch_points(account, force=False)
+                if (
+                    pending_cost > 0
+                    and points_before
+                    < int(math.ceil(pending_cost * config.STEAM_ORDER_TIGHT_BALANCE_RATIO))
+                ):
+                    points_before = award_service.fetch_points(account, force=True)
+                obtained = award_service.fetch_target_reactions(
+                    account, order.target_steam_id, force=True
+                )
+            except SteamServiceError as exc:
+                with _locks.acquire(f"order:{order.id}"):
+                    fallback_status = _derive_fallback_delivery_status(order)
+                    if _write_back_with_lease(
+                        db,
+                        order.id,
+                        lease_token,
+                        {
+                            "status": fallback_status,
+                            "delivery_lease_token": None,
+                            "error": exc.detail[:500],
+                            "updated_at": now,
+                        },
+                    ):
+                        db.commit()
+                        db.refresh(order)
+                        _publish_delivery_event(order, error=exc.detail[:200])
+                    else:
+                        db.rollback()
+                        db.refresh(order)
+                    return order
 
-        # 交付前对账：目标已经获得的奖励直接记为 sent，绝不重复赠送。
-        with _locks.acquire(f"order:{order.id}"):
-            order.points_before = points_before
+            # 交付前对账：目标已经获得的奖励直接记为 sent，绝不重复赠送。
+            with _locks.acquire(f"order:{order.id}"):
+                if not _write_back_with_lease(
+                    db,
+                    order.id,
+                    lease_token,
+                    {"points_before": points_before, "updated_at": utc_now()},
+                ):
+                    db.rollback()
+                    db.refresh(order)
+                    logger.warning(
+                        "Award delivery lease lost before AddReaction for order %s",
+                        order.id,
+                    )
+                    return order
+                for item in order.items:
+                    if item.status == ITEM_SENT:
+                        continue
+                    if item.reactionid in obtained:
+                        item.status = ITEM_SENT
+                        item.error = None
+                        item.attempted_at = item.attempted_at or now
+                        item.sent_at = item.sent_at or now
+                db.commit()
+
+            remaining_points = points_before
+            deliverable: list[AwardOrderItem] = []
             for item in order.items:
                 if item.status == ITEM_SENT:
                     continue
-                if item.reactionid in obtained:
-                    item.status = ITEM_SENT
-                    item.error = None
-                    item.attempted_at = item.attempted_at or now
-                    item.sent_at = item.sent_at or now
-            db.commit()
-
-        remaining_points = points_before
-        deliverable: list[AwardOrderItem] = []
-        for item in order.items:
-            if item.status == ITEM_SENT:
-                continue
-            if remaining_points is not None and remaining_points < item.points_cost:
-                item.status = ITEM_FAILED
-                item.error = "The service account does not have enough Steam points"
-                item.attempted_at = now
-                continue
-            deliverable.append(item)
-            if remaining_points is not None:
-                remaining_points -= item.points_cost
-
-        calls, failed = _run_delivery_pool(
-            account, order.target_steam_id, deliverable, now
-        )
-        logger.info(
-            "Award delivery order %s: %d items, %d AddReaction calls, %d failed",
-            order.id,
-            len(deliverable),
-            calls,
-            failed,
-        )
-
-        pending_ids = {
-            item.reactionid for item in order.items if item.status == ITEM_PENDING
-        }
-        if pending_ids:
-            obtained_after, confirm_error = _confirm_reactions(
-                account, order.target_steam_id, pending_ids
-            )
-            obtained_after |= obtained
-        else:
-            obtained_after = obtained
-            confirm_error = None
-
-        award_service.update_target_reactions_cache(
-            order.target_steam_id, obtained_after
-        )
-
-        # 本次新送出的奖励点数；乐观扣减放在阶段 3 订单事务提交之后执行，避免提前提交业务 Session。
-        newly_sent_points = sum(
-            item.points_cost
-            for item in deliverable
-            if item.reactionid in obtained_after
-        )
-        estimated_points_after = (
-            max(points_before - newly_sent_points, 0)
-            if points_before is not None
-            else None
-        )
-
-        # 阶段 3：锁内原子落库最终交付结果。
-        with _locks.acquire(f"order:{order.id}"):
-            for item in order.items:
-                if item.reactionid in obtained_after:
-                    item.status = ITEM_SENT
-                    item.error = None
-                    item.sent_at = item.sent_at or now
-                elif item.status == ITEM_PENDING:
+                if remaining_points is not None and remaining_points < item.points_cost:
                     item.status = ITEM_FAILED
-                    item.error = (
-                        confirm_error
-                        or "Steam did not confirm the community award was delivered"
-                    )[:500]
+                    item.error = "The service account does not have enough Steam points"
+                    item.attempted_at = now
+                    continue
+                deliverable.append(item)
+                if remaining_points is not None:
+                    remaining_points -= item.points_cost
 
-            if estimated_points_after is not None:
-                order.points_after = estimated_points_after
-            elif order.points_before is not None:
-                spent = sum(
-                    item.points_cost
-                    for item in order.items
-                    if item.status == ITEM_SENT
-                )
-                order.points_after = max(order.points_before - spent, 0)
+            calls, failed = _run_delivery_pool(
+                account,
+                order.target_steam_id,
+                deliverable,
+                now,
+                lease_lost=heartbeat.lease_lost,
+            )
+            logger.info(
+                "Award delivery order %s: %d items, %d AddReaction calls, %d failed",
+                order.id,
+                len(deliverable),
+                calls,
+                failed,
+            )
 
-            sent_count = sum(1 for item in order.items if item.status == ITEM_SENT)
-            item_count = len(order.items)
-            done_at = utc_now()
-            order.updated_at = done_at
-            order.expires_at = None
-            if item_count and sent_count == item_count:
-                order.status = DELIVERED
-                order.delivered_at = done_at
-                order.error = None
-            elif sent_count:
-                order.status = PARTIALLY_DELIVERED
-                order.error = (
-                    f"{item_count - sent_count} of {item_count} community awards could not "
-                    f"be delivered (up to {_delivery_attempt_limit()} attempts each); "
-                    "retry to resend or refund them"
+            pending_ids = {
+                item.reactionid for item in order.items if item.status == ITEM_PENDING
+            }
+            if pending_ids:
+                obtained_after, confirm_error = _confirm_reactions(
+                    account, order.target_steam_id, pending_ids
                 )
+                obtained_after |= obtained
             else:
-                order.status = FAILED
-                order.error = (
-                    f"All {item_count} community awards failed after up to "
-                    f"{_delivery_attempt_limit()} attempts; retry to resend or refund them"
+                obtained_after = obtained
+                confirm_error = None
+
+            award_service.update_target_reactions_cache(
+                order.target_steam_id, obtained_after
+            )
+
+            # 本次新送出的奖励点数；乐观扣减放在阶段 3 订单事务提交之后执行，避免提前提交业务 Session。
+            newly_sent_points = sum(
+                item.points_cost
+                for item in deliverable
+                if item.reactionid in obtained_after
+            )
+            estimated_points_after = (
+                max(points_before - newly_sent_points, 0)
+                if points_before is not None
+                else None
+            )
+
+            # 阶段 3：校验独占租约令牌后锁内原子落库最终交付结果。
+            lease_preserved = False
+            with _locks.acquire(f"order:{order.id}"):
+                for item in order.items:
+                    if item.reactionid in obtained_after:
+                        item.status = ITEM_SENT
+                        item.error = None
+                        item.sent_at = item.sent_at or now
+                    elif item.status == ITEM_PENDING:
+                        item.status = ITEM_FAILED
+                        item.error = (
+                            confirm_error
+                            or "Steam did not confirm the community award was delivered"
+                        )[:500]
+
+                final_points_after = estimated_points_after
+                if final_points_after is None and order.points_before is not None:
+                    spent = sum(
+                        item.points_cost
+                        for item in order.items
+                        if item.status == ITEM_SENT
+                    )
+                    final_points_after = max(order.points_before - spent, 0)
+
+                sent_count = sum(1 for item in order.items if item.status == ITEM_SENT)
+                item_count = len(order.items)
+                done_at = utc_now()
+                if item_count and sent_count == item_count:
+                    final_status = DELIVERED
+                    final_delivered_at = done_at
+                    final_error = None
+                elif sent_count:
+                    final_status = PARTIALLY_DELIVERED
+                    final_delivered_at = order.delivered_at
+                    final_error = (
+                        f"{item_count - sent_count} of {item_count} community awards could not "
+                        f"be delivered (up to {_delivery_attempt_limit()} attempts each); "
+                        "retry to resend or refund them"
+                    )
+                else:
+                    final_status = FAILED
+                    final_delivered_at = order.delivered_at
+                    final_error = (
+                        f"All {item_count} community awards failed after up to "
+                        f"{_delivery_attempt_limit()} attempts; retry to resend or refund them"
+                    )
+
+                lease_preserved = _write_back_with_lease(
+                    db,
+                    order.id,
+                    lease_token,
+                    {
+                        "status": final_status,
+                        "delivery_lease_token": None,
+                        "points_after": final_points_after,
+                        "delivered_at": final_delivered_at,
+                        "expires_at": None,
+                        "error": final_error,
+                        "updated_at": done_at,
+                    },
                 )
+                if not lease_preserved:
+                    db.rollback()
+                    db.refresh(order)
+                    logger.warning(
+                        "Award delivery finished for order %s but lease was lost "
+                        "(current status=%s); refusing to overwrite state",
+                        order.id,
+                        order.status,
+                    )
+                else:
+                    db.commit()
+                    db.refresh(order)
+                    _publish_delivery_event(order, error=(order.error or "")[:200] or None)
 
-            db.commit()
-            db.refresh(order)
-            _publish_delivery_event(order, error=(order.error or "")[:200] or None)
-
-        # 订单事务已原子提交：使用独立短会话乐观扣减本地缓存点数并标脏，交由后台 30 秒窗口回源对账。
-        award_service.optimistic_deduct_points(
-            account.steam_id,
-            newly_sent_points,
-            reason="award_order_delivered",
-        )
-        app_cache.invalidate(tags=("award_showcase",))
-        return order
+            if lease_preserved:
+                # 订单事务已原子提交：使用独立短会话乐观扣减本地缓存点数并标脏，交由后台 30 秒窗口回源对账。
+                award_service.optimistic_deduct_points(
+                    account.steam_id,
+                    newly_sent_points,
+                    reason="award_order_delivered",
+                )
+                app_cache.invalidate(tags=("award_showcase",))
+            return order
     except Exception as exc:  # noqa: BLE001 - 兜底防止订单永久滞留 delivering
         logger.exception("Award delivery crashed for order %s", order.id)
         with _locks.acquire(f"order:{order.id}"):
             db.rollback()
             db.refresh(order)
-            if order.status == DELIVERING:
-                order.status = _derive_fallback_delivery_status(order)
-                _set_error(
-                    order,
-                    f"Community award delivery failed unexpectedly ({type(exc).__name__})",
-                    utc_now(),
-                )
-                db.commit()
-                db.refresh(order)
-                _publish_delivery_event(order, error=(order.error or "")[:200] or None)
+            if (
+                order.status == DELIVERING
+                and order.delivery_lease_token == lease_token
+            ):
+                fallback_status = _derive_fallback_delivery_status(order)
+                if _write_back_with_lease(
+                    db,
+                    order.id,
+                    lease_token,
+                    {
+                        "status": fallback_status,
+                        "delivery_lease_token": None,
+                        "error": f"Community award delivery failed unexpectedly ({type(exc).__name__})"[:500],
+                        "updated_at": utc_now(),
+                    },
+                ):
+                    db.commit()
+                    db.refresh(order)
+                    _publish_delivery_event(order, error=(order.error or "")[:200] or None)
         raise
 
 
 def mark_paid(
-    db: Session, order: AwardOrder, payment_reference: str | None
+    db: Session,
+    order: AwardOrder,
+    payment_reference: str | None,
+    *,
+    paid_at: datetime | None = None,
+    deliver: bool = True,
 ) -> AwardOrder:
+    db.refresh(order)
     if order.status == DELIVERED:
         return order
+    if order.status in (REFUNDED, REFUNDING):
+        raise SteamServiceError(
+            "Order has already been refunded", status_code=409, code="order_refunded"
+        )
     if order.status == CANCELLED:
-        raise SteamServiceError("Order is not awaiting payment", status_code=409)
+        raise SteamServiceError(
+            "Order is not awaiting payment", status_code=409, code="order_cancelled"
+        )
 
     with _locks.acquire(f"order:{order.id}"):
         db.refresh(order)
         if order.status == PENDING_PAYMENT:
             now = utc_now()
-            if order.expires_at is not None and ensure_utc(order.expires_at) <= now:
-                order.status = CANCELLED
-                order.expires_at = None
-                order.updated_at = now
-                _set_error(order, "Order has expired", now)
-                db.commit()
-                raise SteamServiceError(
-                    "Order has expired", status_code=409, code="order_expired"
+            effective_paid_at = ensure_utc(paid_at) if paid_at is not None else now
+            grace = timedelta(seconds=config.ALIPAY_LATE_PAYMENT_GRACE_SECONDS)
+            if (
+                order.expires_at is not None
+                and effective_paid_at > ensure_utc(order.expires_at) + grace
+            ):
+                expired = db.execute(
+                    update(AwardOrder)
+                    .where(
+                        AwardOrder.id == order.id,
+                        AwardOrder.status == PENDING_PAYMENT,
+                    )
+                    .values(
+                        status=CANCELLED,
+                        expires_at=None,
+                        updated_at=now,
+                        error="Order has expired",
+                    )
+                    .execution_options(synchronize_session=False)
                 )
-            order.status = PAID
-            order.paid_at = now
-            order.expires_at = None
-            order.updated_at = now
-            order.payment_reference = (
-                payment_reference[:128] if payment_reference else None
-            )
-            order.error = None
-            db.commit()
-            db.refresh(order)
-            award_service.mark_points_dirty(
-                order.provider_steam_id, "award_order_paid", db=db
-            )
-            _publish_order_event(order, events.AWARD_ORDER_PAID)
+                if expired.rowcount == 1:
+                    db.commit()
+                    db.refresh(order)
+                    raise SteamServiceError(
+                        "Order has expired", status_code=409, code="order_expired"
+                    )
+                db.rollback()
+                db.refresh(order)
+                if order.status == DELIVERED:
+                    return order
+                if order.status in (REFUNDED, REFUNDING):
+                    raise SteamServiceError(
+                        "Order has already been refunded",
+                        status_code=409,
+                        code="order_refunded",
+                    )
+                if order.status == CANCELLED:
+                    raise SteamServiceError(
+                        "Order has expired", status_code=409, code="order_expired"
+                    )
+            else:
+                clean_ref = payment_reference[:128] if payment_reference else None
+                claimed = db.execute(
+                    update(AwardOrder)
+                    .where(
+                        AwardOrder.id == order.id,
+                        AwardOrder.status == PENDING_PAYMENT,
+                    )
+                    .values(
+                        status=PAID,
+                        paid_at=effective_paid_at,
+                        expires_at=None,
+                        updated_at=now,
+                        payment_reference=clean_ref,
+                        error=None,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+                if claimed.rowcount != 1:
+                    db.rollback()
+                    db.refresh(order)
+                    if order.status == DELIVERED:
+                        return order
+                    if order.status in (REFUNDED, REFUNDING):
+                        raise SteamServiceError(
+                            "Order has already been refunded",
+                            status_code=409,
+                            code="order_refunded",
+                        )
+                    if order.status == CANCELLED:
+                        raise SteamServiceError(
+                            "Order is not awaiting payment",
+                            status_code=409,
+                            code="order_cancelled",
+                        )
+                else:
+                    db.commit()
+                    db.refresh(order)
+                    award_service.mark_points_dirty(
+                        order.provider_steam_id, "award_order_paid", db=db
+                    )
+                    _publish_order_event(order, events.AWARD_ORDER_PAID)
 
+    if not deliver:
+        return order
     if not is_delivery_enabled():
         return record_delivery_disabled(db, order)
 
@@ -1428,19 +1740,44 @@ def reconcile_order(db: Session, order: AwardOrder) -> AwardOrder:
 
         sent_count = sum(1 for item in order.items if item.status == ITEM_SENT)
         item_count = len(order.items)
-        order.updated_at = now
-        order.expires_at = None
         if item_count and sent_count == item_count:
-            order.status = DELIVERED
-            order.delivered_at = now
-            order.error = None
+            next_status = DELIVERED
+            next_delivered_at = now
+            next_error = None
         else:
-            order.status = PARTIALLY_DELIVERED
-            order.error = (
+            next_status = PARTIALLY_DELIVERED
+            next_delivered_at = order.delivered_at
+            next_error = (
                 f"{item_count - sent_count} of {item_count} community awards could not "
                 f"be delivered (up to {_delivery_attempt_limit()} attempts each); "
                 "retry to resend or refund them"
             )
+
+        # 条件 UPDATE 落库对账状态，绝不覆盖并发退款写入的 refunding/refunded 或 delivering。
+        updated = db.execute(
+            update(AwardOrder)
+            .where(
+                AwardOrder.id == order.id,
+                AwardOrder.status.in_((PARTIALLY_DELIVERED, FAILED)),
+            )
+            .values(
+                status=next_status,
+                delivered_at=next_delivered_at,
+                expires_at=None,
+                error=next_error,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            db.rollback()
+            db.refresh(order)
+            logger.warning(
+                "Award order %s reconcile skipped writeback because status changed concurrently to %s",
+                order.id,
+                order.status,
+            )
+            return order
         db.commit()
         db.refresh(order)
         _publish_delivery_event(order, error=(order.error or "")[:200] or None)
@@ -1512,9 +1849,34 @@ def retry_delivery(db: Session, user_id: int, order_id: int) -> AwardOrder:
                 "Order is not in a deliverable state", status_code=409
             )
         if _async_delivery_enabled():
-            order.status = PAID
-            order.error = None
-            order.updated_at = now
+            stale_before = now - timedelta(seconds=STEAM_AWARD_DELIVERY_STALE_SECONDS)
+            # 条件 UPDATE 切回 paid，绝不覆盖并发退款写入的 refunding / refunded 或在途 delivering。
+            reset = db.execute(
+                update(AwardOrder)
+                .where(
+                    AwardOrder.id == order.id,
+                    or_(
+                        AwardOrder.status.in_((PAID, PARTIALLY_DELIVERED, FAILED)),
+                        and_(
+                            AwardOrder.status == DELIVERING,
+                            AwardOrder.updated_at <= stale_before,
+                        ),
+                    ),
+                )
+                .values(
+                    status=PAID,
+                    delivery_lease_token=None,
+                    error=None,
+                    updated_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if reset.rowcount != 1:
+                db.rollback()
+                db.refresh(order)
+                raise SteamServiceError(
+                    "Order is not in a deliverable state", status_code=409
+                )
             db.commit()
             db.refresh(order)
             dispatch_delivery(order, reason="manual_retry")
@@ -1564,14 +1926,26 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> AwardOrder:
         raise SteamServiceError("Order is not awaiting payment", status_code=409)
 
     with _locks.acquire(f"order:{order.id}"):
-        db.refresh(order)
-        if order.status != PENDING_PAYMENT:
-            raise SteamServiceError("Order is not awaiting payment", status_code=409)
         now = utc_now()
-        order.status = CANCELLED
-        order.expires_at = None
-        order.updated_at = now
-        order.error = None
+        cancelled = db.execute(
+            update(AwardOrder)
+            .where(
+                AwardOrder.id == order.id,
+                AwardOrder.user_id == user_id,
+                AwardOrder.status == PENDING_PAYMENT,
+            )
+            .values(
+                status=CANCELLED,
+                expires_at=None,
+                updated_at=now,
+                error=None,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if cancelled.rowcount != 1:
+            db.rollback()
+            db.refresh(order)
+            raise SteamServiceError("Order is not awaiting payment", status_code=409)
         db.commit()
         db.refresh(order)
         award_service.mark_points_dirty(
@@ -1579,69 +1953,117 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> AwardOrder:
         )
         app_cache.invalidate(tags=("award_showcase",))
         _publish_order_event(order, events.AWARD_ORDER_CANCELLED)
+        payment_lifecycle.close_alipay_trade_best_effort(
+            "award", order, reason="user_cancel"
+        )
         return order
 
 
 def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
     """解绑 Steam 时取消该用户尚未支付的社区奖励订单，立即释放占用的服务账号点数。"""
 
-    with _locks.acquire(f"user:{user_id}"):
-        pending = list(
-            db.scalars(
-                select(AwardOrder).where(
+    pending = list(
+        db.scalars(
+            select(AwardOrder).where(
+                AwardOrder.user_id == user_id,
+                AwardOrder.status == PENDING_PAYMENT,
+            )
+        ).all()
+    )
+    if not pending:
+        return 0
+
+    now = utc_now()
+    actually_cancelled: list[AwardOrder] = []
+    for order in pending:
+        with _locks.acquire(f"order:{order.id}"):
+            res = db.execute(
+                update(AwardOrder)
+                .where(
+                    AwardOrder.id == order.id,
                     AwardOrder.user_id == user_id,
                     AwardOrder.status == PENDING_PAYMENT,
                 )
-            ).all()
-        )
-        if not pending:
-            return 0
-        now = utc_now()
-        for order in pending:
-            order.status = CANCELLED
-            order.expires_at = None
-            order.updated_at = now
-            _set_error(order, "Steam account was unbound", now)
-        db.commit()
-        for pid in {o.provider_steam_id for o in pending if o.provider_steam_id}:
-            award_service.mark_points_dirty(pid, "award_order_unbound", db=db)
-        app_cache.invalidate(tags=("award_showcase",))
-        for order in pending:
-            _publish_order_event(
-                order, events.AWARD_ORDER_CANCELLED, reason="steam_unbound"
+                .values(
+                    status=CANCELLED,
+                    expires_at=None,
+                    updated_at=now,
+                    error="Steam account was unbound",
+                )
+                .execution_options(synchronize_session=False)
             )
-        return len(pending)
+            if res.rowcount == 1:
+                db.commit()
+                db.refresh(order)
+                actually_cancelled.append(order)
+            else:
+                db.rollback()
+
+    if not actually_cancelled:
+        return 0
+    for pid in {o.provider_steam_id for o in actually_cancelled if o.provider_steam_id}:
+        award_service.mark_points_dirty(pid, "award_order_unbound", db=db)
+    app_cache.invalidate(tags=("award_showcase",))
+    for order in actually_cancelled:
+        _publish_order_event(
+            order, events.AWARD_ORDER_CANCELLED, reason="steam_unbound"
+        )
+        payment_lifecycle.close_alipay_trade_best_effort(
+            "award", order, reason="steam_unbound"
+        )
+    return len(actually_cancelled)
 
 
 def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
-    """取消超时未支付订单并释放点数占用。"""
+    """取消超时未支付订单并释放点数占用（统一订单级锁 + 条件 UPDATE 防覆盖已支付订单）。"""
 
-    lock_key = f"user:{user_id}" if user_id is not None else "award:expire_all"
-    with _locks.acquire(lock_key):
-        now = utc_now()
-        statement = select(AwardOrder).where(AwardOrder.status == PENDING_PAYMENT)
-        if user_id is not None:
-            statement = statement.where(AwardOrder.user_id == user_id)
+    now = utc_now()
+    statement = select(AwardOrder).where(AwardOrder.status == PENDING_PAYMENT)
+    if user_id is not None:
+        statement = statement.where(AwardOrder.user_id == user_id)
 
-        expired = [
-            order
-            for order in db.scalars(statement).all()
-            if order.expires_at is None or ensure_utc(order.expires_at) <= now
-        ]
-        if not expired:
-            return 0
+    candidates = [
+        order
+        for order in db.scalars(statement).all()
+        if order.expires_at is None or ensure_utc(order.expires_at) <= now
+    ]
+    if not candidates:
+        return 0
 
-        for order in expired:
-            order.status = CANCELLED
-            order.expires_at = None
-            order.updated_at = now
-            _set_error(order, "Order has expired", now)
-        db.commit()
-        for pid in {o.provider_steam_id for o in expired if o.provider_steam_id}:
-            award_service.mark_points_dirty(pid, "award_order_expired", db=db)
-        app_cache.invalidate(tags=("award_showcase",))
-        for order in expired:
-            _publish_order_event(
-                order, events.AWARD_ORDER_CANCELLED, reason="expired"
+    actually_expired: list[AwardOrder] = []
+    for order in candidates:
+        with _locks.acquire(f"order:{order.id}"):
+            res = db.execute(
+                update(AwardOrder)
+                .where(
+                    AwardOrder.id == order.id,
+                    AwardOrder.status == PENDING_PAYMENT,
+                )
+                .values(
+                    status=CANCELLED,
+                    expires_at=None,
+                    updated_at=now,
+                    error="Order has expired",
+                )
+                .execution_options(synchronize_session=False)
             )
-        return len(expired)
+            if res.rowcount == 1:
+                db.commit()
+                db.refresh(order)
+                actually_expired.append(order)
+            else:
+                db.rollback()
+
+    if not actually_expired:
+        return 0
+    for pid in {o.provider_steam_id for o in actually_expired if o.provider_steam_id}:
+        award_service.mark_points_dirty(pid, "award_order_expired", db=db)
+    app_cache.invalidate(tags=("award_showcase",))
+    for order in actually_expired:
+        _publish_order_event(
+            order, events.AWARD_ORDER_CANCELLED, reason="expired"
+        )
+        payment_lifecycle.close_alipay_trade_best_effort(
+            "award", order, reason="expired"
+        )
+    return len(actually_expired)

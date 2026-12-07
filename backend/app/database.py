@@ -1,12 +1,16 @@
 from collections.abc import Generator
 import logging
+import os
+from pathlib import Path
 
 from sqlalchemy import create_engine, event
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import DATABASE_URL
 
 logger = logging.getLogger(__name__)
+_sqlite_process_lock_handle = None
 
 _connect_args = {"check_same_thread": False} if DATABASE_URL.startswith("sqlite") else {}
 engine = create_engine(
@@ -69,6 +73,10 @@ def ensure_schema_updates() -> None:
                 "bundle_id": "INTEGER",
                 "target_app_id": "INTEGER",
                 "option_name": "VARCHAR(512)",
+                "refund_reference": "VARCHAR(128)",
+                "refunded_cents": "INTEGER",
+                "refunded_at": "DATETIME",
+                "refund_reason": "VARCHAR(256)",
             }
             for name, ddl in additions.items():
                 if name not in columns:
@@ -97,23 +105,26 @@ def ensure_schema_updates() -> None:
             logger.warning("Unable to create the active game purchase index: %s", exc)
 
 
-    # 补齐 award_orders 高频查询的复合索引（与 models.py 声明一致），并清理历史 free_mode 列。
+    # 补齐 award_orders 新增列与高频查询复合索引（与 models.py 声明一致）。
     try:
         with engine.begin() as connection:
-            pricing_cols = {
-                row[1]
-                for row in connection.exec_driver_sql("PRAGMA table_info(award_pricing)")
-            }
-            if "free_mode" in pricing_cols:
-                connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
-
             order_cols = {
                 row[1]
                 for row in connection.exec_driver_sql("PRAGMA table_info(award_orders)")
             }
-            if "free_mode" in order_cols:
-                connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
             if order_cols:
+                award_additions = {
+                    "delivery_lease_token": "VARCHAR(64)",
+                    "refund_reference": "VARCHAR(128)",
+                    "refunded_cents": "INTEGER",
+                    "refunded_at": "DATETIME",
+                    "refund_reason": "VARCHAR(256)",
+                }
+                for name, ddl in award_additions.items():
+                    if name not in order_cols:
+                        connection.exec_driver_sql(
+                            f"ALTER TABLE award_orders ADD COLUMN {name} {ddl}"
+                        )
                 connection.exec_driver_sql(
                     "CREATE INDEX IF NOT EXISTS ix_award_orders_provider_status "
                     "ON award_orders (provider_steam_id, status)"
@@ -130,8 +141,36 @@ def ensure_schema_updates() -> None:
                     "CREATE INDEX IF NOT EXISTS ix_award_orders_status_expires "
                     "ON award_orders (status, expires_at)"
                 )
+                try:
+                    connection.exec_driver_sql(
+                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_award_orders_user_pending "
+                        "ON award_orders (user_id) WHERE status = 'pending_payment'"
+                    )
+                except Exception as idx_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Unable to create uq_award_orders_user_pending index: %s",
+                        idx_exc,
+                    )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to migrate award_pricing/award_orders schema: %s", exc)
+        logger.warning("Unable to migrate award_orders columns/indexes: %s", exc)
+
+    # 独立清理历史遗留 free_mode 列，避免旧版 SQLite 不支持 DROP COLUMN 时连带跳过上述新增列迁移。
+    try:
+        with engine.begin() as connection:
+            pricing_cols = {
+                row[1]
+                for row in connection.exec_driver_sql("PRAGMA table_info(award_pricing)")
+            }
+            if "free_mode" in pricing_cols:
+                connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
+            order_cols = {
+                row[1]
+                for row in connection.exec_driver_sql("PRAGMA table_info(award_orders)")
+            }
+            if "free_mode" in order_cols:
+                connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unable to drop legacy free_mode column: %s", exc)
 
 
     # 补齐 users 表新增邮箱绑定列与唯一索引（兼容存量老用户 email 为 NULL）。
@@ -172,8 +211,105 @@ def ensure_schema_updates() -> None:
                     "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_dirty_at "
                     "ON cache_snapshots (dirty_at)"
                 )
+            has_refund_tasks = bool(
+                connection.exec_driver_sql("PRAGMA table_info(refund_tasks)").fetchall()
+            )
+            if has_refund_tasks:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_refund_tasks_status_next_retry "
+                    "ON refund_tasks (status, next_retry_at)"
+                )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to ensure cache_snapshots indexes: %s", exc)
+        logger.warning("Unable to ensure cache_snapshots/refund_tasks indexes: %s", exc)
+
+
+def begin_immediate(db: Session) -> None:
+    """在 SQLite 上升级为 BEGIN IMMEDIATE 事务，跨进程串行化读写临界区（防超卖与丢失更新）。
+
+    在非 SQLite 引擎上为空操作（应由行锁/隔离级别保证）。
+    """
+
+    bind = db.get_bind()
+    if bind is None or bind.dialect.name != "sqlite":
+        return
+    if db.in_transaction():
+        db.commit()
+    connection = db.connection()
+    # SQLAlchemy pysqlite 默认会在首次 DML 时隐式开启事务；
+    # 若底层 DBAPI 尚未处于事务中，显式执行 BEGIN IMMEDIATE 获取写锁。
+    raw = connection.connection
+    if not getattr(raw, "in_transaction", False):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+
+
+def acquire_sqlite_single_process_lock() -> None:
+    """SQLite 部署下强制单进程 API 护栏，阻止多 worker 并发破坏进程内锁与预扣假设。"""
+
+    global _sqlite_process_lock_handle
+    if not DATABASE_URL.startswith("sqlite"):
+        return
+
+    for env_key in ("WEB_CONCURRENCY", "UVICORN_WORKERS"):
+        raw = os.getenv(env_key, "").strip()
+        if raw.isdigit() and int(raw) > 1:
+            raise RuntimeError(
+                f"SQLite deployment does not support {env_key}={raw}; "
+                "use a single worker process or migrate DATABASE_URL to PostgreSQL."
+            )
+
+    url = make_url(DATABASE_URL)
+    db_path = url.database
+    if not db_path or db_path == ":memory:":
+        return
+
+    lock_path = Path(f"{db_path}.api.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    handle = lock_path.open("a+b")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            if handle.tell() == 0 and lock_path.stat().st_size == 0:
+                handle.write(b"0")
+                handle.flush()
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise RuntimeError(
+            f"Another SteamNest API process already holds SQLite lock {lock_path}; "
+            "SQLite deployment requires a single API worker process."
+        ) from exc
+    _sqlite_process_lock_handle = handle
+
+
+def release_sqlite_single_process_lock() -> None:
+    """应用退出时释放 SQLite 单进程文件锁。"""
+
+    global _sqlite_process_lock_handle
+    handle = _sqlite_process_lock_handle
+    _sqlite_process_lock_handle = None
+    if handle is None:
+        return
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        handle.close()
 
 
 def get_db() -> Generator[Session, None, None]:

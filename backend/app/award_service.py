@@ -12,11 +12,13 @@ Steam 没有公开的社区奖励 API，本模块封装 ``ILoyaltyRewardsService
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 from html import unescape
 import json
 import logging
 import re
 import threading
+import time
 
 from app import config, service_accounts, steam_service
 from app.config import (
@@ -59,6 +61,10 @@ def _localized_text(value: object) -> str | None:
             if isinstance(text, str) and text.strip():
                 return text.strip()
     return None
+
+
+def _now_timestamp() -> int:
+    return int(datetime.now(tz=timezone.utc).timestamp())
 
 
 # --- webapi token 获取与刷新（权威缓存归口于 service_accounts.store_webapi_token） ---

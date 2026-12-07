@@ -182,8 +182,20 @@ class DeliverySwitchTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 409)
                 self.assertEqual(ctx.exception.code, "award_delivery_disabled")
 
-            # 重新开启开关后，该笔已支付未交货的订单会重新被识别为未完成订单。
-            with patch.object(config, "STEAM_AWARD_DELIVERY_ENABLED", True):
+            # 沙箱模式下即使打开交付开关，默认仍受安全护栏阻止真实交付。
+            with (
+                patch.object(config, "STEAM_AWARD_DELIVERY_ENABLED", True),
+                patch.object(config, "ALIPAY_IS_SANDBOX", True),
+                patch.object(config, "STEAM_ALLOW_SANDBOX_REAL_DELIVERY", False),
+            ):
+                if award_orders.alipay_service.is_alipay_enabled():
+                    self.assertFalse(award_orders.is_delivery_enabled())
+
+            # 切换至非沙箱并开启交付开关后，该笔已支付未交货订单重新被识别为未完成订单。
+            with (
+                patch.object(config, "STEAM_AWARD_DELIVERY_ENABLED", True),
+                patch.object(config, "ALIPAY_IS_SANDBOX", False),
+            ):
                 self.assertTrue(award_orders._has_incomplete_order(db, user.id))
 
 

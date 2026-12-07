@@ -23,6 +23,7 @@ from app.domain_types import (
     FriendRequestStatus,
     GameOrderStatus,
     GamePurchaseStatus,
+    RefundTaskStatus,
 )
 
 
@@ -269,7 +270,7 @@ class GameOrder(Base):
     reservation_released_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
-    # pending_payment / paid / gifted / cancelled
+    # pending_payment / paid / gifted / cancelled / refunding / refunded
     status: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
@@ -297,6 +298,13 @@ class GameOrder(Base):
     )
     purchase_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # 退款流水：支付宝 out_request_no、实际已退金额（分）、退款时间与原因。
+    refund_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    refunded_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    refunded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    refund_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     # 未支付订单的余额预扣截止时间；支付或取消后清空。
@@ -390,6 +398,13 @@ class AwardOrder(Base):
             "status",
         ),
         Index("ix_award_orders_status_expires", "status", "expires_at"),
+        Index(
+            "uq_award_orders_user_pending",
+            "user_id",
+            unique=True,
+            sqlite_where=text("status = 'pending_payment'"),
+            postgresql_where=text("status = 'pending_payment'"),
+        ),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
@@ -409,16 +424,24 @@ class AwardOrder(Base):
     list_price_cents: Mapped[int] = mapped_column(Integer, nullable=False)
     price_formatted: Mapped[str | None] = mapped_column(String(32), nullable=True)
     required_points: Mapped[int] = mapped_column(Integer, nullable=False)
-    # pending_payment / paid / delivering / delivered / partially_delivered / failed / cancelled
+    # pending_payment / paid / delivering / delivered / partially_delivered / failed / cancelled / refunding / refunded
     status: Mapped[str] = mapped_column(
         String(24),
         nullable=False,
         default=AwardOrderStatus.PENDING_PAYMENT.value,
         index=True,
     )
+    # 交付期间的独占租约令牌，防止超时抢占或并发写回导致重复发放/旧结果覆盖。
+    delivery_lease_token: Mapped[str | None] = mapped_column(String(64), nullable=True)
     points_before: Mapped[int | None] = mapped_column(Integer, nullable=True)
     points_after: Mapped[int | None] = mapped_column(Integer, nullable=True)
     payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    refund_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    refunded_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    refunded_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    refund_reason: Mapped[str | None] = mapped_column(String(256), nullable=True)
     error: Mapped[str | None] = mapped_column(String(512), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -550,3 +573,40 @@ class CacheSnapshot(Base):
         DateTime(timezone=True), nullable=True
     )
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class RefundTask(Base):
+    """持久化异步退款与失败重试任务表，防止网络抖动或晚到付款造成资金滞留。"""
+
+    __tablename__ = "refund_tasks"
+    __table_args__ = (
+        UniqueConstraint("order_type", "order_id", name="uq_refund_tasks_order"),
+        Index("ix_refund_tasks_status_next_retry", "status", "next_retry_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    order_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    order_id: Mapped[int] = mapped_column(Integer, nullable=False)
+    out_trade_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    out_request_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    payment_reference: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    amount_cents: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(256), nullable=False)
+    force: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    # pending / succeeded / exhausted
+    status: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default=RefundTaskStatus.PENDING.value,
+    )
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    max_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=10)
+    last_error: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    next_retry_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    completed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )

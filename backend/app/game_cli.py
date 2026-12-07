@@ -6,6 +6,7 @@
 
     python -m app.game_cli list-paid
     python -m app.game_cli retry <order_id>
+    python -m app.game_cli refund <order_id> [--reason ...] [--offline] [--force]
     python -m app.game_cli clear-unconfirmed <order_id>
     python -m app.game_cli reset-purchase <order_id>
 
@@ -14,16 +15,22 @@
 """
 
 import argparse
+import getpass
+import logging
 import sys
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 
+from app import payment_lifecycle
 from app.database import Base, SessionLocal, engine, ensure_schema_updates
 from app.domain_types import GameOrderStatus, GamePurchaseStatus
+from app.framework.contracts import AppError
 from app.game_orders import deliver_order
 from app.models import GameOrder
 from app.security import utc_now
 from app.steam_service import SteamServiceError
+
+logger = logging.getLogger(__name__)
 
 
 def _prepare_database() -> None:
@@ -88,87 +95,199 @@ def retry(order_id: int) -> int:
     return 0
 
 
+def _current_operator() -> str:
+    try:
+        return getpass.getuser() or "unknown"
+    except Exception:  # noqa: BLE001
+        return "unknown"
+
+
 def _reset_order_purchase_state(
     order_id: int,
     *,
+    command_name: str,
     allowed_purchase_statuses: tuple[GamePurchaseStatus, ...],
     ineligible_message_prefix: str,
+    reason: str | None = None,
 ) -> int:
+    allowed_values = tuple(item.value for item in allowed_purchase_statuses)
+    operator = _current_operator()
+    clean_reason = (reason or "Manually reset after operator verification").strip()
+    audit_note = f"{clean_reason} (by={operator}, cmd={command_name})"[:500]
+
     with SessionLocal() as db:
         order = db.get(GameOrder, order_id)
         if order is None:
             print(f"Order {order_id} does not exist.", file=sys.stderr)
             return 1
-        if (
-            order.status != GameOrderStatus.PAID
-            or order.purchase_status not in allowed_purchase_statuses
-        ):
+        previous_purchase = order.purchase_status
+        previous_status = order.status
+
+        # 原子条件 UPDATE：绝不覆盖并发进入 purchasing / purchased / refunding 的订单，杜绝重复扣款。
+        updated = db.execute(
+            update(GameOrder)
+            .where(
+                GameOrder.id == order_id,
+                GameOrder.status == GameOrderStatus.PAID.value,
+                GameOrder.purchase_status.in_(allowed_values),
+            )
+            .values(
+                purchase_status=GamePurchaseStatus.FAILED.value,
+                purchase_attempts=0,
+                purchase_error=audit_note,
+                updated_at=utc_now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if updated.rowcount != 1:
+            db.rollback()
+            db.refresh(order)
             print(
                 f"Order {order_id} {ineligible_message_prefix} "
                 f"(status={order.status}, purchase={order.purchase_status}).",
                 file=sys.stderr,
             )
             return 1
-        order.purchase_status = GamePurchaseStatus.FAILED.value
-        order.purchase_attempts = 0
-        order.purchase_error = "Manually reset after operator verification"
-        order.updated_at = utc_now()
         db.commit()
+    logger.warning(
+        "CLI audit: command=%s order_id=%s operator=%s prev_status=%s prev_purchase=%s reason=%s",
+        command_name,
+        order_id,
+        operator,
+        previous_status,
+        previous_purchase,
+        clean_reason,
+    )
     print(f"Order {order_id} is reset to retryable (purchase=failed).")
     return 0
 
 
-def clear_unconfirmed(order_id: int) -> int:
+def clear_unconfirmed(
+    order_id: int,
+    *,
+    confirm_not_charged: bool = False,
+    reason: str | None = None,
+) -> int:
     """人工核对扣款后，把 unconfirmed 订单放回可重试状态。
 
+    必须显式传 ``confirm_not_charged=True``（CLI ``--confirm-not-charged``），
     仅在运维确认「Steam 没有扣款」后使用；若确认已扣款，应等待礼物副本出现后
     直接使用 retry，而不是清除状态。
     """
 
+    if not confirm_not_charged:
+        print(
+            "Refusing to clear unconfirmed purchase without --confirm-not-charged "
+            "after operator verification that Steam did not charge.",
+            file=sys.stderr,
+        )
+        return 1
+
     return _reset_order_purchase_state(
         order_id,
+        command_name="clear-unconfirmed",
         allowed_purchase_statuses=(GamePurchaseStatus.UNCONFIRMED,),
         ineligible_message_prefix="is not an unconfirmed paid order",
+        reason=reason or "Operator confirmed Steam did not charge",
     )
 
 
-def reset_purchase(order_id: int) -> int:
-    """人工核对后重置 purchased / unconfirmed / failed 订单，允许重新自动购买。
+def reset_purchase(order_id: int, *, reason: str | None = None) -> int:
+    """重置 failed / dry_run 订单的自动购买重试计数。
 
-    仅在确认 Steam 没有扣款、或礼物副本确实不存在时使用；若已经扣款，
-    应等待副本出现后直接 retry，避免重复扣款。
+    严禁重置 ``purchased`` 或 ``purchasing`` 订单以防重复扣款；
+    ``unconfirmed`` 订单必须经人工核对后使用 ``clear-unconfirmed --confirm-not-charged``。
     """
 
     return _reset_order_purchase_state(
         order_id,
+        command_name="reset-purchase",
         allowed_purchase_statuses=(
-            GamePurchaseStatus.PURCHASED,
-            GamePurchaseStatus.UNCONFIRMED,
             GamePurchaseStatus.FAILED,
+            GamePurchaseStatus.DRY_RUN,
         ),
-        ineligible_message_prefix="cannot be reset",
+        ineligible_message_prefix="cannot be reset (only failed/dry_run paid orders are eligible)",
+        reason=reason,
     )
+
+
+def refund(
+    order_id: int,
+    *,
+    reason: str | None = None,
+    offline: bool = False,
+    force: bool = False,
+) -> int:
+    """对未送出的已支付订单发起支付宝原路退款或线下人工退款记账，并释放余额预扣。"""
+
+    with SessionLocal() as db:
+        order = db.get(GameOrder, order_id)
+        if order is None:
+            print(f"Order {order_id} does not exist.", file=sys.stderr)
+            return 1
+        try:
+            outcome = payment_lifecycle.refund_order(
+                db,
+                "game",
+                order,
+                reason=reason,
+                offline=offline,
+                force=force,
+            )
+        except AppError as exc:
+            print(f"Refund failed: {exc.detail}", file=sys.stderr)
+            return 1
+
+    print(
+        f"Order {order_id} is now {outcome.order_status} "
+        f"(cents={outcome.refunded_cents}, ref={outcome.refund_reference}, "
+        f"alipay={outcome.alipay_refunded})."
+    )
+    return 0
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m app.game_cli",
-        description="Inspect paid game orders and retry gift delivery.",
+        description="Inspect paid game orders, retry gift delivery, or refund failed orders.",
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("list-paid", help="List paid orders waiting for purchase")
     retry_parser = subparsers.add_parser("retry", help="Retry delivery for one order")
     retry_parser.add_argument("order_id", type=int)
+    refund_parser = subparsers.add_parser(
+        "refund",
+        help="Refund an undelivered paid order via Alipay (or mark offline refund) and release reservation",
+    )
+    refund_parser.add_argument("order_id", type=int)
+    refund_parser.add_argument("--reason", default=None, help="Refund reason recorded on order")
+    refund_parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Mark refunded locally after manual refund in Alipay portal (skip Alipay API call)",
+    )
+    refund_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Bypass purchase_status guard after operator verified Steam wallet was not charged",
+    )
     clear_parser = subparsers.add_parser(
         "clear-unconfirmed",
         help="Reset an unconfirmed purchase after the operator verified Steam did not charge",
     )
     clear_parser.add_argument("order_id", type=int)
+    clear_parser.add_argument(
+        "--confirm-not-charged",
+        action="store_true",
+        help="Required acknowledgment that Steam wallet was verified not charged",
+    )
+    clear_parser.add_argument("--reason", default=None, help="Audit reason for clearing unconfirmed state")
     reset_parser = subparsers.add_parser(
         "reset-purchase",
-        help="Reset purchased/unconfirmed/failed purchase state after manual verification",
+        help="Reset failed/dry_run purchase retry counter (never resets purchased/purchasing)",
     )
     reset_parser.add_argument("order_id", type=int)
+    reset_parser.add_argument("--reason", default=None, help="Audit reason for resetting purchase attempts")
     return parser
 
 
@@ -180,10 +299,21 @@ def main(argv: list[str] | None = None) -> int:
         return list_paid()
     if args.command == "retry":
         return retry(args.order_id)
+    if args.command == "refund":
+        return refund(
+            args.order_id,
+            reason=args.reason,
+            offline=args.offline,
+            force=args.force,
+        )
     if args.command == "clear-unconfirmed":
-        return clear_unconfirmed(args.order_id)
+        return clear_unconfirmed(
+            args.order_id,
+            confirm_not_charged=bool(args.confirm_not_charged),
+            reason=args.reason,
+        )
     if args.command == "reset-purchase":
-        return reset_purchase(args.order_id)
+        return reset_purchase(args.order_id, reason=args.reason)
     return 1
 
 
