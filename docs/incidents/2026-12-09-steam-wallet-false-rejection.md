@@ -5,11 +5,19 @@
 | 事故编号 | INC-2026-12-09-01 |
 | 发生日期 | 2026-12-09（Asia/Shanghai） |
 | 严重级别 | S2：支付后履约环节财务正确性缺陷，产生真实资金损失 |
-| 当前状态 | 已止血（无待处理订单会继续扣款），代码未修复，订单待对账 |
+| 当前状态 | 代码缺陷已修复（commit `d269f3b`，151/151 测试通过）；订单 12/13 人工对账与多送礼物退款仍待完成 |
 | 影响系统 | `SteamNest` 后端：Steam 自动购买 / 直接送礼物流、支付宝支付成功后的后台履约 |
 | 涉及版本 | 后端 HEAD `ad6d804`（2026-12-08，接入支付宝支付并加固支付与交付生命周期） |
 | 发现方式 | 用户反馈「Steam 拒绝钱包扣款」，排查订单与 Steam 钱包流水后确认 |
 | 报告依据 | `app.db` 订单记录、Steam 服务账号购买历史与钱包余额、后端运行日志、只读接口重放 |
+
+> **修复状态（2026-12-09，commit `d269f3b`）**：P1-1 ~ P1-7 的代码层修复已落地——
+> finalize 结果改为「Steam 账户账单权威核验」，`success=2` / 结果不明一律转
+> `unconfirmed` 并停止自动重试；非幂等 POST 禁止底层透明重发；`transid` 在 finalize
+> 前落库；默认 `MAX_ATTEMPTS` 降为 1；已有 `purchase_reference` 的订单不再自动扣款。
+> 回归见 `backend/tests/test_modern_cart_checkout.py`（含 INC-2026-12-09-01 场景）。
+> **仍需人工完成**：订单 12/13 对账与状态修正、多送礼物退款（P0-2 / P0-3）；P2 告警与
+> 每日购买历史对账仅部分落地。
 
 ---
 
@@ -108,7 +116,7 @@
 - 订单置 `purchase_status=failed`、记录 `purchase_error`；
 - `retry_paid_orders_once()`（`app/game_orders.py:1763` 起）把 `failed` 列为可重试状态；
 - 后台每 `STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS`（默认 60 秒）重跑 `deliver_order`，直到
-  `purchase_attempts >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS`（默认 3）。
+  `purchase_attempts >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS`（当时默认 3，现已改为 1）。
 
 于是「已扣款 + 已送礼」的每次尝试都被当作失败并重试，形成重复扣款。
 
@@ -186,8 +194,7 @@ sessionid=<服务账号 checkout sessionid>&transid=392538996820904413
    对多送的 2 份 Lunarium 与 1 份 酒鬼女神的酒诡，按 Steam 退款政策申请退款/退回钱包。
 2. **订单对账**：确认实际扣款金额、交易号与礼物归属后，将订单 12、13 的 `purchase_status` 修正为
    `purchased`（或在退款完成后标记退款），避免后台继续按失败订单处理。
-3. **在修复上线前暂停真实交付**：至少把 `STEAM_GAME_DELIVERY_ENABLED` 置回 `false`，或把
-   `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS=1` 且设置单笔金额上限。
+3. **真单演练预算**：修复已上线，但真单测试仍建议设置 `STEAM_GAME_AUTO_PURCHASE_MAX_CENTS` 与日限额，并保持 `MAX_ATTEMPTS=1`。
 
 ---
 
@@ -203,6 +210,8 @@ sessionid=<服务账号 checkout sessionid>&transid=392538996820904413
 
 ### P1（代码修复）
 
+> 以下 P1-1 ~ P1-7 已在 commit `d269f3b` 完成，并由 `test_modern_cart_checkout.py` 回归覆盖。
+
 | # | 措施 | 代码位置 / 验收 |
 | --- | --- | --- |
 | P1-1 | 将 `success=2`（尤其 `purchaseresultdetail=0`）建模为「已完成/待核对」，不得归为拒绝 | `steam_service.py` `_success_flag` / `_classify_checkout_error`；对已完成 `transid` 的重放测试不得再产生 `purchase_finalize_failed` |
@@ -211,7 +220,7 @@ sessionid=<服务账号 checkout sessionid>&transid=392538996820904413
 | P1-4 | 禁止对非幂等 POST 做透明重试：为 `finalizetransaction`、`inittransaction`、`AddItemsToCart` 增加 `idempotent=False`，连接异常直接抛「可能已提交」 | `http_client.py` 不再自动重发上述请求；新增测试覆盖 stale keep-alive 场景 |
 | P1-5 | 修复 `gettransactionstatus` 的 403，并把它作为 finalize 异常后的权威核验通道 | 使用服务账号会话可稳定返回交易状态与 `purchaseresultdetail` |
 | P1-6 | 重试前置幂等检查：同一订单已有 `transid` / 已有对应 Steam 购买记录时禁止再次购买 | `deliver_order` 在领取 `purchasing` 前校验；重复请求返回 409 |
-| P1-7 | 修复前把默认 `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS` 临时降为 1 | 配置与文档一致 |
+| P1-7 | 默认 `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS` 降为 1（已落地） | 配置与文档一致 |
 
 ### P2（流程与可观测性）
 
@@ -229,15 +238,16 @@ sessionid=<服务账号 checkout sessionid>&transid=392538996820904413
 
 ### 8.1 关键代码引用
 
-| 文件 | 行 | 作用 |
+| 文件 | 位置 | 作用 |
 | --- | --- | --- |
-| `backend/app/steam_service.py` | 1894–1900 | `_success_flag()` 只接受 1 |
-| `backend/app/steam_service.py` | 1947–1958 | `_purchase_detail()` 兜底文案 |
-| `backend/app/steam_service.py` | 1961–2002 | `_classify_checkout_error()` 错误分类 |
-| `backend/app/steam_service.py` | 2654–2698 | finalize 双入口与「被拒绝」判定 |
-| `backend/app/framework/http_client.py` | 332–354 | 复用连接上的透明重试 |
-| `backend/app/game_orders.py` | 540–760 | 扣款权领取、失败落库、尝试次数 |
-| `backend/app/game_orders.py` | 1763 起 | `retry_paid_orders_once()` 将 `failed` 纳入重试 |
+| `backend/app/steam_service.py` | `purchase_gift_copy()`（约 2705–3355） | 现代购物车结账与 finalize 结果判定 |
+| `backend/app/steam_service.py` | finalize 后分支 A–D（约 3114–3340） | 以 Steam 账户账单为权威；歧义一律 `unconfirmed` |
+| `backend/app/steam_service.py` | `lookup_transaction_in_account_history()` | 按 `transid` 查账户购买历史 |
+| `backend/app/framework/http_client.py` | `_DEFAULT_IDEMPOTENT_METHODS` 与连接复用分支 | 非幂等 POST 禁止透明重发 |
+| `backend/app/game_orders.py` | `_auto_purchase_gift()`（约 526–964） | 扣款权领取、失败落库、尝试次数与 `transid` 落库 |
+| `backend/app/game_orders.py` | `retry_paid_orders_once()`（约 1900 起） | 有 `purchase_reference` 的订单不再自动扣款 |
+| `backend/app/config.py` | `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS` | 默认值 1 |
+| `backend/tests/test_modern_cart_checkout.py` | INC-2026-12-09-01 场景 | success=2 / 超时 / 账单核验回归 |
 
 ### 8.2 订单快照（事故后）
 

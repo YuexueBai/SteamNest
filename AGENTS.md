@@ -1,0 +1,44 @@
+# SteamNest — Agent Guide
+
+## Layout
+
+- `backend/app/`: FastAPI. `routers/` = HTTP, `framework/` = shared infrastructure, `tests/` = unittest.
+- `frontend/`: admin console static pages only; the user SPA lives in the separate `SteamNestFrontEnd` repo.
+- `deploy/`: JD Cloud scripts and configs; root `docker-compose.yml` is the full local stack.
+
+## Commands
+
+- Tests: `.venv/Scripts/python.exe -m unittest discover -s backend/tests -p "test_*.py"`
+- Local run: `cd backend && uvicorn app.main:app --reload` (auto-loads the repo-root `.env`)
+- Full stack: `docker compose up -d --build`; health: `curl localhost:8080/health`
+- Release / hot update / rollback: follow `docs/jdcloud-release-runbook.md` only.
+
+## Invariants (non-obvious; do not regress)
+
+- SQLite deployments are single-process; startup rejects `WEB_CONCURRENCY` / `UVICORN_WORKERS` > 1.
+- `backend/app/config.py` is the SSOT for env names and defaults; root `.env` is auto-loaded locally.
+- Steam sessions need a domain-scoped `CookieJar`; flat `Cookie` headers break `jwt/refresh` and loop on 302.
+- `steamcommunity.com` may require `STEAM_HTTP_PROXY`; store / checkout / api / Alipay stay direct.
+- `finalizetransaction` is non-idempotent: any unknown result means "verify against the Steam account
+  billing history first"; never auto-retry a charge. Default `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS=1`.
+- An order with a persisted `transid` / `purchase_reference` must never auto-purchase again.
+- Sandbox Alipay + real delivery is refused at startup unless `STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true`.
+- Order, refund and delivery transitions use conditional `UPDATE ... WHERE status=...` plus `rowcount`;
+  do not reintroduce check-then-write.
+- Persist idempotent keys before external money calls (`transid`, `out_request_no`); refund/fulfillment
+  must stay mutually exclusive through `refunding` / lease tokens.
+- Secrets: `.env`, `backend/config/ServiceAccount.json`, `.env.jdcloud.local` — never commit or log them.
+
+## Verification
+
+- Any change: run the unittest command above (current suite: 151 tests).
+- Schema change: `ensure_schema_updates()` in `backend/app/database.py`; prefer Alembic for column changes.
+- API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.
+
+## Documentation & comment hygiene
+
+- Code over prose: if a rule can be enforced by ruff / vulture / tests, enforce it there instead of markdown.
+- Comments explain **why** — business edge case, external API quirk, concurrency or money invariant — never **what**.
+- Completed plans and archived research are deleted, not kept; git history is the archive.
+- Update architecture docs only for a verified code or CI change; delete stale statements immediately.
+- Keep this file under 100 lines. Prefer links to `docs/` and `design/` over duplicating their content.
