@@ -68,7 +68,7 @@ from app.steam_service import (
 logger = logging.getLogger(__name__)
 
 # 下单时「读余额 → 算预扣 → 写订单」必须串行，避免同一服务账号的余额被并发订单重复占用。
-# SQLite 单进程部署下足够；换 PostgreSQL 后应改为行锁或 SERIALIZABLE 事务。
+# 进程内用此锁串行化，SQLite 跨进程由 BEGIN IMMEDIATE 兜底；换 PostgreSQL 后应改为行锁或 SERIALIZABLE 事务。
 _order_creation_lock = threading.Lock()
 
 # 自动扣款同一时间只允许一个订单；同一账号两次扣款之间还要满足最小间隔。

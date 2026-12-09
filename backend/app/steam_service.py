@@ -1839,7 +1839,7 @@ def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
 #   3. POST checkout.steampowered.com/checkout/inittransaction  初始化钱包直发礼物交易
 #   4. GET  checkout.steampowered.com/checkout/getfinalprice/   复核最终实扣金额与可支付状态
 #   5. POST checkout.steampowered.com/checkout/finalizetransaction  完成钱包扣款并直接送出礼物
-#   6. GET  checkout.steampowered.com/checkout/gettransactionstatus/ 权威校验交易状态
+#   6. GET  store.steampowered.com/account/history/  以账户账单为权威核验交易状态（交易状态接口仅兜底）
 # 调用方必须把提交后无法确认的失败视为「未完成」，保留订单与预扣，绝不自动重复扣款。
 
 _ACCOUNT_CART_BASE = f"{STEAM_WEB_API_BASE}/IAccountCartService"

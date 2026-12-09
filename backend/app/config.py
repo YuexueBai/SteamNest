@@ -100,7 +100,7 @@ STEAM_QUOTE_BLOCKED_CACHE_TTL_SECONDS = float(
 )
 # 未支付订单的余额预扣保留时间；超时后释放预扣余额。
 STEAM_ORDER_HOLD_SECONDS = float(os.getenv("STEAM_ORDER_HOLD_SECONDS", "900"))
-# 支付模式：alipay（支付宝扫码支付，支持沙箱与正式环境）/ callback（外部支付回调）。
+# 支付模式：alipay（官方电脑/手机网站支付，支持沙箱与正式环境）/ callback（外部支付回调）。
 STEAM_PAYMENT_MODE = os.getenv("STEAM_PAYMENT_MODE", "alipay").strip().lower()
 STEAM_PAYMENT_CALLBACK_SECRET = os.getenv("STEAM_PAYMENT_CALLBACK_SECRET", "").strip()
 # 游戏实收折扣系数（相对服务账号 Steam 下单价的比例，例如 0.81 表示八一折，最多保留 4 位小数）。
