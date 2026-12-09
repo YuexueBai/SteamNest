@@ -83,8 +83,8 @@ def _ensure_indexes(connection, statements: tuple[str, ...]) -> None:
         connection.exec_driver_sql(statement)
 
 
-def _ensure_game_orders_schema() -> None:
-    with engine.begin() as connection:
+def _ensure_game_orders_schema(bind=None) -> None:
+    with (bind or engine).begin() as connection:
         columns = _table_columns(connection, "game_orders")
         if not columns:
             return
@@ -129,10 +129,10 @@ def _ensure_game_orders_schema() -> None:
         )
 
 
-def _ensure_game_orders_active_purchase_index() -> None:
+def _ensure_game_orders_active_purchase_index(bind=None) -> None:
     # 同一服务账号只允许一个 purchasing 订单；历史数据若有重复，索引创建失败但
     # 业务层的原子 UPDATE 仍然生效，因此这里只记录完整异常栈，不阻塞启动。
-    with engine.begin() as connection:
+    with (bind or engine).begin() as connection:
         if not _table_columns(connection, "game_orders"):
             return
         connection.exec_driver_sql(
@@ -141,9 +141,9 @@ def _ensure_game_orders_active_purchase_index() -> None:
         )
 
 
-def _ensure_award_orders_columns() -> None:
+def _ensure_award_orders_columns(bind=None) -> None:
     # 补齐 award_orders 新增列（与 models.py 声明一致）；列缺失会导致 ORM 查询失败。
-    with engine.begin() as connection:
+    with (bind or engine).begin() as connection:
         order_cols = _table_columns(connection, "award_orders")
         if not order_cols:
             return
@@ -161,8 +161,8 @@ def _ensure_award_orders_columns() -> None:
         )
 
 
-def _ensure_award_orders_indexes() -> None:
-    with engine.begin() as connection:
+def _ensure_award_orders_indexes(bind=None) -> None:
+    with (bind or engine).begin() as connection:
         order_cols = _table_columns(connection, "award_orders")
         if not order_cols:
             return
@@ -183,9 +183,9 @@ def _ensure_award_orders_indexes() -> None:
         )
 
 
-def _drop_legacy_award_columns() -> None:
+def _drop_legacy_award_columns(bind=None) -> None:
     # 独立清理历史遗留 free_mode 列，避免旧版 SQLite 不支持 DROP COLUMN 时连带跳过新增列迁移。
-    with engine.begin() as connection:
+    with (bind or engine).begin() as connection:
         pricing_cols = _table_columns(connection, "award_pricing")
         if "free_mode" in pricing_cols:
             connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
@@ -194,9 +194,9 @@ def _drop_legacy_award_columns() -> None:
             connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
 
 
-def _ensure_users_columns() -> None:
+def _ensure_users_columns(bind=None) -> None:
     # 补齐 users 表新增邮箱绑定列（兼容存量老用户 email 为 NULL）；列缺失会导致 ORM 查询失败。
-    with engine.begin() as connection:
+    with (bind or engine).begin() as connection:
         user_columns = _table_columns(connection, "users")
         if not user_columns:
             return
@@ -211,8 +211,8 @@ def _ensure_users_columns() -> None:
         )
 
 
-def _ensure_users_indexes() -> None:
-    with engine.begin() as connection:
+def _ensure_users_indexes(bind=None) -> None:
+    with (bind or engine).begin() as connection:
         if not _table_columns(connection, "users"):
             return
         _ensure_indexes(
@@ -224,9 +224,9 @@ def _ensure_users_indexes() -> None:
         )
 
 
-def _ensure_cache_and_payment_indexes() -> None:
+def _ensure_cache_and_payment_indexes(bind=None) -> None:
     # 确保 L3 缓存快照与支付相关表索引齐全（兼容存量 SQLite 数据库）。
-    with engine.begin() as connection:
+    with (bind or engine).begin() as connection:
         if _table_columns(connection, "cache_snapshots"):
             _ensure_indexes(
                 connection,
@@ -257,7 +257,13 @@ def _ensure_cache_and_payment_indexes() -> None:
             )
 
 
-def ensure_schema_updates() -> None:
+ALEMBIC_BASELINE_REVISION = "0001_baseline"
+
+
+def ensure_schema_updates(
+    bind=None,
+    database_url: str | None = None,
+) -> None:
     """为已存在的 SQLite 数据库补齐新增列。
 
     ``Base.metadata.create_all`` 只建新表，不会给已有表加列；本地联调库因此需要
@@ -265,20 +271,83 @@ def ensure_schema_updates() -> None:
     关键列迁移失败会抛出 ``SchemaMigrationError`` 阻止启动；索引/遗留列清理失败只记录异常栈。
     """
 
-    if not DATABASE_URL.startswith("sqlite"):
+    url = database_url or DATABASE_URL
+    if not url.startswith("sqlite"):
         return
 
-    _run_critical_step("game_orders columns/indexes", _ensure_game_orders_schema)
+    _run_critical_step(
+        "game_orders columns/indexes",
+        lambda: _ensure_game_orders_schema(bind),
+    )
     _run_best_effort_step(
         "game_orders active-purchase unique index",
-        _ensure_game_orders_active_purchase_index,
+        lambda: _ensure_game_orders_active_purchase_index(bind),
     )
-    _run_critical_step("award_orders columns", _ensure_award_orders_columns)
-    _run_best_effort_step("award_orders indexes", _ensure_award_orders_indexes)
-    _run_best_effort_step("legacy free_mode columns", _drop_legacy_award_columns)
-    _run_critical_step("users columns", _ensure_users_columns)
-    _run_best_effort_step("users unique email index", _ensure_users_indexes)
-    _run_best_effort_step("cache/payment indexes", _ensure_cache_and_payment_indexes)
+    _run_critical_step(
+        "award_orders columns",
+        lambda: _ensure_award_orders_columns(bind),
+    )
+    _run_best_effort_step(
+        "award_orders indexes",
+        lambda: _ensure_award_orders_indexes(bind),
+    )
+    _run_best_effort_step(
+        "legacy free_mode columns",
+        lambda: _drop_legacy_award_columns(bind),
+    )
+    _run_critical_step(
+        "users columns",
+        lambda: _ensure_users_columns(bind),
+    )
+    _run_best_effort_step(
+        "users unique email index",
+        lambda: _ensure_users_indexes(bind),
+    )
+    _run_best_effort_step(
+        "cache/payment indexes",
+        lambda: _ensure_cache_and_payment_indexes(bind),
+    )
+
+
+def _alembic_config(database_url: str):
+    from alembic.config import Config
+
+    backend_dir = Path(__file__).resolve().parents[1]
+    config = Config(str(backend_dir / "alembic.ini"))
+    config.set_main_option("script_location", str(backend_dir / "migrations"))
+    config.set_main_option("sqlalchemy.url", database_url.replace("%", "%%"))
+    return config
+
+
+def upgrade_database_schema(
+    bind=None,
+    database_url: str | None = None,
+) -> None:
+    """建表/补列后接入 Alembic：已有库 stamp 到 baseline，再统一 upgrade head。
+
+    - 新库：``create_all`` + 补列后 stamp baseline（baseline 也可由 CLI 在空库上建全部表）；
+    - 旧库：先补列/索引，再 stamp baseline，避免 baseline 的 CREATE TABLE 撞已有表；
+    - 后续迁移只需新增 revision，启动时自动执行。
+    """
+
+    from alembic import command
+    from alembic.runtime.migration import MigrationContext
+
+    target_engine = bind or engine
+    url = database_url or DATABASE_URL
+
+    Base.metadata.create_all(bind=target_engine)
+    ensure_schema_updates(bind=target_engine, database_url=url)
+
+    config = _alembic_config(url)
+    with target_engine.begin() as connection:
+        config.attributes["connection"] = connection
+        current_revision = MigrationContext.configure(connection).get_current_revision()
+        if current_revision is None:
+            # create_all + ensure_schema_updates 已把库带到当前 schema；只登记版本，不重放 baseline。
+            command.stamp(config, ALEMBIC_BASELINE_REVISION)
+        command.upgrade(config, "head")
+
 
 def begin_immediate(db: Session) -> None:
     """在 SQLite 上升级为 BEGIN IMMEDIATE 事务，跨进程串行化读写临界区（防超卖与丢失更新）。

@@ -11,6 +11,8 @@
 - Tests: `.venv/Scripts/python.exe -m unittest discover -s backend/tests -p "test_*.py"`
 - Local run: `cd backend && uvicorn app.main:app --reload` (auto-loads the repo-root `.env`)
 - Full stack: `docker compose up -d --build`; health: `curl localhost:8080/health`
+- Migrations: `cd backend && python -m alembic upgrade head`; new revision:
+  `python -m alembic revision --autogenerate -m "..."`.
 - Release / hot update / rollback: follow `docs/jdcloud-release-runbook.md` only.
 
 ## Invariants (non-obvious; do not regress)
@@ -31,6 +33,8 @@
 - Persist idempotent keys before external money calls (`transid`, `out_request_no`); refund/fulfillment
   must stay mutually exclusive through `refunding` / lease tokens.
 - Secrets: `.env`, `backend/config/ServiceAccount.json`, `.env.jdcloud.local` — never commit or log them.
+- Alembic baseline is `0001_baseline`; existing DBs without `alembic_version` are stamped, never replay the
+  baseline. New schema changes require a reviewed migration revision, not edits to `ensure_schema_updates()`.
 
 ## Verification
 
@@ -38,7 +42,9 @@
 - Static gates: `python -m ruff check backend/app` and
   `python -m vulture backend/app --min-confidence 80` (high-confidence dead code only;
   config in `pyproject.toml`, CI in `.github/workflows/ci.yml`).
-- Schema change: extend `ensure_schema_updates()` in `backend/app/database.py`; the project does not use Alembic yet.
+- Schema change: edit `backend/app/models.py`, then `cd backend && python -m alembic revision --autogenerate -m "..."`;
+  review the generated file (SQLite batch mode, partial indexes, defaults) and test `upgrade head` on a temp DB.
+  Startup applies `upgrade_database_schema()` automatically.
 - API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.
 
 ## Documentation & comment hygiene

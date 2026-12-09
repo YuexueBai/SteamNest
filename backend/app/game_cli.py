@@ -22,7 +22,7 @@ import sys
 from sqlalchemy import select, update
 
 from app import payment_lifecycle
-from app.database import Base, SessionLocal, engine, ensure_schema_updates
+from app.database import SessionLocal, upgrade_database_schema
 from app.domain_types import GameOrderStatus, GamePurchaseStatus
 from app.framework.contracts import AppError
 from app.game_orders import deliver_order
@@ -34,8 +34,7 @@ logger = logging.getLogger(__name__)
 
 
 def _prepare_database() -> None:
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_updates()
+    upgrade_database_schema()
 
 
 def list_paid() -> int:

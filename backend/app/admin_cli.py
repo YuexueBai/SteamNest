@@ -17,7 +17,7 @@ import sys
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import select
 
-from app.database import Base, SessionLocal, engine
+from app.database import SessionLocal, upgrade_database_schema
 from app.features import ensure_feature_defaults
 from app.models import AdminUser  # noqa: F401 - 注册 admin_users / admin_tokens
 from app.schemas import Password, Username
@@ -54,7 +54,7 @@ def _prompt_password() -> str | None:
 
 
 def _prepare_database() -> None:
-    Base.metadata.create_all(bind=engine)
+    upgrade_database_schema()
     # 管理后台依赖的开关默认值；补齐缺失 key，不覆盖已有值。
     with SessionLocal() as db:
         ensure_feature_defaults(db)

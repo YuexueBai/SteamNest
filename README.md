@@ -48,6 +48,33 @@ curl http://localhost:8080/health
 3. **交货开关**：本地调试保持 `STEAM_GAME_DELIVERY_ENABLED=false`、`STEAM_AWARD_DELIVERY_ENABLED=false`（付款入账但跳过真实扣款/发货）；正式上线改为 `true`。沙箱支付 + 真实交付会在启动时被拒绝，除非显式设 `STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true`。
 4. **管理员**：`cd backend && python -m app.admin_cli create-admin <username>`（密码交互输入；仅本地可创建，无 HTTP 注册入口）。
 
+## 数据库迁移（Alembic）
+
+启动时 `database.upgrade_database_schema()` 会：
+
+1. `Base.metadata.create_all()` 创建缺失的表；
+2. 执行历史 SQLite 补列/索引（`ensure_schema_updates()`）；
+3. 若库中没有 `alembic_version`，把现有库 `stamp` 到 `0001_baseline`；
+4. 执行 `alembic upgrade head`。
+
+因此新库、旧库和已引入 Alembic 的库都能直接启动；已有库不会被 baseline 重复建表。迁移脚本位于 `backend/migrations/`。
+
+```bash
+cd backend
+python -m alembic current                 # 查看当前 revision
+python -m alembic upgrade head            # 手动升级
+python -m alembic revision --autogenerate -m "add xxx column"
+python -m alembic -x db_url=sqlite:///tmp.db upgrade head   # 临时库验证
+```
+
+新增数据库变更的流程：
+
+1. 修改 `backend/app/models.py`；
+2. 运行 `alembic revision --autogenerate -m "..."`；
+3. **人工检查生成的 revision**：SQLite 使用 batch 模式，确认部分索引、默认值、数据迁移语句正确；
+4. 在临时库执行 `upgrade head` 与全量测试；
+5. 提交 migration 文件。启动时会自动执行。
+
 ## 核心流程
 
 ### Steam 绑定与好友请求

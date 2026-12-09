@@ -21,12 +21,10 @@ from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
     payment_lifecycle,
 )
 from app.database import (
-    Base,
     SessionLocal,
     acquire_sqlite_single_process_lock,
-    engine,
-    ensure_schema_updates,
     release_sqlite_single_process_lock,
+    upgrade_database_schema,
 )
 from app.framework.contracts import register_exception_handlers
 from app.framework.http_client import http_gateway
@@ -53,9 +51,8 @@ async def lifespan(_app: FastAPI):
         release_sqlite_single_process_lock()
         raise
 
-    # 首次启动自动建表；已有 SQLite 库通过 ensure_schema_updates 补齐增量列与索引。
-    Base.metadata.create_all(bind=engine)
-    ensure_schema_updates()
+    # 建表/补列后由 Alembic 登记版本并执行后续迁移（新库 stamp baseline）。
+    upgrade_database_schema()
 
     # 初始化社区奖励默认定价与付费功能开关（仅补齐缺失键，不覆盖后台修改）。
     db = SessionLocal()

@@ -57,9 +57,11 @@ New-Item -ItemType Directory -Path "$stageDir\repo\deploy" -Force | Out-Null
 New-Item -ItemType Directory -Path "$stageDir\web" -Force | Out-Null
 
 try {
-    # 后端源码：仅复制 Dockerfile、requirements.txt、app/、config_sample/
+    # 后端源码：复制 Dockerfile、requirements、Alembic 配置/迁移、app/、config_sample/
     Copy-Item (Join-Path $BackendRepo 'backend\Dockerfile') "$stageDir\repo\backend\"
     Copy-Item (Join-Path $BackendRepo 'backend\requirements.txt') "$stageDir\repo\backend\"
+    Copy-Item (Join-Path $BackendRepo 'backend\alembic.ini') "$stageDir\repo\backend\"
+    Copy-Item (Join-Path $BackendRepo 'backend\migrations') "$stageDir\repo\backend\migrations" -Recurse
     Copy-Item (Join-Path $BackendRepo 'backend\app') "$stageDir\repo\backend\app" -Recurse
     if (Test-Path (Join-Path $BackendRepo 'backend\config_sample')) {
         Copy-Item (Join-Path $BackendRepo 'backend\config_sample') "$stageDir\repo\backend\config_sample" -Recurse
