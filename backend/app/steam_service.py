@@ -1159,6 +1159,7 @@ def fetch_store_page_options(app_id: int) -> dict:
         },
     }
 
+
 def fetch_store_entity_options(entity_type: str, entity_id: int) -> dict:
     """按解析后的实体类型（app / package / bundle）返回商店可购项目录。"""
 

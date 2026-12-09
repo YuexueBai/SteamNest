@@ -974,6 +974,7 @@ def create_order(
     assert order is not None
     return order
 
+
 def _async_delivery_enabled() -> bool:
     from app.config import STEAM_AWARD_ASYNC_DELIVERY
 

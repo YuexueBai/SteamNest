@@ -200,6 +200,22 @@ class AlipayServiceTests(unittest.TestCase):
         self.assertIn("/payments/alipay/notify", paths)
         self.assertIn("/admin/orders/{order_type}/{order_id}/refund", paths)
 
+        sync_op = paths["/payments/alipay/orders/{order_type}/{order_id}/sync"]["post"]
+        self.assertIn(
+            "sync_alipay_order",
+            sync_op.get("operationId", ""),
+            "sync 路由必须绑定到 sync_alipay_order，不能被相邻 helper 抢走",
+        )
+        self.assertEqual(
+            {"order_type", "order_id"},
+            {param["name"] for param in sync_op.get("parameters", [])},
+            "sync 路由必须保留 order_type / order_id 路径参数",
+        )
+        self.assertTrue(
+            sync_op.get("security"),
+            "sync 路由必须要求用户鉴权",
+        )
+
     def test_build_page_pay_and_wap_pay_signatures_and_forms(self) -> None:
         expires = datetime.now(timezone.utc) + timedelta(minutes=15)
         page_res = self.client.build_page_pay(

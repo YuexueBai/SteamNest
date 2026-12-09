@@ -546,10 +546,6 @@ def create_alipay_checkout(
     )
 
 
-@router.post(
-    "/alipay/orders/{order_type}/{order_id}/sync",
-    response_model=AlipaySyncOut,
-)
 def _delivery_enabled_for(order_type: OrderType) -> bool:
     return (
         game_orders.is_delivery_enabled()
@@ -799,6 +795,10 @@ def _sync_paid_query(
     )
 
 
+@router.post(
+    "/alipay/orders/{order_type}/{order_id}/sync",
+    response_model=AlipaySyncOut,
+)
 def sync_alipay_order(
     order_type: Literal["game", "award"],
     order_id: int,
