@@ -17,7 +17,7 @@ import logging
 import os
 from pathlib import Path
 import threading
-from typing import Any, Callable
+from typing import Any
 
 from app.framework.http_client import HttpTransportError, http_gateway
 

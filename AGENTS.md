@@ -33,7 +33,9 @@
 
 ## Verification
 
-- Any change: run the unittest command above (current suite: 151 tests).
+- Any change: run the unittest command above (current suite: 156 tests, includes docs contract).
+- Static gates: `python -m ruff check backend/app` and `python -m vulture backend/app --min-confidence 80`
+  (config in `pyproject.toml`; CI in `.github/workflows/ci.yml`).
 - Schema change: extend `ensure_schema_updates()` in `backend/app/database.py`; the project does not use Alembic yet.
 - API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.
 

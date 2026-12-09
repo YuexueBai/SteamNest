@@ -24,7 +24,6 @@ import app.award_service as award_service
 import app.avatar_store as avatar_store
 import app.payment_lifecycle as payment_lifecycle
 import app.service_accounts as service_accounts
-import app.steam_service as steam_service
 from app import config, events
 from app.config import (
     STEAM_AWARD_DELIVERY_CONCURRENCY,

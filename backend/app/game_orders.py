@@ -15,7 +15,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -40,8 +40,6 @@ from app.config import (
     STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS,
     STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS,
     STEAM_ORDER_HOLD_SECONDS,
-    STEAM_STORE_COUNTRY,
-    STEAM_STORE_LANGUAGE,
 )
 from app.database import SessionLocal, begin_immediate
 from app.domain_types import (
