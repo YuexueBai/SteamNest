@@ -903,40 +903,23 @@ def _mark_refund_task_succeeded(
     )
 
 
-def refund_order(
-    db: Session,
+@dataclass(frozen=True)
+class _OnlineRefundResult:
+    alipay_refunded: bool
+    actual_refunded_cents: int
+
+
+def _compute_refund_breakdown(
     order_type: OrderType,
     order: GameOrder | AwardOrder,
     *,
-    reason: str | None = None,
-    offline: bool = False,
-    force: bool = False,
-    payment_reference: str | None = None,
-    allow_resume_refunding: bool = False,
-    refund_amount_cents: int | None = None,
-    operator: str | None = None,
-    voucher: str | None = None,
-) -> RefundOutcome:
-    """对已支付订单执行原路退款（或线下人工退款记账），并释放预扣资源。
+    order_price_cents: int,
+    refund_amount_cents: int | None,
+    force: bool,
+    explicit_reason: str,
+) -> RefundBreakdown:
+    """按订单类型与交付状态计算可退金额；部分交付默认只退未送达部分。"""
 
-    - ``offline=False``（默认）：先原子进入 ``refunding``，再调用支付宝 ``alipay.trade.refund``；
-      若 ``fund_change=N`` 则调用 ``alipay.trade.fastpay.refund.query`` 复核确认；
-      严格核对支付宝返回的 ``out_trade_no`` / ``trade_no`` 与实退金额等于请求金额，不符则转 ``manual_review`` 绝不误标全额退款；
-      外部调用失败或未确认时保留 ``refunding`` 并写入 ``refund_tasks`` 供后台指数退避重试。
-    - ``offline=True``：用于已在支付宝商户后台人工退款后的本地状态闭环与预扣余额释放；
-      必须存在付款凭证（``paid_at`` 或 ``payment_reference``），并持久化记录操作员、凭证与审计流水。
-    - 社区奖励 ``partially_delivered`` 订单默认仅退未送达项对应金额；若需全额退款须显式传 ``force=True`` 并提供原因。
-    """
-
-    db.refresh(order)
-    order_price_cents = int(order.price_cents or 0)
-    explicit_reason = (reason or "").strip()
-    clean_reason = (explicit_reason or _DEFAULT_ADMIN_REFUND_REASON)[:256]
-    clean_voucher = (voucher or "").strip()[:120] or None
-    clean_operator = (operator or "").strip()[:64] or None
-
-    # 计算退款金额与构成（社区奖励部分交付默认只退未送达部分，防保留已发奖励又获全额退款）。
-    breakdown: RefundBreakdown
     if order_type == "award":
         assert isinstance(order, AwardOrder)
         base_bd = compute_award_refundable_breakdown(order)
@@ -992,7 +975,7 @@ def refund_order(
                 amount_cents = int(refund_amount_cents)
             else:
                 amount_cents = order_price_cents
-        breakdown = RefundBreakdown(
+        return RefundBreakdown(
             order_price_cents=order_price_cents,
             requested_refund_cents=amount_cents,
             is_partial=(0 < amount_cents < order_price_cents),
@@ -1001,55 +984,549 @@ def refund_order(
             delivered_points=base_bd.delivered_points,
             undelivered_points=base_bd.undelivered_points,
         )
+
+    if refund_amount_cents is not None:
+        if refund_amount_cents <= 0 or refund_amount_cents > order_price_cents:
+            raise AppError(
+                "refund_amount_cents must be between 1 and order price_cents",
+                status_code=400,
+                code="invalid_refund_amount",
+            )
+        amount_cents = int(refund_amount_cents)
     else:
-        if refund_amount_cents is not None:
-            if refund_amount_cents <= 0 or refund_amount_cents > order_price_cents:
-                raise AppError(
-                    "refund_amount_cents must be between 1 and order price_cents",
-                    status_code=400,
-                    code="invalid_refund_amount",
-                )
-            amount_cents = int(refund_amount_cents)
-        else:
-            amount_cents = order_price_cents
-        breakdown = RefundBreakdown(
-            order_price_cents=order_price_cents,
-            requested_refund_cents=amount_cents,
-            is_partial=(0 < amount_cents < order_price_cents),
+        amount_cents = order_price_cents
+    return RefundBreakdown(
+        order_price_cents=order_price_cents,
+        requested_refund_cents=amount_cents,
+        is_partial=(0 < amount_cents < order_price_cents),
+    )
+
+
+def _should_resume_refunding(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    *,
+    allow_resume_refunding: bool,
+    force: bool,
+) -> bool:
+    """判断手动重试是否可续跑同一幂等退款单号；仍在途则拒绝并发重入。"""
+
+    effective_resume = allow_resume_refunding or force
+    if effective_resume or order.status not in (
+        GameOrderStatus.REFUNDING.value,
+        AwardOrderStatus.REFUNDING.value,
+    ):
+        return effective_resume
+
+    existing_task = db.scalar(
+        select(RefundTask).where(
+            RefundTask.order_type == order_type,
+            RefundTask.order_id == order.id,
         )
+    )
+    now_check = utc_now()
+    if existing_task is not None and (
+        existing_task.status == RefundTaskStatus.EXHAUSTED.value
+        or (
+            existing_task.status == RefundTaskStatus.PENDING.value
+            and (
+                int(existing_task.attempts or 0) > 0
+                or existing_task.next_retry_at is None
+                or ensure_utc(existing_task.next_retry_at) <= now_check
+            )
+        )
+    ):
+        return True
+    return False
+
+
+def _record_online_refund_failure(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    *,
+    out_trade_no: str,
+    out_request_no: str,
+    payment_reference: str | None,
+    amount_cents: int,
+    clean_reason: str,
+    force: bool,
+    clean_operator: str | None,
+    exc: Exception,
+) -> None:
+    error_text = exc.detail if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
+    metrics_registry.record_payment_event("refund_failed")
+    _upsert_refund_task(
+        db,
+        order_type,
+        order,
+        out_trade_no=out_trade_no,
+        out_request_no=out_request_no,
+        payment_reference=payment_reference,
+        amount_cents=amount_cents,
+        reason=clean_reason,
+        force=force,
+        error=error_text,
+        increment_attempt=True,
+    )
+    record_payment_audit(
+        db,
+        event_type="refund_failed",
+        order_type=order_type,
+        order_id=order.id,
+        out_trade_no=out_trade_no,
+        out_request_no=out_request_no,
+        amount_cents=amount_cents,
+        operator=clean_operator,
+        detail=error_text,
+        commit=True,
+    )
+
+
+def _raise_refund_mismatch(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    *,
+    out_trade_no: str,
+    out_request_no: str,
+    payment_reference: str | None,
+    amount_cents: int,
+    clean_reason: str,
+    force: bool,
+    clean_operator: str | None,
+    message: str,
+    audit_event_type: str,
+    code: str,
+) -> None:
+    _mark_refund_task_manual_review(
+        db,
+        order_type,
+        order,
+        out_trade_no=out_trade_no,
+        out_request_no=out_request_no,
+        payment_reference=payment_reference,
+        amount_cents=amount_cents,
+        reason=clean_reason,
+        force=force,
+        error=message,
+        audit_event_type=audit_event_type,
+        operator=clean_operator,
+    )
+    raise AppError(message, status_code=409, code=code)
+
+
+def _execute_online_refund(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    *,
+    out_trade_no: str,
+    out_request_no: str,
+    amount_cents: int,
+    payment_reference: str | None,
+    previous_status: str,
+    clean_reason: str,
+    clean_operator: str | None,
+    force: bool,
+) -> _OnlineRefundResult:
+    """调用支付宝退款并复核结果；失败写入 refund_tasks，任何不符转人工核对。"""
+
+    if not alipay_service.is_alipay_enabled():
+        _revert_refunding_state(db, order_type, order, previous_status)
+        raise AppError(
+            "Alipay payment is not enabled; use offline=true after manual refund",
+            status_code=409,
+            code="alipay_not_enabled",
+        )
+    trade_no = (payment_reference or order.payment_reference or "").strip() or None
+    if trade_no == out_trade_no:
+        trade_no = None
+
+    returned_out_trade_no: str | None = None
+    returned_trade_no: str | None = None
+    returned_out_request_no: str | None = None
+    confirmed_cents: int | None = None
+    alipay_refunded = False
+
+    try:
+        client = alipay_service.get_alipay_client()
+        refund_res = client.refund_trade(
+            out_trade_no=out_trade_no,
+            trade_no=trade_no,
+            refund_amount_cents=amount_cents,
+            out_request_no=out_request_no,
+            refund_reason=clean_reason,
+        )
+        if refund_res.fund_change:
+            alipay_refunded = True
+            returned_out_trade_no = refund_res.out_trade_no
+            returned_trade_no = refund_res.trade_no
+            returned_out_request_no = refund_res.out_request_no
+            confirmed_cents = refund_res.refund_fee_cents
+        else:
+            # 幂等重试或异步入账时 fund_change 可能为 N，必须调用退款查询接口复核。
+            query_res = client.query_refund(
+                out_trade_no=out_trade_no,
+                trade_no=trade_no,
+                out_request_no=out_request_no,
+            )
+            if not query_res.refunded:
+                raise AlipayError(
+                    "Alipay refund request was accepted but funds have not been confirmed yet",
+                    status_code=502,
+                    code="alipay_refund_unconfirmed",
+                )
+            alipay_refunded = True
+            returned_out_trade_no = query_res.out_trade_no
+            returned_trade_no = query_res.trade_no
+            returned_out_request_no = query_res.out_request_no
+            confirmed_cents = query_res.refund_amount_cents
+    except Exception as exc:
+        _record_online_refund_failure(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            payment_reference=payment_reference,
+            amount_cents=amount_cents,
+            clean_reason=clean_reason,
+            force=force,
+            clean_operator=clean_operator,
+            exc=exc,
+        )
+        raise
+
+    # 严格校验支付宝返回的订单号、交易号与实退金额，防止部分退款或串单误标全额退款。
+    if returned_out_trade_no and returned_out_trade_no != out_trade_no:
+        _raise_refund_mismatch(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            payment_reference=payment_reference,
+            amount_cents=amount_cents,
+            clean_reason=clean_reason,
+            force=force,
+            clean_operator=clean_operator,
+            message=(
+                f"Alipay refund out_trade_no mismatch for {order_type} order #{order.id}: "
+                f"expected={out_trade_no} actual={returned_out_trade_no}"
+            ),
+            audit_event_type="refund_trade_mismatch",
+            code="alipay_refund_trade_mismatch",
+        )
+    if trade_no and returned_trade_no and returned_trade_no != trade_no:
+        _raise_refund_mismatch(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            payment_reference=payment_reference,
+            amount_cents=amount_cents,
+            clean_reason=clean_reason,
+            force=force,
+            clean_operator=clean_operator,
+            message=(
+                f"Alipay refund trade_no mismatch for {order_type} order #{order.id}: "
+                f"expected={trade_no} actual={returned_trade_no}"
+            ),
+            audit_event_type="refund_trade_mismatch",
+            code="alipay_refund_trade_mismatch",
+        )
+    if returned_out_request_no and returned_out_request_no != out_request_no:
+        _raise_refund_mismatch(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            payment_reference=payment_reference,
+            amount_cents=amount_cents,
+            clean_reason=clean_reason,
+            force=force,
+            clean_operator=clean_operator,
+            message=(
+                f"Alipay refund out_request_no mismatch for {order_type} order #{order.id}: "
+                f"expected={out_request_no} actual={returned_out_request_no}"
+            ),
+            audit_event_type="refund_trade_mismatch",
+            code="alipay_refund_trade_mismatch",
+        )
+    if confirmed_cents is None or confirmed_cents != amount_cents:
+        _raise_refund_mismatch(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            payment_reference=payment_reference,
+            amount_cents=amount_cents,
+            clean_reason=clean_reason,
+            force=force,
+            clean_operator=clean_operator,
+            message=(
+                f"Alipay refunded amount mismatch for {order_type} order #{order.id}: "
+                f"requested={amount_cents} actual={confirmed_cents}; moved to manual_review"
+            ),
+            audit_event_type="refund_amount_mismatch",
+            code="alipay_refund_amount_mismatch",
+        )
+    return _OnlineRefundResult(
+        alipay_refunded=alipay_refunded,
+        actual_refunded_cents=int(confirmed_cents),
+    )
+
+
+def _finalize_game_refund(
+    db: Session,
+    order: GameOrder,
+    *,
+    out_trade_no: str,
+    final_refund_ref: str,
+    actual_refunded_cents: int,
+    clean_reason: str,
+    clean_pay_ref: str | None,
+    clean_operator: str | None,
+    clean_voucher: str | None,
+    previous_status: str,
+    alipay_refunded: bool,
+    now: datetime,
+) -> None:
+    game_values: dict[str, object] = {
+        "status": GameOrderStatus.REFUNDED.value,
+        "refund_reference": final_refund_ref,
+        "refunded_cents": actual_refunded_cents,
+        "refunded_at": now,
+        "refund_reason": clean_reason,
+        "expires_at": None,
+        "updated_at": now,
+        "reservation_released_at": func.coalesce(
+            GameOrder.reservation_released_at, now
+        ),
+    }
+    if clean_pay_ref:
+        game_values["payment_reference"] = func.coalesce(
+            GameOrder.payment_reference, clean_pay_ref
+        )
+    finalized = db.execute(
+        update(GameOrder)
+        .where(
+            GameOrder.id == order.id,
+            GameOrder.status == GameOrderStatus.REFUNDING.value,
+        )
+        .values(**game_values)
+        .execution_options(synchronize_session=False)
+    )
+    if finalized.rowcount != 1:
+        db.rollback()
+        db.refresh(order)
+        emit_payment_alert(
+            "refund_delivery_conflict",
+            f"Refund finalized for game order #{order.id} (ref={final_refund_ref}) "
+            f"but order status diverged to {order.status}; refusing to overwrite state",
+            order_type="game",
+            order_id=order.id,
+            refund_reference=final_refund_ref,
+            order_status=order.status,
+        )
+        raise AppError(
+            "Order state changed while finalizing refund; manual reconciliation required",
+            status_code=409,
+            code="refund_delivery_conflict",
+        )
+    _mark_refund_task_succeeded(db, "game", order.id, now)
+    record_payment_audit(
+        db,
+        event_type="refund_succeeded" if alipay_refunded else "refund_offline",
+        order_type="game",
+        order_id=order.id,
+        out_trade_no=out_trade_no,
+        out_request_no=final_refund_ref,
+        amount_cents=actual_refunded_cents,
+        operator=clean_operator,
+        voucher=clean_voucher,
+        detail=f"prev_status={previous_status}; reason={clean_reason}",
+        commit=False,
+    )
+    db.commit()
+    db.refresh(order)
+    if order.service_steam_id:
+        service_accounts.mark_wallet_balance_dirty(
+            order.service_steam_id, "game_order_refunded", db=db
+        )
+    events.publish_event(
+        events.GAME_ORDER_REFUNDED,
+        {
+            "order_id": order.id,
+            "user_id": order.user_id,
+            "app_id": order.app_id,
+            "status": order.status,
+            "price_cents": order.price_cents,
+            "refunded_cents": actual_refunded_cents,
+            "refund_reference": order.refund_reference,
+            "refund_reason": clean_reason,
+            "alipay_refunded": alipay_refunded,
+        },
+        key=order.user_id,
+    )
+
+
+def _finalize_award_refund(
+    db: Session,
+    order: AwardOrder,
+    *,
+    out_trade_no: str,
+    final_refund_ref: str,
+    actual_refunded_cents: int,
+    clean_reason: str,
+    clean_pay_ref: str | None,
+    clean_operator: str | None,
+    clean_voucher: str | None,
+    previous_status: str,
+    alipay_refunded: bool,
+    breakdown: RefundBreakdown,
+    now: datetime,
+) -> None:
+    award_values: dict[str, object] = {
+        "status": AwardOrderStatus.REFUNDED.value,
+        "delivery_lease_token": None,
+        "refund_reference": final_refund_ref,
+        "refunded_cents": actual_refunded_cents,
+        "refunded_at": now,
+        "refund_reason": clean_reason,
+        "expires_at": None,
+        "updated_at": now,
+    }
+    if clean_pay_ref:
+        award_values["payment_reference"] = func.coalesce(
+            AwardOrder.payment_reference, clean_pay_ref
+        )
+    finalized = db.execute(
+        update(AwardOrder)
+        .where(
+            AwardOrder.id == order.id,
+            AwardOrder.status == AwardOrderStatus.REFUNDING.value,
+        )
+        .values(**award_values)
+        .execution_options(synchronize_session=False)
+    )
+    if finalized.rowcount != 1:
+        db.rollback()
+        db.refresh(order)
+        emit_payment_alert(
+            "refund_delivery_conflict",
+            f"Refund finalized for award order #{order.id} (ref={final_refund_ref}) "
+            f"but order status diverged to {order.status}; refusing to overwrite state",
+            order_type="award",
+            order_id=order.id,
+            refund_reference=final_refund_ref,
+            order_status=order.status,
+        )
+        raise AppError(
+            "Order state changed while finalizing refund; manual reconciliation required",
+            status_code=409,
+            code="refund_delivery_conflict",
+        )
+    _mark_refund_task_succeeded(db, "award", order.id, now)
+    record_payment_audit(
+        db,
+        event_type="refund_succeeded" if alipay_refunded else "refund_offline",
+        order_type="award",
+        order_id=order.id,
+        out_trade_no=out_trade_no,
+        out_request_no=final_refund_ref,
+        amount_cents=actual_refunded_cents,
+        operator=clean_operator,
+        voucher=clean_voucher,
+        detail=(
+            f"prev_status={previous_status}; partial={breakdown.is_partial}; "
+            f"delivered_items={breakdown.delivered_items}; "
+            f"undelivered_items={breakdown.undelivered_items}; reason={clean_reason}"
+        ),
+        commit=False,
+    )
+    db.commit()
+    db.refresh(order)
+    if order.provider_steam_id:
+        award_service.mark_points_dirty(
+            order.provider_steam_id, "award_order_refunded", db=db
+        )
+    app_cache.invalidate(tags=("award_showcase",))
+    events.publish_event(
+        events.AWARD_ORDER_REFUNDED,
+        {
+            "order_id": order.id,
+            "user_id": order.user_id,
+            "status": order.status,
+            "price_cents": order.price_cents,
+            "refunded_cents": actual_refunded_cents,
+            "refund_reference": order.refund_reference,
+            "refund_reason": clean_reason,
+            "alipay_refunded": alipay_refunded,
+        },
+        key=order.user_id,
+    )
+
+
+def refund_order(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    *,
+    reason: str | None = None,
+    offline: bool = False,
+    force: bool = False,
+    payment_reference: str | None = None,
+    allow_resume_refunding: bool = False,
+    refund_amount_cents: int | None = None,
+    operator: str | None = None,
+    voucher: str | None = None,
+) -> RefundOutcome:
+    """对已支付订单执行原路退款（或线下人工退款记账），并释放预扣资源。
+
+    - ``offline=False``（默认）：先原子进入 ``refunding``，再调用支付宝 ``alipay.trade.refund``；
+      若 ``fund_change=N`` 则调用 ``alipay.trade.fastpay.refund.query`` 复核确认；
+      严格核对支付宝返回的 ``out_trade_no`` / ``trade_no`` 与实退金额等于请求金额，不符则转 ``manual_review`` 绝不误标全额退款；
+      外部调用失败或未确认时保留 ``refunding`` 并写入 ``refund_tasks`` 供后台指数退避重试。
+    - ``offline=True``：用于已在支付宝商户后台人工退款后的本地状态闭环与预扣余额释放；
+      必须存在付款凭证（``paid_at`` 或 ``payment_reference``），并持久化记录操作员、凭证与审计流水。
+    - 社区奖励 ``partially_delivered`` 订单默认仅退未送达项对应金额；若需全额退款须显式传 ``force=True`` 并提供原因。
+    """
+
+    db.refresh(order)
+    order_price_cents = int(order.price_cents or 0)
+    explicit_reason = (reason or "").strip()
+    clean_reason = (explicit_reason or _DEFAULT_ADMIN_REFUND_REASON)[:256]
+    clean_voucher = (voucher or "").strip()[:120] or None
+    clean_operator = (operator or "").strip()[:64] or None
+
+    breakdown = _compute_refund_breakdown(
+        order_type,
+        order,
+        order_price_cents=order_price_cents,
+        refund_amount_cents=refund_amount_cents,
+        force=force,
+        explicit_reason=explicit_reason,
+    )
+    amount_cents = breakdown.requested_refund_cents
 
     out_trade_no = alipay_service.build_out_trade_no(
         order_type, order.id, order.created_at
     )
     out_request_no = _deterministic_out_request_no(order_type, order)
 
-    # 若管理员/CLI 对此前已失败（attempts > 0）或超过在途租约窗口的 refunding 订单手动重试，
-    # 或显式传 force=True，允许续跑同一幂等退款单号；仍在途（attempts == 0 且租约未到期）则拒绝并发重入。
-    effective_resume = allow_resume_refunding or force
-    if not effective_resume and order.status in (
-        GameOrderStatus.REFUNDING.value,
-        AwardOrderStatus.REFUNDING.value,
-    ):
-        existing_task = db.scalar(
-            select(RefundTask).where(
-                RefundTask.order_type == order_type,
-                RefundTask.order_id == order.id,
-            )
-        )
-        now_check = utc_now()
-        if existing_task is not None and (
-            existing_task.status == RefundTaskStatus.EXHAUSTED.value
-            or (
-                existing_task.status == RefundTaskStatus.PENDING.value
-                and (
-                    int(existing_task.attempts or 0) > 0
-                    or existing_task.next_retry_at is None
-                    or ensure_utc(existing_task.next_retry_at) <= now_check
-                )
-            )
-        ):
-            effective_resume = True
-
+    effective_resume = _should_resume_refunding(
+        db,
+        order_type,
+        order,
+        allow_resume_refunding=allow_resume_refunding,
+        force=force,
+    )
     already_refunded, previous_status = _claim_refund_state(
         db,
         order_type,
@@ -1080,185 +1557,22 @@ def refund_order(
 
     alipay_refunded = False
     actual_refunded_cents = amount_cents
-
     if not offline and amount_cents > 0:
-        if not alipay_service.is_alipay_enabled():
-            _revert_refunding_state(db, order_type, order, previous_status)
-            raise AppError(
-                "Alipay payment is not enabled; use offline=true after manual refund",
-                status_code=409,
-                code="alipay_not_enabled",
-            )
-        trade_no = (payment_reference or order.payment_reference or "").strip() or None
-        if trade_no == out_trade_no:
-            trade_no = None
-
-        returned_out_trade_no: str | None = None
-        returned_trade_no: str | None = None
-        returned_out_request_no: str | None = None
-        confirmed_cents: int | None = None
-
-        try:
-            client = alipay_service.get_alipay_client()
-            refund_res = client.refund_trade(
-                out_trade_no=out_trade_no,
-                trade_no=trade_no,
-                refund_amount_cents=amount_cents,
-                out_request_no=out_request_no,
-                refund_reason=clean_reason,
-            )
-            if refund_res.fund_change:
-                alipay_refunded = True
-                returned_out_trade_no = refund_res.out_trade_no
-                returned_trade_no = refund_res.trade_no
-                returned_out_request_no = refund_res.out_request_no
-                confirmed_cents = refund_res.refund_fee_cents
-            else:
-                # 幂等重试或异步入账时 fund_change 可能为 N，必须调用退款查询接口复核。
-                query_res = client.query_refund(
-                    out_trade_no=out_trade_no,
-                    trade_no=trade_no,
-                    out_request_no=out_request_no,
-                )
-                if not query_res.refunded:
-                    raise AlipayError(
-                        "Alipay refund request was accepted but funds have not been confirmed yet",
-                        status_code=502,
-                        code="alipay_refund_unconfirmed",
-                    )
-                alipay_refunded = True
-                returned_out_trade_no = query_res.out_trade_no
-                returned_trade_no = query_res.trade_no
-                returned_out_request_no = query_res.out_request_no
-                confirmed_cents = query_res.refund_amount_cents
-        except Exception as exc:
-            error_text = exc.detail if isinstance(exc, AppError) else f"{type(exc).__name__}: {exc}"
-            metrics_registry.record_payment_event("refund_failed")
-            _upsert_refund_task(
-                db,
-                order_type,
-                order,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                payment_reference=payment_reference,
-                amount_cents=amount_cents,
-                reason=clean_reason,
-                force=force,
-                error=error_text,
-                increment_attempt=True,
-            )
-            record_payment_audit(
-                db,
-                event_type="refund_failed",
-                order_type=order_type,
-                order_id=order.id,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                amount_cents=amount_cents,
-                operator=clean_operator,
-                detail=error_text,
-                commit=True,
-            )
-            raise
-
-        # 严格校验支付宝返回的订单号、交易号与实退金额，防止部分退款或串单误标全额退款。
-        if returned_out_trade_no and returned_out_trade_no != out_trade_no:
-            mismatch_msg = (
-                f"Alipay refund out_trade_no mismatch for {order_type} order #{order.id}: "
-                f"expected={out_trade_no} actual={returned_out_trade_no}"
-            )
-            _mark_refund_task_manual_review(
-                db,
-                order_type,
-                order,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                payment_reference=payment_reference,
-                amount_cents=amount_cents,
-                reason=clean_reason,
-                force=force,
-                error=mismatch_msg,
-                audit_event_type="refund_trade_mismatch",
-                operator=clean_operator,
-            )
-            raise AppError(
-                mismatch_msg,
-                status_code=409,
-                code="alipay_refund_trade_mismatch",
-            )
-        if trade_no and returned_trade_no and returned_trade_no != trade_no:
-            mismatch_msg = (
-                f"Alipay refund trade_no mismatch for {order_type} order #{order.id}: "
-                f"expected={trade_no} actual={returned_trade_no}"
-            )
-            _mark_refund_task_manual_review(
-                db,
-                order_type,
-                order,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                payment_reference=payment_reference,
-                amount_cents=amount_cents,
-                reason=clean_reason,
-                force=force,
-                error=mismatch_msg,
-                audit_event_type="refund_trade_mismatch",
-                operator=clean_operator,
-            )
-            raise AppError(
-                mismatch_msg,
-                status_code=409,
-                code="alipay_refund_trade_mismatch",
-            )
-        if returned_out_request_no and returned_out_request_no != out_request_no:
-            mismatch_msg = (
-                f"Alipay refund out_request_no mismatch for {order_type} order #{order.id}: "
-                f"expected={out_request_no} actual={returned_out_request_no}"
-            )
-            _mark_refund_task_manual_review(
-                db,
-                order_type,
-                order,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                payment_reference=payment_reference,
-                amount_cents=amount_cents,
-                reason=clean_reason,
-                force=force,
-                error=mismatch_msg,
-                audit_event_type="refund_trade_mismatch",
-                operator=clean_operator,
-            )
-            raise AppError(
-                mismatch_msg,
-                status_code=409,
-                code="alipay_refund_trade_mismatch",
-            )
-        if confirmed_cents is None or confirmed_cents != amount_cents:
-            mismatch_msg = (
-                f"Alipay refunded amount mismatch for {order_type} order #{order.id}: "
-                f"requested={amount_cents} actual={confirmed_cents}; moved to manual_review"
-            )
-            _mark_refund_task_manual_review(
-                db,
-                order_type,
-                order,
-                out_trade_no=out_trade_no,
-                out_request_no=out_request_no,
-                payment_reference=payment_reference,
-                amount_cents=amount_cents,
-                reason=clean_reason,
-                force=force,
-                error=mismatch_msg,
-                audit_event_type="refund_amount_mismatch",
-                operator=clean_operator,
-            )
-            raise AppError(
-                mismatch_msg,
-                status_code=409,
-                code="alipay_refund_amount_mismatch",
-            )
-        actual_refunded_cents = confirmed_cents
+        online = _execute_online_refund(
+            db,
+            order_type,
+            order,
+            out_trade_no=out_trade_no,
+            out_request_no=out_request_no,
+            amount_cents=amount_cents,
+            payment_reference=payment_reference,
+            previous_status=previous_status,
+            clean_reason=clean_reason,
+            clean_operator=clean_operator,
+            force=force,
+        )
+        alipay_refunded = online.alipay_refunded
+        actual_refunded_cents = online.actual_refunded_cents
 
     now = utc_now()
     if alipay_refunded:
@@ -1271,163 +1585,36 @@ def refund_order(
 
     if order_type == "game":
         assert isinstance(order, GameOrder)
-        game_values: dict[str, object] = {
-            "status": GameOrderStatus.REFUNDED.value,
-            "refund_reference": final_refund_ref,
-            "refunded_cents": actual_refunded_cents,
-            "refunded_at": now,
-            "refund_reason": clean_reason,
-            "expires_at": None,
-            "updated_at": now,
-            "reservation_released_at": func.coalesce(
-                GameOrder.reservation_released_at, now
-            ),
-        }
-        if clean_pay_ref:
-            game_values["payment_reference"] = func.coalesce(
-                GameOrder.payment_reference, clean_pay_ref
-            )
-        finalized = db.execute(
-            update(GameOrder)
-            .where(
-                GameOrder.id == order.id,
-                GameOrder.status == GameOrderStatus.REFUNDING.value,
-            )
-            .values(**game_values)
-            .execution_options(synchronize_session=False)
-        )
-        if finalized.rowcount != 1:
-            db.rollback()
-            db.refresh(order)
-            emit_payment_alert(
-                "refund_delivery_conflict",
-                f"Refund finalized for game order #{order.id} (ref={final_refund_ref}) "
-                f"but order status diverged to {order.status}; refusing to overwrite state",
-                order_type="game",
-                order_id=order.id,
-                refund_reference=final_refund_ref,
-                order_status=order.status,
-            )
-            raise AppError(
-                "Order state changed while finalizing refund; manual reconciliation required",
-                status_code=409,
-                code="refund_delivery_conflict",
-            )
-        _mark_refund_task_succeeded(db, "game", order.id, now)
-        record_payment_audit(
+        _finalize_game_refund(
             db,
-            event_type="refund_succeeded" if alipay_refunded else "refund_offline",
-            order_type="game",
-            order_id=order.id,
+            order,
             out_trade_no=out_trade_no,
-            out_request_no=final_refund_ref,
-            amount_cents=actual_refunded_cents,
-            operator=clean_operator,
-            voucher=clean_voucher,
-            detail=f"prev_status={previous_status}; reason={clean_reason}",
-            commit=False,
-        )
-        db.commit()
-        db.refresh(order)
-        if order.service_steam_id:
-            service_accounts.mark_wallet_balance_dirty(
-                order.service_steam_id, "game_order_refunded", db=db
-            )
-        events.publish_event(
-            events.GAME_ORDER_REFUNDED,
-            {
-                "order_id": order.id,
-                "user_id": order.user_id,
-                "app_id": order.app_id,
-                "status": order.status,
-                "price_cents": order.price_cents,
-                "refunded_cents": actual_refunded_cents,
-                "refund_reference": order.refund_reference,
-                "refund_reason": clean_reason,
-                "alipay_refunded": alipay_refunded,
-            },
-            key=order.user_id,
+            final_refund_ref=final_refund_ref,
+            actual_refunded_cents=actual_refunded_cents,
+            clean_reason=clean_reason,
+            clean_pay_ref=clean_pay_ref,
+            clean_operator=clean_operator,
+            clean_voucher=clean_voucher,
+            previous_status=previous_status,
+            alipay_refunded=alipay_refunded,
+            now=now,
         )
     else:
         assert isinstance(order, AwardOrder)
-        award_values: dict[str, object] = {
-            "status": AwardOrderStatus.REFUNDED.value,
-            "delivery_lease_token": None,
-            "refund_reference": final_refund_ref,
-            "refunded_cents": actual_refunded_cents,
-            "refunded_at": now,
-            "refund_reason": clean_reason,
-            "expires_at": None,
-            "updated_at": now,
-        }
-        if clean_pay_ref:
-            award_values["payment_reference"] = func.coalesce(
-                AwardOrder.payment_reference, clean_pay_ref
-            )
-        finalized = db.execute(
-            update(AwardOrder)
-            .where(
-                AwardOrder.id == order.id,
-                AwardOrder.status == AwardOrderStatus.REFUNDING.value,
-            )
-            .values(**award_values)
-            .execution_options(synchronize_session=False)
-        )
-        if finalized.rowcount != 1:
-            db.rollback()
-            db.refresh(order)
-            emit_payment_alert(
-                "refund_delivery_conflict",
-                f"Refund finalized for award order #{order.id} (ref={final_refund_ref}) "
-                f"but order status diverged to {order.status}; refusing to overwrite state",
-                order_type="award",
-                order_id=order.id,
-                refund_reference=final_refund_ref,
-                order_status=order.status,
-            )
-            raise AppError(
-                "Order state changed while finalizing refund; manual reconciliation required",
-                status_code=409,
-                code="refund_delivery_conflict",
-            )
-        _mark_refund_task_succeeded(db, "award", order.id, now)
-        record_payment_audit(
+        _finalize_award_refund(
             db,
-            event_type="refund_succeeded" if alipay_refunded else "refund_offline",
-            order_type="award",
-            order_id=order.id,
+            order,
             out_trade_no=out_trade_no,
-            out_request_no=final_refund_ref,
-            amount_cents=actual_refunded_cents,
-            operator=clean_operator,
-            voucher=clean_voucher,
-            detail=(
-                f"prev_status={previous_status}; partial={breakdown.is_partial}; "
-                f"delivered_items={breakdown.delivered_items}; "
-                f"undelivered_items={breakdown.undelivered_items}; reason={clean_reason}"
-            ),
-            commit=False,
-        )
-        db.commit()
-        db.refresh(order)
-        if order.provider_steam_id:
-            award_service.mark_points_dirty(
-                order.provider_steam_id, "award_order_refunded", db=db
-            )
-        app_cache.invalidate(tags=("award_showcase",))
-        events.publish_event(
-            events.AWARD_ORDER_REFUNDED,
-            {
-                "order_id": order.id,
-                "user_id": order.user_id,
-                "status": order.status,
-                "price_cents": order.price_cents,
-                "refunded_cents": actual_refunded_cents,
-                "refund_reference": order.refund_reference,
-                "refund_reason": clean_reason,
-                "alipay_refunded": alipay_refunded,
-            },
-            key=order.user_id,
+            final_refund_ref=final_refund_ref,
+            actual_refunded_cents=actual_refunded_cents,
+            clean_reason=clean_reason,
+            clean_pay_ref=clean_pay_ref,
+            clean_operator=clean_operator,
+            clean_voucher=clean_voucher,
+            previous_status=previous_status,
+            alipay_refunded=alipay_refunded,
+            breakdown=breakdown,
+            now=now,
         )
 
     metrics_registry.record_payment_event(
@@ -1465,7 +1652,6 @@ def refund_order(
         message=message,
         refund_breakdown=breakdown,
     )
-
 
 def schedule_late_payment_refund(
     db: Session,
