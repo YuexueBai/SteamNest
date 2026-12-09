@@ -2,7 +2,7 @@
 
 SteamNest 后端：FastAPI + SQLAlchemy + SQLite/PostgreSQL，提供 Steam 账号绑定、好友请求、游戏赠送、社区奖励与支付宝收付款。仓库内的 `frontend/` 只保留管理后台静态页；用户端是独立仓库 `SteamNestFrontEnd`。
 
-环境变量与默认值的唯一事实来源是 [`backend/app/config.py`](backend/app/config.py) 与 [`.env.example`](.env.example)；HTTP 契约以运行时 `/docs`（OpenAPI）为准。给 AI/协作者的约定见 [`AGENTS.md`](AGENTS.md)。
+环境变量与默认值以 [`backend/app/config.py`](backend/app/config.py) 与 [`.env.example`](.env.example) 为准（`AVATAR_*`、worker 数等少量部署级变量由 Compose 或对应模块直接读取）；HTTP 契约以运行时 `/docs`（OpenAPI）为准。给 AI/协作者的约定见 [`AGENTS.md`](AGENTS.md)。
 
 ## 快速开始
 

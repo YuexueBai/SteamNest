@@ -27,4 +27,4 @@
 2. 第二批（L2）：重复代码向 `framework/` / 领域模块收敛；
 3. 第三批（L3）：成熟库替换、兼容层/全量开关移除、跨仓契约收敛。
 
-门禁：后端 `unittest discover -s backend/tests` 全量通过；CI 另执行 `ruff check backend/app`（未用导入/未定义名）与 `vulture backend/app --min-confidence 80`（死代码），配置见 `pyproject.toml` 与 `.github/workflows/ci.yml`。前端必过 `npm run type-check` 与 `npm run build`。提交使用 `refactor:` / `chore:` / `docs:` 前缀，描述包含清理依据、范围与验证结果。
+门禁：后端 `unittest discover -s backend/tests` 全量通过；CI 另执行 `ruff check backend/app`（未用导入、未定义名、重复定义）与 `vulture backend/app --min-confidence 80`（仅高置信度死代码），配置见 `pyproject.toml` 与 `.github/workflows/ci.yml`。前端必过 `npm run type-check` 与 `npm run build`。提交使用 `refactor:` / `chore:` / `docs:` 前缀，描述包含清理依据、范围与验证结果。

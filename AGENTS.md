@@ -16,7 +16,8 @@
 ## Invariants (non-obvious; do not regress)
 
 - SQLite deployments are single-process; startup rejects `WEB_CONCURRENCY` / `UVICORN_WORKERS` > 1.
-- `backend/app/config.py` is the SSOT for env names and defaults; root `.env` is auto-loaded locally.
+- `backend/app/config.py` is the SSOT for backend settings and defaults; a few deployment-level vars
+  (`AVATAR_*`, `WEB_CONCURRENCY`) are read by `avatar_store` / `database` or injected by Compose.
 - Steam sessions need a domain-scoped `CookieJar`; flat `Cookie` headers break `jwt/refresh` and loop on 302.
 - Default proxy policy is `steamcommunity.com` only; the JD Cloud Beijing deployment additionally routes
   `store.steampowered.com` / `login.steampowered.com` through `http://proxy:7890` (see the release runbook).
@@ -34,8 +35,9 @@
 ## Verification
 
 - Any change: run the unittest command above (current suite: 156 tests, includes docs contract).
-- Static gates: `python -m ruff check backend/app` and `python -m vulture backend/app --min-confidence 80`
-  (config in `pyproject.toml`; CI in `.github/workflows/ci.yml`).
+- Static gates: `python -m ruff check backend/app` and
+  `python -m vulture backend/app --min-confidence 80` (high-confidence dead code only;
+  config in `pyproject.toml`, CI in `.github/workflows/ci.yml`).
 - Schema change: extend `ensure_schema_updates()` in `backend/app/database.py`; the project does not use Alembic yet.
 - API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.
 

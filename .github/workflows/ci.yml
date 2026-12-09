@@ -13,12 +13,14 @@ jobs:
         with:
           python-version: "3.13"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
+          cache-dependency-path: |
+            backend/requirements.txt
+            backend/requirements-dev.txt
       - name: Install dependencies
         run: python -m pip install -r backend/requirements-dev.txt
-      - name: Lint (unused imports / undefined names)
+      - name: Lint (unused imports, undefined names, redefinitions)
         run: python -m ruff check backend/app
-      - name: Dead code scan
+      - name: Dead code scan (high confidence)
         run: python -m vulture backend/app --min-confidence 80
       - name: Tests (includes docs contract)
         run: python -m unittest discover -s backend/tests -p "test_*.py"
