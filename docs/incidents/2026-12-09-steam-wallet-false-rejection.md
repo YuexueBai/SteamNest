@@ -114,7 +114,7 @@
 调用方 `game_orders.py` 将 `SteamServiceError`（非 `SteamPurchaseUnconfirmed`）视为确定性失败：
 
 - 订单置 `purchase_status=failed`、记录 `purchase_error`；
-- `retry_paid_orders_once()`（`app/game_orders.py:1763` 起）把 `failed` 列为可重试状态；
+- `retry_paid_orders_once()`（`app/game_orders.py:1735` 起）把 `failed` 列为可重试状态；
 - 后台每 `STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS`（默认 60 秒）重跑 `deliver_order`，直到
   `purchase_attempts >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS`（当时默认 3，现已改为 1）。
 
@@ -124,7 +124,7 @@
 
 有两种可能，二者都成立且都需要修：
 
-1. **HTTP 层透明重试非幂等请求**。`app/framework/http_client.py:332-354` 在复用的 keep-alive 连接上遇到
+1. **HTTP 层透明重试非幂等请求**。`app/framework/http_client.py:332-354`（修复前 commit `ad6d804` 的位置）在复用的 keep-alive 连接上遇到
    `RemoteDisconnected / ConnectionResetError` 时，会**无差别重发同一个请求一次**。如果第一次
    `finalizetransaction` 已被 Steam 处理、扣款成功，但连接在读取响应前断开，重试就会收到
    `{"success":2,...}`「已完成」，而调用方只看到第二次响应。

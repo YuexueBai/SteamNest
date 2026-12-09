@@ -61,7 +61,7 @@
 | `ALIPAY_REFUND_RETRY_*` | 退款失败持久化重试上限与退避 |
 | `STEAM_ALLOW_SANDBOX_REAL_DELIVERY` | 默认 `false`；显式开启才允许沙箱支付 + 真实交付 |
 
-生产启动校验：非沙箱时拒绝空 `ALIPAY_SELLER_ID`、非公网 HTTPS 的 notify/frontend；沙箱 + 真实交付直接拒绝启动。`return_origin` / `quit_url` 的 localhost 限制在**每次请求**由 `_is_allowed_origin` 执行，不是启动期校验。
+生产启动校验：非沙箱时拒绝空 `ALIPAY_SELLER_ID`、非公网 HTTPS 的 notify/frontend；沙箱 + 真实交付默认拒绝启动，除非显式设置 `STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true`。`return_origin` / `quit_url` 的 localhost 限制在**每次请求**由 `_is_allowed_origin` 执行，不是启动期校验。
 
 ## 5. 数据库
 
