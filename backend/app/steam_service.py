@@ -774,15 +774,11 @@ def _build_bundle_option_from_po(
     }
 
 
-def fetch_store_page_options(app_id: int) -> dict:
-    """聚合 Steam 商店单页全部可购项（游戏版本 / 捆绑包 / 页内 DLC）。"""
-
-    if app_id <= 0:
-        raise SteamServiceError("Invalid app_id", status_code=400, code="invalid_app_id")
-
+def _load_store_page_sources(
+    app_id: int,
+) -> tuple[list[dict], dict | None, SteamServiceError | None]:
     browse_error: SteamServiceError | None = None
     browse_items: list[dict] = []
-    details: dict | None = None
 
     def _load_browse() -> list[dict]:
         return fetch_store_browse_items(
@@ -810,7 +806,15 @@ def fetch_store_page_options(app_id: int) -> dict:
         except SteamServiceError as exc:
             browse_error = exc
         details = details_future.result()
+    return browse_items, details, browse_error
 
+
+def _select_main_store_item(
+    browse_items: list[dict],
+    details: dict | None,
+    app_id: int,
+    browse_error: SteamServiceError | None,
+) -> dict | None:
     main_item = next(
         (item for item in browse_items if _as_int(item.get("appid")) == app_id),
         browse_items[0] if browse_items else None,
@@ -829,34 +833,19 @@ def fetch_store_page_options(app_id: int) -> dict:
             status_code=404,
             code="app_unavailable",
         )
+    return main_item
 
-    main_name = (
-        str((main_item or {}).get("name") or (details or {}).get("name") or "").strip()
-        or f"App {app_id}"
-    )
-    main_header_image = (
-        (details or {}).get("header_image")
-        or (_browse_item_image_url(main_item) if main_item else None)
-    )
-    basic_info = (
-        main_item.get("basic_info")
-        if main_item and isinstance(main_item.get("basic_info"), dict)
-        else {}
-    )
-    short_description = (
-        (details or {}).get("short_description")
-        or basic_info.get("short_description")
-        or None
-    )
 
-    is_direct_dlc = (
-        (_as_int((main_item or {}).get("type")) == 4)
-        or ((details or {}).get("type") == "dlc")
-    )
-    direct_parent_app_id = (
-        (details or {}).get("fullgame_app_id") if is_direct_dlc else app_id
-    )
-
+def _build_edition_and_bundle_options(
+    *,
+    main_item: dict | None,
+    details: dict | None,
+    app_id: int,
+    main_name: str,
+    main_header_image: str | None,
+    is_direct_dlc: bool,
+    direct_parent_app_id: int | None,
+) -> tuple[list[dict], list[dict], list[int], set[int]]:
     editions: list[dict] = []
     bundles: list[dict] = []
     edition_package_ids: set[int] = set()
@@ -944,64 +933,84 @@ def fetch_store_page_options(app_id: int) -> dict:
                         "included_items": [],
                     }
                 )
+    return editions, bundles, bundle_ids_to_fetch, edition_package_ids
 
-    dlc_ids = list((details or {}).get("dlc") or [])
+
+def _load_dlc_and_bundle_browse(
+    dlc_ids: list[int],
+    bundle_ids_to_fetch: list[int],
+) -> tuple[list[dict], list[dict]]:
     dlc_browse_items: list[dict] = []
     bundle_browse_items: list[dict] = []
+    if not dlc_ids and not bundle_ids_to_fetch:
+        return dlc_browse_items, bundle_browse_items
 
-    if dlc_ids or bundle_ids_to_fetch:
-        def _load_dlcs() -> list[dict]:
-            if not dlc_ids:
-                return []
-            try:
-                return fetch_store_browse_items(
-                    [{"appid": d} for d in dlc_ids],
-                    include_basic_info=True,
-                    include_assets=True,
-                    include_all_purchase_options=True,
-                    include_included_items=False,
-                    include_release=False,
-                )
-            except SteamServiceError:
-                return []
+    def _load_dlcs() -> list[dict]:
+        if not dlc_ids:
+            return []
+        try:
+            return fetch_store_browse_items(
+                [{"appid": d} for d in dlc_ids],
+                include_basic_info=True,
+                include_assets=True,
+                include_all_purchase_options=True,
+                include_included_items=False,
+                include_release=False,
+            )
+        except SteamServiceError:
+            return []
 
-        def _load_bundles() -> list[dict]:
-            if not bundle_ids_to_fetch:
-                return []
-            try:
-                return fetch_store_browse_items(
-                    [{"bundleid": b} for b in bundle_ids_to_fetch],
-                    include_basic_info=True,
-                    include_assets=True,
-                    include_all_purchase_options=True,
-                    include_included_items=True,
-                    include_release=False,
-                    included_data_request={"include_basic_info": True},
-                )
-            except SteamServiceError:
-                return []
+    def _load_bundles() -> list[dict]:
+        if not bundle_ids_to_fetch:
+            return []
+        try:
+            return fetch_store_browse_items(
+                [{"bundleid": b} for b in bundle_ids_to_fetch],
+                include_basic_info=True,
+                include_assets=True,
+                include_all_purchase_options=True,
+                include_included_items=True,
+                include_release=False,
+                included_data_request={"include_basic_info": True},
+            )
+        except SteamServiceError:
+            return []
 
-        with ThreadPoolExecutor(max_workers=2) as pool:
-            dlc_future = pool.submit(_load_dlcs)
-            bundle_future = pool.submit(_load_bundles)
-            dlc_browse_items = dlc_future.result()
-            bundle_browse_items = bundle_future.result()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        dlc_future = pool.submit(_load_dlcs)
+        bundle_future = pool.submit(_load_bundles)
+        dlc_browse_items = dlc_future.result()
+        bundle_browse_items = bundle_future.result()
+    return dlc_browse_items, bundle_browse_items
 
-    if bundle_browse_items:
-        bundle_map: dict[int, dict] = {}
-        for item in bundle_browse_items:
-            bid = _as_int(item.get("id")) or _as_int(item.get("bundleid"))
-            if bid is not None and bid > 0:
-                bundle_map[bid] = item
-        for bundle_option in bundles:
-            bid = bundle_option.get("bundle_id")
-            detail_item = bundle_map.get(bid) if bid is not None else None
-            if detail_item is not None:
-                bundle_option["included_items"] = _extract_browse_included_items(detail_item)
-                bundle_img = _browse_item_image_url(detail_item)
-                if bundle_img:
-                    bundle_option["image_url"] = bundle_img
 
+def _merge_bundle_details(
+    bundles: list[dict],
+    bundle_browse_items: list[dict],
+) -> None:
+    if not bundle_browse_items:
+        return
+    bundle_map: dict[int, dict] = {}
+    for item in bundle_browse_items:
+        bid = _as_int(item.get("id")) or _as_int(item.get("bundleid"))
+        if bid is not None and bid > 0:
+            bundle_map[bid] = item
+    for bundle_option in bundles:
+        bid = bundle_option.get("bundle_id")
+        detail_item = bundle_map.get(bid) if bid is not None else None
+        if detail_item is not None:
+            bundle_option["included_items"] = _extract_browse_included_items(detail_item)
+            bundle_img = _browse_item_image_url(detail_item)
+            if bundle_img:
+                bundle_option["image_url"] = bundle_img
+
+
+def _build_dlc_options(
+    dlc_ids: list[int],
+    dlc_browse_items: list[dict],
+    edition_package_ids: set[int],
+    app_id: int,
+) -> list[dict]:
     dlc_by_id: dict[int, dict] = {}
     for item in dlc_browse_items:
         did = _as_int(item.get("appid")) or _as_int(item.get("id"))
@@ -1074,6 +1083,63 @@ def fetch_store_page_options(app_id: int) -> dict:
                 "included_items": [],
             }
         )
+    return dlcs
+
+
+def fetch_store_page_options(app_id: int) -> dict:
+    """聚合 Steam 商店单页全部可购项（游戏版本 / 捆绑包 / 页内 DLC）。"""
+
+    if app_id <= 0:
+        raise SteamServiceError("Invalid app_id", status_code=400, code="invalid_app_id")
+
+    browse_items, details, browse_error = _load_store_page_sources(app_id)
+    main_item = _select_main_store_item(browse_items, details, app_id, browse_error)
+
+    main_name = (
+        str((main_item or {}).get("name") or (details or {}).get("name") or "").strip()
+        or f"App {app_id}"
+    )
+    main_header_image = (
+        (details or {}).get("header_image")
+        or (_browse_item_image_url(main_item) if main_item else None)
+    )
+    basic_info = (
+        main_item.get("basic_info")
+        if main_item and isinstance(main_item.get("basic_info"), dict)
+        else {}
+    )
+    short_description = (
+        (details or {}).get("short_description")
+        or basic_info.get("short_description")
+        or None
+    )
+
+    is_direct_dlc = (
+        (_as_int((main_item or {}).get("type")) == 4)
+        or ((details or {}).get("type") == "dlc")
+    )
+    direct_parent_app_id = (
+        (details or {}).get("fullgame_app_id") if is_direct_dlc else app_id
+    )
+
+    editions, bundles, bundle_ids_to_fetch, edition_package_ids = (
+        _build_edition_and_bundle_options(
+            main_item=main_item,
+            details=details,
+            app_id=app_id,
+            main_name=main_name,
+            main_header_image=main_header_image,
+            is_direct_dlc=is_direct_dlc,
+            direct_parent_app_id=direct_parent_app_id,
+        )
+    )
+
+    dlc_ids = list((details or {}).get("dlc") or [])
+    dlc_browse_items, bundle_browse_items = _load_dlc_and_bundle_browse(
+        dlc_ids, bundle_ids_to_fetch
+    )
+    _merge_bundle_details(bundles, bundle_browse_items)
+    dlcs = _build_dlc_options(dlc_ids, dlc_browse_items, edition_package_ids, app_id)
 
     total_options = len(editions) + len(bundles) + len(dlcs)
     default_option_key = _pick_default_option_key(editions, bundles, dlcs)
@@ -1092,7 +1158,6 @@ def fetch_store_page_options(app_id: int) -> dict:
             "dlcs": dlcs,
         },
     }
-
 
 def fetch_store_entity_options(entity_type: str, entity_id: int) -> dict:
     """按解析后的实体类型（app / package / bundle）返回商店可购项目录。"""
