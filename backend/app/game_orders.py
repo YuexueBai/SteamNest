@@ -13,6 +13,7 @@ import math
 import secrets
 import threading
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 
 from sqlalchemy import func, select, update
@@ -505,6 +506,433 @@ def _resolve_order_target(order: GameOrder) -> tuple[int | None, int | None]:
     return _resolve_order_package_id(order), None
 
 
+@dataclass
+class _FinalizeState:
+    started: bool = False
+    transid: str | None = None
+
+
+def _assert_purchase_not_started(order: GameOrder) -> None:
+    purchase_status = order.purchase_status or PURCHASE_NONE
+    if purchase_status == PURCHASE_PURCHASED:
+        raise SteamServiceError(
+            _PURCHASE_CONFIRMED_WAITING_ERROR,
+            status_code=409,
+            code="purchase_pending_gift",
+        )
+    if purchase_status == PURCHASE_UNCONFIRMED or order.purchase_reference:
+        raise SteamServiceError(
+            _PURCHASE_UNCONFIRMED_ERROR,
+            status_code=409,
+            code="purchase_unconfirmed",
+        )
+
+
+def _guard_auto_purchase_locked(
+    db: Session,
+    order: GameOrder,
+    service_steam_id: str,
+) -> tuple[int, float]:
+    """持锁后复核订单状态、尝试次数、并发扣款、金额与频率限制。"""
+
+    db.refresh(order)
+    purchase_status = order.purchase_status or PURCHASE_NONE
+    if purchase_status in (PURCHASE_PURCHASED, PURCHASE_UNCONFIRMED):
+        message = (
+            _PURCHASE_CONFIRMED_WAITING_ERROR
+            if purchase_status == PURCHASE_PURCHASED
+            else _PURCHASE_UNCONFIRMED_ERROR
+        )
+        raise SteamServiceError(
+            message,
+            status_code=409,
+            code=(
+                "purchase_pending_gift"
+                if purchase_status == PURCHASE_PURCHASED
+                else "purchase_unconfirmed"
+            ),
+        )
+    if order.purchase_reference:
+        # 订单已记录 Steam 交易号（transid），说明曾进入或完成过最终扣款；
+        # 严禁再次建单扣款，必须转入 unconfirmed 由人工核对。
+        order.purchase_status = PURCHASE_UNCONFIRMED
+        order.purchase_error = (order.purchase_error or _PURCHASE_UNCONFIRMED_ERROR)[:500]
+        order.updated_at = utc_now()
+        db.commit()
+        raise SteamServiceError(
+            _PURCHASE_UNCONFIRMED_ERROR,
+            status_code=409,
+            code="purchase_unconfirmed",
+        )
+    if purchase_status == PURCHASE_PURCHASING:
+        age = utc_now() - ensure_utc(order.updated_at)
+        if age.total_seconds() < _PURCHASE_STALE_SECONDS:
+            raise SteamServiceError(
+                _PURCHASE_IN_PROGRESS_ERROR,
+                status_code=409,
+                code="purchase_in_progress",
+            )
+        # 上一次进程在扣款途中中断；不能假设没扣款，转为人工核对。
+        order.purchase_status = PURCHASE_UNCONFIRMED
+        order.purchase_error = _PURCHASE_UNCONFIRMED_ERROR
+        order.updated_at = utc_now()
+        db.commit()
+        raise SteamServiceError(
+            _PURCHASE_UNCONFIRMED_ERROR,
+            status_code=409,
+            code="purchase_unconfirmed",
+        )
+
+    if (
+        STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS > 0
+        and (order.purchase_attempts or 0) >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS
+    ):
+        raise SteamServiceError(
+            _PURCHASE_ATTEMPTS_ERROR,
+            status_code=409,
+            code="purchase_attempt_limit",
+        )
+
+    # 同一服务账号同时只允许一笔扣款，避免 abortPendingTransactions 互相取消。
+    for other in db.scalars(
+        select(GameOrder).where(
+            GameOrder.service_steam_id == service_steam_id,
+            GameOrder.purchase_status == PURCHASE_PURCHASING,
+            GameOrder.id != order.id,
+        )
+    ).all():
+        age = utc_now() - ensure_utc(other.updated_at)
+        if age.total_seconds() < _PURCHASE_STALE_SECONDS:
+            raise SteamServiceError(
+                _PURCHASE_IN_PROGRESS_ERROR,
+                status_code=409,
+                code="purchase_in_progress",
+            )
+
+    expected_steam_cents = _order_steam_price_cents(order)
+    if (
+        STEAM_GAME_AUTO_PURCHASE_MAX_CENTS > 0
+        and expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_MAX_CENTS
+    ):
+        raise SteamServiceError(
+            _PURCHASE_LIMIT_ERROR,
+            status_code=409,
+            code="purchase_limit_exceeded",
+        )
+
+    now_mono = time.monotonic()
+    last = _last_purchase_at.get(service_steam_id, 0.0)
+    if now_mono - last < STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS:
+        raise SteamServiceError(
+            _PURCHASE_RATE_LIMITED_ERROR,
+            status_code=409,
+            code="purchase_rate_limited",
+        )
+    return expected_steam_cents, now_mono
+
+
+def _claim_purchase_attempt(
+    db: Session,
+    order: GameOrder,
+    service_steam_id: str,
+    expected_steam_cents: int,
+) -> None:
+    """在 BEGIN IMMEDIATE 内检查日限额并原子领取 purchasing 扣款权。"""
+
+    try:
+        begin_immediate(db)
+        if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS > 0:
+            spent = _today_purchased_cents(db, service_steam_id)
+            if spent + expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
+                db.rollback()
+                raise SteamServiceError(
+                    _PURCHASE_DAILY_LIMIT_ERROR,
+                    status_code=409,
+                    code="purchase_daily_limit",
+                )
+
+        claimed = db.execute(
+            update(GameOrder)
+            .where(
+                GameOrder.id == order.id,
+                GameOrder.status == PAID,
+                GameOrder.purchase_status.in_(
+                    (PURCHASE_NONE, PURCHASE_FAILED, PURCHASE_DRY_RUN)
+                ),
+                GameOrder.purchase_reference.is_(None),
+            )
+            .values(
+                purchase_status=PURCHASE_PURCHASING,
+                purchase_attempts=GameOrder.purchase_attempts + 1,
+                purchase_error=None,
+                updated_at=utc_now(),
+            )
+            .execution_options(synchronize_session=False)
+        )
+        if claimed.rowcount != 1:
+            db.rollback()
+            raise SteamServiceError(
+                _PURCHASE_IN_PROGRESS_ERROR,
+                status_code=409,
+                code="purchase_in_progress",
+            )
+        db.commit()
+    except IntegrityError as exc:
+        # 另一笔订单已经处于 purchasing；唯一索引兜底。
+        db.rollback()
+        raise SteamServiceError(
+            _PURCHASE_IN_PROGRESS_ERROR,
+            status_code=409,
+            code="purchase_in_progress",
+        ) from exc
+    db.refresh(order)
+
+
+def _resolve_purchase_credentials(
+    db: Session,
+    order: GameOrder,
+    account,
+) -> tuple[int | None, int | None, str]:
+    try:
+        package_id, bundle_id = _resolve_order_target(order)
+        access_token = service_accounts.store_webapi_token(account)
+    except SteamServiceError as exc:
+        order.purchase_status = PURCHASE_FAILED
+        order.purchase_error = exc.detail[:500]
+        order.updated_at = utc_now()
+        db.commit()
+        raise
+    return package_id, bundle_id, access_token
+
+
+def _persist_purchase_transid(
+    db: Session,
+    order: GameOrder,
+    state: _FinalizeState,
+    *,
+    expected_steam_cents: int,
+    service_steam_id: str,
+    transid: str,
+    total_cents: int | None,
+    currency: str | None,
+) -> None:
+    clean_transid = str(transid or "").strip()[:64] or None
+    state.started = True
+    state.transid = clean_transid
+    now_ts = utc_now()
+    db.execute(
+        update(GameOrder)
+        .where(
+            GameOrder.id == order.id,
+            GameOrder.purchase_status == PURCHASE_PURCHASING,
+        )
+        .values(
+            purchase_reference=clean_transid,
+            purchase_cents=total_cents,
+            purchase_currency=(currency or order.currency),
+            updated_at=now_ts,
+        )
+        .execution_options(synchronize_session=False)
+    )
+    payment_lifecycle.record_payment_audit(
+        db,
+        event_type="steam_purchase_finalize_begin",
+        order_type="game",
+        order_id=order.id,
+        amount_cents=total_cents if total_cents is not None else expected_steam_cents,
+        voucher=clean_transid,
+        detail=json.dumps(
+            {
+                "service_steam_id": service_steam_id,
+                "recipient_steam_id": order.recipient_steam_id,
+                "transid": clean_transid,
+                "total_cents": total_cents,
+                "currency": currency or order.currency,
+                "attempt": order.purchase_attempts,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        commit=False,
+    )
+    db.commit()
+    db.refresh(order)
+
+
+def _record_purchase_finalize_audit(
+    db: Session,
+    order: GameOrder,
+    state: _FinalizeState,
+    *,
+    expected_steam_cents: int,
+    audit_record: dict[str, object],
+) -> None:
+    payment_lifecycle.record_payment_audit(
+        db,
+        event_type="steam_purchase_finalize_result",
+        order_type="game",
+        order_id=order.id,
+        amount_cents=(
+            audit_record.get("total_cents")
+            if isinstance(audit_record.get("total_cents"), int)
+            else expected_steam_cents
+        ),
+        voucher=str(audit_record.get("transid") or state.transid or "")[:128] or None,
+        detail=json.dumps(
+            audit_record,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ),
+        commit=True,
+    )
+
+
+def _run_purchase_gift_copy(
+    db: Session,
+    order: GameOrder,
+    account,
+    friend: ServiceFriend,
+    *,
+    package_id: int | None,
+    bundle_id: int | None,
+    access_token: str,
+    expected_steam_cents: int,
+    service_steam_id: str,
+    session_id: str,
+    login_secure: str,
+    state: _FinalizeState,
+) -> dict:
+    with _cart_lock_for(service_steam_id):
+        return steam_service.purchase_gift_copy(
+            order.app_id,
+            package_id=package_id,
+            bundle_id=bundle_id,
+            recipient_steam_id=order.recipient_steam_id,
+            recipient_name=friend.personaname,
+            access_token=access_token,
+            refresh_access_token=lambda: service_accounts.store_webapi_token(
+                account, force=True
+            ),
+            checkout_session_loader=lambda force: service_accounts.checkout_session(
+                account, force=force
+            ),
+            session_id=session_id,
+            login_secure=login_secure,
+            cookie_jar=service_accounts.cookie_jar(account),
+            country=STEAM_GAME_AUTO_PURCHASE_COUNTRY or "CN",
+            language="english",
+            expected_cents=expected_steam_cents,
+            expected_currency=order.currency,
+            dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
+            on_transid_created=lambda transid, total, currency: _persist_purchase_transid(
+                db,
+                order,
+                state,
+                expected_steam_cents=expected_steam_cents,
+                service_steam_id=service_steam_id,
+                transid=transid,
+                total_cents=total,
+                currency=currency,
+            ),
+            on_finalize_audit=lambda record: _record_purchase_finalize_audit(
+                db,
+                order,
+                state,
+                expected_steam_cents=expected_steam_cents,
+                audit_record=record,
+            ),
+        )
+
+
+def _record_purchase_success(
+    db: Session,
+    order: GameOrder,
+    service_steam_id: str,
+    expected_steam_cents: int,
+    result: dict,
+) -> GameOrder:
+    if result.get("dry_run"):
+        order.purchase_status = PURCHASE_DRY_RUN
+        order.purchase_error = _PURCHASE_DRY_RUN_ERROR
+        order.updated_at = utc_now()
+        db.commit()
+        raise SteamServiceError(
+            _PURCHASE_DRY_RUN_ERROR,
+            status_code=409,
+            code="purchase_dry_run",
+        )
+
+    now = utc_now()
+    purchase_ref = str(result.get("transid") or "") or None
+    purchase_cents_val = result.get("total_cents")
+    purchase_currency_val = result.get("currency") or order.currency
+    purchase_err_val = (
+        None
+        if result.get("verified")
+        else "Purchase completed; Steam transaction verification is pending"
+    )
+    # 条件 UPDATE 落库 gifted，防止任何并发退款或异常状态被静默覆盖。
+    finalized = db.execute(
+        update(GameOrder)
+        .where(
+            GameOrder.id == order.id,
+            GameOrder.status == PAID,
+            GameOrder.purchase_status == PURCHASE_PURCHASING,
+        )
+        .values(
+            purchase_status=PURCHASE_PURCHASED,
+            purchase_reference=purchase_ref,
+            purchase_cents=purchase_cents_val,
+            purchase_currency=purchase_currency_val,
+            purchased_at=now,
+            purchase_error=purchase_err_val,
+            updated_at=now,
+            status=GIFTED,
+            gifted_at=now,
+            error=None,
+            reservation_released_at=func.coalesce(
+                GameOrder.reservation_released_at, now
+            ),
+        )
+        .execution_options(synchronize_session=False)
+    )
+    if finalized.rowcount != 1:
+        # Steam 已扣款但订单状态发生分歧：仅记录 purchase_status=purchased 与告警，不覆盖订单主状态。
+        db.execute(
+            update(GameOrder)
+            .where(GameOrder.id == order.id)
+            .values(
+                purchase_status=PURCHASE_PURCHASED,
+                purchase_reference=purchase_ref,
+                purchase_cents=purchase_cents_val,
+                purchase_currency=purchase_currency_val,
+                purchased_at=now,
+                updated_at=now,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        db.commit()
+        db.refresh(order)
+        logger.critical(
+            "Steam gift purchase succeeded for game order #%s (transid=%s) "
+            "but order status diverged to %s; manual reconciliation required",
+            order.id,
+            purchase_ref,
+            order.status,
+        )
+        return order
+    db.commit()
+    db.refresh(order)
+    service_accounts.optimistic_deduct_wallet_balance(
+        service_steam_id,
+        order.purchase_cents or expected_steam_cents,
+        reason="game_order_purchased",
+        db=db,
+    )
+    _publish_order_event(order, events.GAME_ORDER_GIFTED)
+    return order
+
+
 def _auto_purchase_gift(
     db: Session,
     order: GameOrder,
@@ -529,283 +957,42 @@ def _auto_purchase_gift(
     db.commit()
 
     service_steam_id = account.steam_id
-    purchase_status = order.purchase_status or PURCHASE_NONE
-
-    if purchase_status == PURCHASE_PURCHASED:
-        raise SteamServiceError(
-            _PURCHASE_CONFIRMED_WAITING_ERROR,
-            status_code=409,
-            code="purchase_pending_gift",
-        )
-    if purchase_status == PURCHASE_UNCONFIRMED or order.purchase_reference:
-        raise SteamServiceError(
-            _PURCHASE_UNCONFIRMED_ERROR,
-            status_code=409,
-            code="purchase_unconfirmed",
-        )
+    _assert_purchase_not_started(order)
 
     with _wallet_purchase_lock:
-        # 持锁后重新确认状态，避免两个请求同时进入扣款。
-        db.refresh(order)
-        purchase_status = order.purchase_status or PURCHASE_NONE
-        if purchase_status in (PURCHASE_PURCHASED, PURCHASE_UNCONFIRMED):
-            message = (
-                _PURCHASE_CONFIRMED_WAITING_ERROR
-                if purchase_status == PURCHASE_PURCHASED
-                else _PURCHASE_UNCONFIRMED_ERROR
-            )
-            raise SteamServiceError(
-                message,
-                status_code=409,
-                code=(
-                    "purchase_pending_gift"
-                    if purchase_status == PURCHASE_PURCHASED
-                    else "purchase_unconfirmed"
-                ),
-            )
-        if order.purchase_reference:
-            # 订单已记录 Steam 交易号（transid），说明曾进入或完成过最终扣款；
-            # 严禁再次建单扣款，必须转入 unconfirmed 由人工核对。
-            order.purchase_status = PURCHASE_UNCONFIRMED
-            order.purchase_error = (
-                order.purchase_error or _PURCHASE_UNCONFIRMED_ERROR
-            )[:500]
-            order.updated_at = utc_now()
-            db.commit()
-            raise SteamServiceError(
-                _PURCHASE_UNCONFIRMED_ERROR,
-                status_code=409,
-                code="purchase_unconfirmed",
-            )
-        if purchase_status == PURCHASE_PURCHASING:
-            age = utc_now() - ensure_utc(order.updated_at)
-            if age.total_seconds() < _PURCHASE_STALE_SECONDS:
-                raise SteamServiceError(
-                    _PURCHASE_IN_PROGRESS_ERROR,
-                    status_code=409,
-                    code="purchase_in_progress",
-                )
-            # 上一次进程在扣款途中中断；不能假设没扣款，转为人工核对。
-            order.purchase_status = PURCHASE_UNCONFIRMED
-            order.purchase_error = _PURCHASE_UNCONFIRMED_ERROR
-            order.updated_at = utc_now()
-            db.commit()
-            raise SteamServiceError(
-                _PURCHASE_UNCONFIRMED_ERROR,
-                status_code=409,
-                code="purchase_unconfirmed",
-            )
-
-        if (
-            STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS > 0
-            and (order.purchase_attempts or 0) >= STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS
-        ):
-            raise SteamServiceError(
-                _PURCHASE_ATTEMPTS_ERROR,
-                status_code=409,
-                code="purchase_attempt_limit",
-            )
-
-        # 同一服务账号同时只允许一笔扣款，避免 abortPendingTransactions 互相取消。
-        for other in db.scalars(
-            select(GameOrder).where(
-                GameOrder.service_steam_id == service_steam_id,
-                GameOrder.purchase_status == PURCHASE_PURCHASING,
-                GameOrder.id != order.id,
-            )
-        ).all():
-            age = utc_now() - ensure_utc(other.updated_at)
-            if age.total_seconds() < _PURCHASE_STALE_SECONDS:
-                raise SteamServiceError(
-                    _PURCHASE_IN_PROGRESS_ERROR,
-                    status_code=409,
-                    code="purchase_in_progress",
-                )
-
-        expected_steam_cents = _order_steam_price_cents(order)
-
-        if (
-            STEAM_GAME_AUTO_PURCHASE_MAX_CENTS > 0
-            and expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_MAX_CENTS
-        ):
-            raise SteamServiceError(
-                _PURCHASE_LIMIT_ERROR,
-                status_code=409,
-                code="purchase_limit_exceeded",
-            )
-
-        now_mono = time.monotonic()
-        last = _last_purchase_at.get(service_steam_id, 0.0)
-        if now_mono - last < STEAM_GAME_AUTO_PURCHASE_MIN_INTERVAL_SECONDS:
-            raise SteamServiceError(
-                _PURCHASE_RATE_LIMITED_ERROR,
-                status_code=409,
-                code="purchase_rate_limited",
-            )
-
-        # 原子领取扣款权：在 SQLite 上通过 BEGIN IMMEDIATE 跨进程串行化日限额检查与
-        # purchasing 状态领取；数据库的 uq_game_orders_active_purchase 还会保证同一服务账号只有一笔 purchasing。
-        try:
-            begin_immediate(db)
-            if STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS > 0:
-                spent = _today_purchased_cents(db, service_steam_id)
-                if spent + expected_steam_cents > STEAM_GAME_AUTO_PURCHASE_DAILY_LIMIT_CENTS:
-                    db.rollback()
-                    raise SteamServiceError(
-                        _PURCHASE_DAILY_LIMIT_ERROR,
-                        status_code=409,
-                        code="purchase_daily_limit",
-                    )
-
-            claimed = db.execute(
-                update(GameOrder)
-                .where(
-                    GameOrder.id == order.id,
-                    GameOrder.status == PAID,
-                    GameOrder.purchase_status.in_(
-                        (PURCHASE_NONE, PURCHASE_FAILED, PURCHASE_DRY_RUN)
-                    ),
-                    GameOrder.purchase_reference.is_(None),
-                )
-                .values(
-                    purchase_status=PURCHASE_PURCHASING,
-                    purchase_attempts=GameOrder.purchase_attempts + 1,
-                    purchase_error=None,
-                    updated_at=utc_now(),
-                )
-                .execution_options(synchronize_session=False)
-            )
-            if claimed.rowcount != 1:
-                db.rollback()
-                raise SteamServiceError(
-                    _PURCHASE_IN_PROGRESS_ERROR,
-                    status_code=409,
-                    code="purchase_in_progress",
-                )
-            db.commit()
-        except IntegrityError as exc:
-            # 另一笔订单已经处于 purchasing；唯一索引兜底。
-            db.rollback()
-            raise SteamServiceError(
-                _PURCHASE_IN_PROGRESS_ERROR,
-                status_code=409,
-                code="purchase_in_progress",
-            ) from exc
-        db.refresh(order)
+        expected_steam_cents, now_mono = _guard_auto_purchase_locked(
+            db, order, service_steam_id
+        )
+        _claim_purchase_attempt(db, order, service_steam_id, expected_steam_cents)
         # 无论成败都记录本次尝试，避免失败后被立刻重复触发、频繁打 Steam。
         _last_purchase_at[service_steam_id] = now_mono
 
-        try:
-            package_id, bundle_id = _resolve_order_target(order)
-            access_token = service_accounts.store_webapi_token(account)
-        except SteamServiceError as exc:
-            order.purchase_status = PURCHASE_FAILED
-            order.purchase_error = exc.detail[:500]
-            order.updated_at = utc_now()
-            db.commit()
-            raise
-
-        finalize_started = False
-        recorded_transid: str | None = None
-
-        def _persist_transid_before_finalize(
-            transid: str, total_cents: int | None, currency: str | None
-        ) -> None:
-            nonlocal finalize_started, recorded_transid
-            clean_transid = str(transid or "").strip()[:64] or None
-            finalize_started = True
-            recorded_transid = clean_transid
-            now_ts = utc_now()
-            db.execute(
-                update(GameOrder)
-                .where(
-                    GameOrder.id == order.id,
-                    GameOrder.purchase_status == PURCHASE_PURCHASING,
-                )
-                .values(
-                    purchase_reference=clean_transid,
-                    purchase_cents=total_cents,
-                    purchase_currency=(currency or order.currency),
-                    updated_at=now_ts,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            payment_lifecycle.record_payment_audit(
-                db,
-                event_type="steam_purchase_finalize_begin",
-                order_type="game",
-                order_id=order.id,
-                amount_cents=total_cents if total_cents is not None else expected_steam_cents,
-                voucher=clean_transid,
-                detail=json.dumps(
-                    {
-                        "service_steam_id": service_steam_id,
-                        "recipient_steam_id": order.recipient_steam_id,
-                        "transid": clean_transid,
-                        "total_cents": total_cents,
-                        "currency": currency or order.currency,
-                        "attempt": order.purchase_attempts,
-                    },
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-                commit=False,
-            )
-            db.commit()
-            db.refresh(order)
-
-        def _record_finalize_audit(audit_record: dict[str, object]) -> None:
-            payment_lifecycle.record_payment_audit(
-                db,
-                event_type="steam_purchase_finalize_result",
-                order_type="game",
-                order_id=order.id,
-                amount_cents=(
-                    audit_record.get("total_cents")
-                    if isinstance(audit_record.get("total_cents"), int)
-                    else expected_steam_cents
-                ),
-                voucher=str(audit_record.get("transid") or recorded_transid or "")[:128] or None,
-                detail=json.dumps(
-                    audit_record,
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                ),
-                commit=True,
-            )
+        package_id, bundle_id, access_token = _resolve_purchase_credentials(
+            db, order, account
+        )
+        state = _FinalizeState()
 
         try:
-            with _cart_lock_for(service_steam_id):
-                result = steam_service.purchase_gift_copy(
-                    order.app_id,
-                    package_id=package_id,
-                    bundle_id=bundle_id,
-                    recipient_steam_id=order.recipient_steam_id,
-                    recipient_name=friend.personaname,
-                    access_token=access_token,
-                    refresh_access_token=lambda: service_accounts.store_webapi_token(
-                        account, force=True
-                    ),
-                    checkout_session_loader=lambda force: service_accounts.checkout_session(
-                        account, force=force
-                    ),
-                    session_id=session_id,
-                    login_secure=login_secure,
-                    cookie_jar=service_accounts.cookie_jar(account),
-                    country=STEAM_GAME_AUTO_PURCHASE_COUNTRY or "CN",
-                    language="english",
-                    expected_cents=expected_steam_cents,
-                    expected_currency=order.currency,
-                    dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
-                    on_transid_created=_persist_transid_before_finalize,
-                    on_finalize_audit=_record_finalize_audit,
-                )
+            result = _run_purchase_gift_copy(
+                db,
+                order,
+                account,
+                friend,
+                package_id=package_id,
+                bundle_id=bundle_id,
+                access_token=access_token,
+                expected_steam_cents=expected_steam_cents,
+                service_steam_id=service_steam_id,
+                session_id=session_id,
+                login_secure=login_secure,
+                state=state,
+            )
         except SteamPurchaseNotCharged as exc:
             # 经 Steam 账户账单核验明确确认未扣款：落库 failed 并保留 transid 凭证，
             # 凭证非空配合 MAX_ATTEMPTS=1 可保证不会自动发起第二次扣款，需人工排查后重置。
             order.purchase_status = PURCHASE_FAILED
             order.purchase_reference = (
-                exc.transid or recorded_transid or order.purchase_reference
+                exc.transid or state.transid or order.purchase_reference
             )
             order.purchase_error = exc.detail[:500]
             order.updated_at = utc_now()
@@ -814,7 +1001,7 @@ def _auto_purchase_gift(
         except SteamPurchaseUnconfirmed as exc:
             order.purchase_status = PURCHASE_UNCONFIRMED
             order.purchase_reference = (
-                exc.transid or recorded_transid or order.purchase_reference
+                exc.transid or state.transid or order.purchase_reference
             )
             order.purchase_error = (exc.detail or _PURCHASE_UNCONFIRMED_ERROR)[:500]
             order.updated_at = utc_now()
@@ -825,10 +1012,10 @@ def _auto_purchase_gift(
                 code="purchase_unconfirmed",
             ) from exc
         except SteamServiceError as exc:
-            if finalize_started or recorded_transid or order.purchase_reference:
+            if state.started or state.transid or order.purchase_reference:
                 # 已进入 finalizetransaction 阶段：严禁降级为可重试 failed，统一转 unconfirmed。
                 order.purchase_status = PURCHASE_UNCONFIRMED
-                order.purchase_reference = recorded_transid or order.purchase_reference
+                order.purchase_reference = state.transid or order.purchase_reference
                 order.purchase_error = (exc.detail or _PURCHASE_UNCONFIRMED_ERROR)[:500]
                 order.updated_at = utc_now()
                 db.commit()
@@ -843,9 +1030,9 @@ def _auto_purchase_gift(
             db.commit()
             raise
         except Exception as exc:  # noqa: BLE001 - 未预期异常也不能让订单卡在 purchasing
-            if finalize_started or recorded_transid or order.purchase_reference:
+            if state.started or state.transid or order.purchase_reference:
                 order.purchase_status = PURCHASE_UNCONFIRMED
-                order.purchase_reference = recorded_transid or order.purchase_reference
+                order.purchase_reference = state.transid or order.purchase_reference
                 order.purchase_error = (
                     f"Automatic purchase unconfirmed after unexpected error: {type(exc).__name__}"
                 )[:500]
@@ -864,87 +1051,13 @@ def _auto_purchase_gift(
                 "Automatic purchase failed", status_code=502, code="purchase_failed"
             ) from exc
 
-        if result.get("dry_run"):
-            order.purchase_status = PURCHASE_DRY_RUN
-            order.purchase_error = _PURCHASE_DRY_RUN_ERROR
-            order.updated_at = utc_now()
-            db.commit()
-            raise SteamServiceError(
-                _PURCHASE_DRY_RUN_ERROR,
-                status_code=409,
-                code="purchase_dry_run",
-            )
-
-        now = utc_now()
-        purchase_ref = str(result.get("transid") or "") or None
-        purchase_cents_val = result.get("total_cents")
-        purchase_currency_val = result.get("currency") or order.currency
-        purchase_err_val = (
-            None
-            if result.get("verified")
-            else "Purchase completed; Steam transaction verification is pending"
-        )
-        # 条件 UPDATE 落库 gifted，防止任何并发退款或异常状态被静默覆盖。
-        finalized = db.execute(
-            update(GameOrder)
-            .where(
-                GameOrder.id == order.id,
-                GameOrder.status == PAID,
-                GameOrder.purchase_status == PURCHASE_PURCHASING,
-            )
-            .values(
-                purchase_status=PURCHASE_PURCHASED,
-                purchase_reference=purchase_ref,
-                purchase_cents=purchase_cents_val,
-                purchase_currency=purchase_currency_val,
-                purchased_at=now,
-                purchase_error=purchase_err_val,
-                updated_at=now,
-                status=GIFTED,
-                gifted_at=now,
-                error=None,
-                reservation_released_at=func.coalesce(
-                    GameOrder.reservation_released_at, now
-                ),
-            )
-            .execution_options(synchronize_session=False)
-        )
-        if finalized.rowcount != 1:
-            # Steam 已扣款但订单状态发生分歧：仅记录 purchase_status=purchased 与告警，不覆盖订单主状态。
-            db.execute(
-                update(GameOrder)
-                .where(GameOrder.id == order.id)
-                .values(
-                    purchase_status=PURCHASE_PURCHASED,
-                    purchase_reference=purchase_ref,
-                    purchase_cents=purchase_cents_val,
-                    purchase_currency=purchase_currency_val,
-                    purchased_at=now,
-                    updated_at=now,
-                )
-                .execution_options(synchronize_session=False)
-            )
-            db.commit()
-            db.refresh(order)
-            logger.critical(
-                "Steam gift purchase succeeded for game order #%s (transid=%s) "
-                "but order status diverged to %s; manual reconciliation required",
-                order.id,
-                purchase_ref,
-                order.status,
-            )
-            return order
-        db.commit()
-        db.refresh(order)
-        service_accounts.optimistic_deduct_wallet_balance(
+        return _record_purchase_success(
+            db,
+            order,
             service_steam_id,
-            order.purchase_cents or expected_steam_cents,
-            reason="game_order_purchased",
-            db=db,
+            expected_steam_cents,
+            result,
         )
-        _publish_order_event(order, events.GAME_ORDER_GIFTED)
-        return order
-
 
 # --- 服务账号好友关系 ---
 
