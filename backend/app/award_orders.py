@@ -1953,7 +1953,7 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> AwardOrder:
         )
         app_cache.invalidate(tags=("award_showcase",))
         _publish_order_event(order, events.AWARD_ORDER_CANCELLED)
-        payment_lifecycle.close_alipay_trade_best_effort(
+        payment_lifecycle.enqueue_alipay_trade_close(
             "award", order, reason="user_cancel"
         )
         return order
@@ -2008,7 +2008,7 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
         _publish_order_event(
             order, events.AWARD_ORDER_CANCELLED, reason="steam_unbound"
         )
-        payment_lifecycle.close_alipay_trade_best_effort(
+        payment_lifecycle.enqueue_alipay_trade_close(
             "award", order, reason="steam_unbound"
         )
     return len(actually_cancelled)
@@ -2063,7 +2063,7 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
         _publish_order_event(
             order, events.AWARD_ORDER_CANCELLED, reason="expired"
         )
-        payment_lifecycle.close_alipay_trade_best_effort(
+        payment_lifecycle.enqueue_alipay_trade_close(
             "award", order, reason="expired"
         )
     return len(actually_expired)

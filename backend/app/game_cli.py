@@ -122,8 +122,10 @@ def _reset_order_purchase_state(
             return 1
         previous_purchase = order.purchase_status
         previous_status = order.status
+        previous_reference = order.purchase_reference
 
         # 原子条件 UPDATE：绝不覆盖并发进入 purchasing / purchased / refunding 的订单，杜绝重复扣款。
+        # 仅在运维确认未扣款并经本命令显式重置时，才一并清空 purchase_reference（旧值写入审计日志）。
         updated = db.execute(
             update(GameOrder)
             .where(
@@ -134,6 +136,7 @@ def _reset_order_purchase_state(
             .values(
                 purchase_status=GamePurchaseStatus.FAILED.value,
                 purchase_attempts=0,
+                purchase_reference=None,
                 purchase_error=audit_note,
                 updated_at=utc_now(),
             )
@@ -148,6 +151,19 @@ def _reset_order_purchase_state(
                 file=sys.stderr,
             )
             return 1
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type=f"cli:{command_name}",
+            order_type="game",
+            order_id=order_id,
+            operator=operator,
+            voucher=previous_reference,
+            detail=(
+                f"prev_status={previous_status}; prev_purchase={previous_purchase}; "
+                f"prev_reference={previous_reference or '-'}; reason={clean_reason}"
+            ),
+            commit=False,
+        )
         db.commit()
     logger.warning(
         "CLI audit: command=%s order_id=%s operator=%s prev_status=%s prev_purchase=%s reason=%s",
@@ -217,9 +233,12 @@ def refund(
     reason: str | None = None,
     offline: bool = False,
     force: bool = False,
+    voucher: str | None = None,
+    refund_amount_cents: int | None = None,
 ) -> int:
     """对未送出的已支付订单发起支付宝原路退款或线下人工退款记账，并释放余额预扣。"""
 
+    operator = _current_operator()
     with SessionLocal() as db:
         order = db.get(GameOrder, order_id)
         if order is None:
@@ -233,6 +252,9 @@ def refund(
                 reason=reason,
                 offline=offline,
                 force=force,
+                refund_amount_cents=refund_amount_cents,
+                operator=f"cli:{operator}",
+                voucher=voucher,
             )
         except AppError as exc:
             print(f"Refund failed: {exc.detail}", file=sys.stderr)
@@ -271,6 +293,17 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Bypass purchase_status guard after operator verified Steam wallet was not charged",
     )
+    refund_parser.add_argument(
+        "--voucher",
+        default=None,
+        help="Offline refund voucher/receipt reference (e.g. Alipay portal refund serial)",
+    )
+    refund_parser.add_argument(
+        "--amount-cents",
+        type=int,
+        default=None,
+        help="Optional partial refund amount in cents",
+    )
     clear_parser = subparsers.add_parser(
         "clear-unconfirmed",
         help="Reset an unconfirmed purchase after the operator verified Steam did not charge",
@@ -305,6 +338,8 @@ def main(argv: list[str] | None = None) -> int:
             reason=args.reason,
             offline=args.offline,
             force=args.force,
+            voucher=args.voucher,
+            refund_amount_cents=args.amount_cents,
         )
     if args.command == "clear-unconfirmed":
         return clear_unconfirmed(

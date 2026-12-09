@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import timedelta, timezone
 import json
 import logging
 from typing import Any
@@ -28,6 +29,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import (
+    alipay_service,
     award_orders,
     award_service,
     config,
@@ -328,6 +330,42 @@ def _process_pending_refund_tasks(db: Session) -> None:
     except Exception:
         logger.exception("Cancelled-order late payment reconciliation failed")
         db.rollback()
+    _run_daily_alipay_bill_reconciliation(db)
+
+
+def _run_daily_alipay_bill_reconciliation(db: Session) -> None:
+    """每日北京时间整点后自动执行前一日（T+1）支付宝账单下载与本地订单流水交叉核对。"""
+
+    if not config.ALIPAY_BILL_RECONCILE_ENABLED:
+        return
+    if not alipay_service.is_alipay_enabled():
+        return
+
+    beijing_now = utc_now().astimezone(timezone(timedelta(hours=8)))
+    if beijing_now.hour < int(config.ALIPAY_BILL_RECONCILE_HOUR):
+        return
+
+    bill_date = (beijing_now.date() - timedelta(days=1)).isoformat()
+    cache_key = f"alipay:daily_bill_reconciled:{bill_date}"
+    if app_cache.get(cache_key) is not None:
+        return
+
+    try:
+        summary = payment_lifecycle.reconcile_alipay_bill_for_date(db, bill_date)
+        ttl = 86400.0 if summary.bill_available else 3600.0
+        app_cache.set(cache_key, "done" if summary.bill_available else "pending", ttl=ttl, use_redis=False)
+        logger.info(
+            "Daily Alipay T+1 bill reconciliation (%s): available=%s records=%s matched=%s discrepancies=%s",
+            bill_date,
+            summary.bill_available,
+            summary.total_bill_records,
+            summary.matched_count,
+            summary.discrepancy_count,
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Daily Alipay T+1 bill reconciliation failed for %s", bill_date)
+        db.rollback()
+        app_cache.set(cache_key, "retry", ttl=1800.0, use_redis=False)
 
 
 def _cleanup_email_verification_codes(db: Session) -> None:

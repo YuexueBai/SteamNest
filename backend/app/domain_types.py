@@ -119,6 +119,7 @@ class RefundTaskStatus(StrEnum):
     PENDING = "pending"
     SUCCEEDED = "succeeded"
     EXHAUSTED = "exhausted"
+    MANUAL_REVIEW = "manual_review"
 
 
 class AwardOrderItemStatus(StrEnum):

@@ -495,6 +495,8 @@ class AlipayCheckoutOut(BaseModel):
     pc_mode: Literal["embed", "redirect"] | None = None
     pay_url: str
     form_html: str
+    form_action: str | None = None
+    form_fields: dict[str, str] | None = None
     embed_pay_url: str | None = None
     embed_form_html: str | None = None
     expires_at: UtcDatetime | None = None
@@ -516,6 +518,18 @@ class AdminRefundRequest(BaseModel):
     reason: str | None = Field(default=None, max_length=256)
     offline: bool = False
     force: bool = False
+    voucher: str | None = Field(default=None, max_length=128)
+    refund_amount_cents: int | None = Field(default=None, gt=0)
+
+
+class RefundBreakdownOut(BaseModel):
+    order_price_cents: int
+    requested_refund_cents: int
+    is_partial: bool
+    delivered_items: int = 0
+    undelivered_items: int = 0
+    delivered_points: int = 0
+    undelivered_points: int = 0
 
 
 class AdminRefundOut(BaseModel):
@@ -527,7 +541,53 @@ class AdminRefundOut(BaseModel):
     refund_reason: str | None = None
     alipay_refunded: bool = False
     already_refunded: bool = False
+    refund_breakdown: RefundBreakdownOut | None = None
     message: str
+
+
+class PaymentAuditLogOut(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    event_type: str
+    order_type: str | None = None
+    order_id: int | None = None
+    out_trade_no: str | None = None
+    out_request_no: str | None = None
+    amount_cents: int | None = None
+    operator: str | None = None
+    voucher: str | None = None
+    detail: str | None = None
+    created_at: UtcDatetime
+
+
+class BillReconcileRequest(BaseModel):
+    bill_date: Annotated[
+        str,
+        StringConstraints(
+            strip_whitespace=True,
+            pattern=r"^\d{4}-\d{2}-\d{2}$",
+        ),
+    ]
+
+
+class BillReconcileDiscrepancyOut(BaseModel):
+    kind: str
+    out_trade_no: str
+    order_type: str | None = None
+    order_id: int | None = None
+    alipay_amount_cents: int | None = None
+    local_amount_cents: int | None = None
+    detail: str
+
+
+class BillReconcileOut(BaseModel):
+    bill_date: str
+    bill_available: bool
+    total_bill_records: int
+    matched_count: int
+    discrepancy_count: int
+    discrepancies: list[BillReconcileDiscrepancyOut] = Field(default_factory=list)
 
 
 # --- Steam 社区奖励 ---

@@ -18,6 +18,7 @@ from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
     features,
     maintenance,
     models,
+    payment_lifecycle,
 )
 from app.database import (
     Base,
@@ -84,6 +85,7 @@ async def lifespan(_app: FastAPI):
             await game_retry_task
         # 优雅停机：刷出 Kafka 缓冲事件，关闭本地履约线程池、Redis、媒体管线与 HTTP 连接池。
         award_orders.shutdown()
+        payment_lifecycle.shutdown()
         events.close_producer()
         redis_store.close()
         avatar_store.shutdown()

@@ -610,3 +610,25 @@ class RefundTask(Base):
     completed_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+
+
+class PaymentAuditLog(Base):
+    """支付与退款关键事件审计表（验签/金额异常、在线/离线退款、CLI 重置、T+1 账单对账）。"""
+
+    __tablename__ = "payment_audit_logs"
+    __table_args__ = (
+        Index("ix_payment_audit_logs_order", "order_type", "order_id"),
+        Index("ix_payment_audit_logs_event_created", "event_type", "created_at"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    event_type: Mapped[str] = mapped_column(String(64), nullable=False)
+    order_type: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    order_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    out_trade_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    out_request_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    amount_cents: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    operator: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    voucher: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    detail: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)

@@ -7,6 +7,7 @@
 """
 
 import asyncio
+import json
 import logging
 import math
 import secrets
@@ -58,7 +59,11 @@ from app.models import (
     SteamAccount,
 )
 from app.security import ensure_utc, utc_now
-from app.steam_service import SteamPurchaseUnconfirmed, SteamServiceError
+from app.steam_service import (
+    SteamPurchaseNotCharged,
+    SteamPurchaseUnconfirmed,
+    SteamServiceError,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -550,7 +555,7 @@ def _auto_purchase_gift(
             status_code=409,
             code="purchase_pending_gift",
         )
-    if purchase_status == PURCHASE_UNCONFIRMED:
+    if purchase_status == PURCHASE_UNCONFIRMED or order.purchase_reference:
         raise SteamServiceError(
             _PURCHASE_UNCONFIRMED_ERROR,
             status_code=409,
@@ -575,6 +580,20 @@ def _auto_purchase_gift(
                     if purchase_status == PURCHASE_PURCHASED
                     else "purchase_unconfirmed"
                 ),
+            )
+        if order.purchase_reference:
+            # 订单已记录 Steam 交易号（transid），说明曾进入或完成过最终扣款；
+            # 严禁再次建单扣款，必须转入 unconfirmed 由人工核对。
+            order.purchase_status = PURCHASE_UNCONFIRMED
+            order.purchase_error = (
+                order.purchase_error or _PURCHASE_UNCONFIRMED_ERROR
+            )[:500]
+            order.updated_at = utc_now()
+            db.commit()
+            raise SteamServiceError(
+                _PURCHASE_UNCONFIRMED_ERROR,
+                status_code=409,
+                code="purchase_unconfirmed",
             )
         if purchase_status == PURCHASE_PURCHASING:
             age = utc_now() - ensure_utc(order.updated_at)
@@ -664,6 +683,7 @@ def _auto_purchase_gift(
                     GameOrder.purchase_status.in_(
                         (PURCHASE_NONE, PURCHASE_FAILED, PURCHASE_DRY_RUN)
                     ),
+                    GameOrder.purchase_reference.is_(None),
                 )
                 .values(
                     purchase_status=PURCHASE_PURCHASING,
@@ -703,6 +723,75 @@ def _auto_purchase_gift(
             db.commit()
             raise
 
+        finalize_started = False
+        recorded_transid: str | None = None
+
+        def _persist_transid_before_finalize(
+            transid: str, total_cents: int | None, currency: str | None
+        ) -> None:
+            nonlocal finalize_started, recorded_transid
+            clean_transid = str(transid or "").strip()[:64] or None
+            finalize_started = True
+            recorded_transid = clean_transid
+            now_ts = utc_now()
+            db.execute(
+                update(GameOrder)
+                .where(
+                    GameOrder.id == order.id,
+                    GameOrder.purchase_status == PURCHASE_PURCHASING,
+                )
+                .values(
+                    purchase_reference=clean_transid,
+                    purchase_cents=total_cents,
+                    purchase_currency=(currency or order.currency),
+                    updated_at=now_ts,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            payment_lifecycle.record_payment_audit(
+                db,
+                event_type="steam_purchase_finalize_begin",
+                order_type="game",
+                order_id=order.id,
+                amount_cents=total_cents if total_cents is not None else expected_steam_cents,
+                voucher=clean_transid,
+                detail=json.dumps(
+                    {
+                        "service_steam_id": service_steam_id,
+                        "recipient_steam_id": order.recipient_steam_id,
+                        "transid": clean_transid,
+                        "total_cents": total_cents,
+                        "currency": currency or order.currency,
+                        "attempt": order.purchase_attempts,
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                commit=False,
+            )
+            db.commit()
+            db.refresh(order)
+
+        def _record_finalize_audit(audit_record: dict[str, object]) -> None:
+            payment_lifecycle.record_payment_audit(
+                db,
+                event_type="steam_purchase_finalize_result",
+                order_type="game",
+                order_id=order.id,
+                amount_cents=(
+                    audit_record.get("total_cents")
+                    if isinstance(audit_record.get("total_cents"), int)
+                    else expected_steam_cents
+                ),
+                voucher=str(audit_record.get("transid") or recorded_transid or "")[:128] or None,
+                detail=json.dumps(
+                    audit_record,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                commit=True,
+            )
+
         try:
             with _cart_lock_for(service_steam_id):
                 result = steam_service.purchase_gift_copy(
@@ -726,11 +815,26 @@ def _auto_purchase_gift(
                     expected_cents=expected_steam_cents,
                     expected_currency=order.currency,
                     dry_run=STEAM_GAME_AUTO_PURCHASE_DRY_RUN,
+                    on_transid_created=_persist_transid_before_finalize,
+                    on_finalize_audit=_record_finalize_audit,
                 )
+        except SteamPurchaseNotCharged as exc:
+            # 经 Steam 账户账单核验明确确认未扣款：落库 failed 并保留 transid 凭证，
+            # 凭证非空配合 MAX_ATTEMPTS=1 可保证不会自动发起第二次扣款，需人工排查后重置。
+            order.purchase_status = PURCHASE_FAILED
+            order.purchase_reference = (
+                exc.transid or recorded_transid or order.purchase_reference
+            )
+            order.purchase_error = exc.detail[:500]
+            order.updated_at = utc_now()
+            db.commit()
+            raise
         except SteamPurchaseUnconfirmed as exc:
             order.purchase_status = PURCHASE_UNCONFIRMED
-            order.purchase_reference = exc.transid
-            order.purchase_error = _PURCHASE_UNCONFIRMED_ERROR
+            order.purchase_reference = (
+                exc.transid or recorded_transid or order.purchase_reference
+            )
+            order.purchase_error = (exc.detail or _PURCHASE_UNCONFIRMED_ERROR)[:500]
             order.updated_at = utc_now()
             db.commit()
             raise SteamServiceError(
@@ -739,12 +843,37 @@ def _auto_purchase_gift(
                 code="purchase_unconfirmed",
             ) from exc
         except SteamServiceError as exc:
+            if finalize_started or recorded_transid or order.purchase_reference:
+                # 已进入 finalizetransaction 阶段：严禁降级为可重试 failed，统一转 unconfirmed。
+                order.purchase_status = PURCHASE_UNCONFIRMED
+                order.purchase_reference = recorded_transid or order.purchase_reference
+                order.purchase_error = (exc.detail or _PURCHASE_UNCONFIRMED_ERROR)[:500]
+                order.updated_at = utc_now()
+                db.commit()
+                raise SteamServiceError(
+                    _PURCHASE_UNCONFIRMED_ERROR,
+                    status_code=409,
+                    code="purchase_unconfirmed",
+                ) from exc
             order.purchase_status = PURCHASE_FAILED
             order.purchase_error = exc.detail[:500]
             order.updated_at = utc_now()
             db.commit()
             raise
         except Exception as exc:  # noqa: BLE001 - 未预期异常也不能让订单卡在 purchasing
+            if finalize_started or recorded_transid or order.purchase_reference:
+                order.purchase_status = PURCHASE_UNCONFIRMED
+                order.purchase_reference = recorded_transid or order.purchase_reference
+                order.purchase_error = (
+                    f"Automatic purchase unconfirmed after unexpected error: {type(exc).__name__}"
+                )[:500]
+                order.updated_at = utc_now()
+                db.commit()
+                raise SteamServiceError(
+                    _PURCHASE_UNCONFIRMED_ERROR,
+                    status_code=409,
+                    code="purchase_unconfirmed",
+                ) from exc
             order.purchase_status = PURCHASE_FAILED
             order.purchase_error = f"Automatic purchase failed: {type(exc).__name__}"[:500]
             order.updated_at = utc_now()
@@ -1776,6 +1905,9 @@ def retry_paid_orders_once(limit: int = 5) -> int:
         now = utc_now()
         for order in orders:
             purchase_status = order.purchase_status or PURCHASE_NONE
+            # 已有 Steam 交易号（transid）但未确认完成的订单绝不自动重试，防止重复扣款。
+            if purchase_status != PURCHASE_PURCHASED and order.purchase_reference:
+                continue
             if (
                 purchase_status != PURCHASE_PURCHASED
                 and STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS > 0
@@ -1868,7 +2000,7 @@ def cancel_order(db: Session, user_id: int, order_id: int) -> GameOrder:
         order.service_steam_id, "game_order_cancelled", db=db
     )
     _publish_order_event(order, events.GAME_ORDER_CANCELLED)
-    payment_lifecycle.close_alipay_trade_best_effort("game", order, reason="user_cancel")
+    payment_lifecycle.enqueue_alipay_trade_close("game", order, reason="user_cancel")
     return order
 
 
@@ -1931,7 +2063,7 @@ def expire_pending_orders(db: Session, user_id: int | None = None) -> int:
         _publish_order_event(
             order, events.GAME_ORDER_CANCELLED, reason="expired"
         )
-        payment_lifecycle.close_alipay_trade_best_effort("game", order, reason="expired")
+        payment_lifecycle.enqueue_alipay_trade_close("game", order, reason="expired")
     return len(actually_expired)
 
 
@@ -1988,7 +2120,7 @@ def cancel_pending_orders_for_user(db: Session, user_id: int) -> int:
         _publish_order_event(
             order, events.GAME_ORDER_CANCELLED, reason="steam_unbound"
         )
-        payment_lifecycle.close_alipay_trade_best_effort(
+        payment_lifecycle.enqueue_alipay_trade_close(
             "game", order, reason="steam_unbound"
         )
     return len(actually_cancelled)

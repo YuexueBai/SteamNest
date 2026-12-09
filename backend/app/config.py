@@ -198,6 +198,42 @@ ALIPAY_REFUND_RETRY_MAX_ATTEMPTS = int(
 ALIPAY_REFUND_RETRY_BASE_SECONDS = float(
     os.getenv("ALIPAY_REFUND_RETRY_BASE_SECONDS", "30")
 )
+# 是否允许 localhost/127.0.0.1 作为 return_origin / quit_url（生产默认关闭，仅沙箱或显式开启时放行）。
+_ALIPAY_LOCALHOST_RAW = os.getenv("ALIPAY_ALLOW_LOCALHOST_ORIGINS", "").strip().lower()
+ALIPAY_ALLOW_LOCALHOST_ORIGINS = (
+    _ALIPAY_LOCALHOST_RAW in ("1", "true", "yes", "on")
+    if _ALIPAY_LOCALHOST_RAW
+    else ALIPAY_IS_SANDBOX
+)
+# 支付公共接口防滥用与速率限制配置（0 表示不限流）。
+ALIPAY_NOTIFY_MAX_BODY_BYTES = int(
+    os.getenv("ALIPAY_NOTIFY_MAX_BODY_BYTES", "65536")
+)
+ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE", "30")
+)
+ALIPAY_SYNC_RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("ALIPAY_SYNC_RATE_LIMIT_PER_MINUTE", "60")
+)
+ALIPAY_SYNC_MIN_INTERVAL_SECONDS = float(
+    os.getenv("ALIPAY_SYNC_MIN_INTERVAL_SECONDS", "1.5")
+)
+ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE", "60")
+)
+ALIPAY_NOTIFY_RATE_LIMIT_PER_MINUTE = int(
+    os.getenv("ALIPAY_NOTIFY_RATE_LIMIT_PER_MINUTE", "300")
+)
+# 后台异步关单线程池并发数，避免取消/过期关单阻塞主请求或维护循环。
+ALIPAY_CLOSE_WORKERS = int(os.getenv("ALIPAY_CLOSE_WORKERS", "2"))
+# T+1 支付宝每日账单自动对账（生产默认开启，沙箱默认关闭；北京时间整点触发）。
+_ALIPAY_BILL_RECONCILE_RAW = os.getenv("ALIPAY_BILL_RECONCILE_ENABLED", "").strip().lower()
+ALIPAY_BILL_RECONCILE_ENABLED = (
+    _ALIPAY_BILL_RECONCILE_RAW in ("1", "true", "yes", "on")
+    if _ALIPAY_BILL_RECONCILE_RAW
+    else (not ALIPAY_IS_SANDBOX)
+)
+ALIPAY_BILL_RECONCILE_HOUR = int(os.getenv("ALIPAY_BILL_RECONCILE_HOUR", "10"))
 
 # --- 自动购买（服务账号 Steam 钱包扣款）---
 # 默认开启：支付成功后如果没有可赠送的库存副本，后端会用服务账号钱包自动购买。
@@ -229,9 +265,9 @@ STEAM_GAME_AUTO_PURCHASE_COUNTRY = (
 STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS = float(
     os.getenv("STEAM_GAME_AUTO_PURCHASE_TIMEOUT_SECONDS", "45")
 )
-# 同一订单自动扣款的最大尝试次数；达到后需运维核对并重置。0 表示不限制。
+# 同一订单自动扣款的最大尝试次数；默认严格为 1，达到后需人工核对并重置。0 表示不限制。
 STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS = int(
-    os.getenv("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS", "3")
+    os.getenv("STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS", "1")
 )
 # 后台补偿扫描 paid 订单的间隔（秒）；覆盖回调后台任务丢失、进程重启等情况。
 STEAM_GAME_AUTO_PURCHASE_RETRY_INTERVAL_SECONDS = float(
@@ -425,6 +461,22 @@ if ALIPAY_REFUND_RETRY_MAX_ATTEMPTS < 1:
     raise ValueError("ALIPAY_REFUND_RETRY_MAX_ATTEMPTS must be at least 1")
 if ALIPAY_REFUND_RETRY_BASE_SECONDS <= 0:
     raise ValueError("ALIPAY_REFUND_RETRY_BASE_SECONDS must be greater than zero")
+if ALIPAY_NOTIFY_MAX_BODY_BYTES < 1024:
+    raise ValueError("ALIPAY_NOTIFY_MAX_BODY_BYTES must be at least 1024")
+if ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE < 0:
+    raise ValueError("ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE must be zero or greater")
+if ALIPAY_SYNC_RATE_LIMIT_PER_MINUTE < 0:
+    raise ValueError("ALIPAY_SYNC_RATE_LIMIT_PER_MINUTE must be zero or greater")
+if ALIPAY_SYNC_MIN_INTERVAL_SECONDS < 0:
+    raise ValueError("ALIPAY_SYNC_MIN_INTERVAL_SECONDS must be zero or greater")
+if ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE < 0:
+    raise ValueError("ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE must be zero or greater")
+if ALIPAY_NOTIFY_RATE_LIMIT_PER_MINUTE < 0:
+    raise ValueError("ALIPAY_NOTIFY_RATE_LIMIT_PER_MINUTE must be zero or greater")
+if ALIPAY_CLOSE_WORKERS < 1:
+    raise ValueError("ALIPAY_CLOSE_WORKERS must be at least 1")
+if ALIPAY_BILL_RECONCILE_HOUR < 0 or ALIPAY_BILL_RECONCILE_HOUR > 23:
+    raise ValueError("ALIPAY_BILL_RECONCILE_HOUR must be between 0 and 23")
 
 # --- 基础设施：Redis / Kafka（Docker Compose 提供）---
 # 两者均可选：留空时对应集成完全关闭，直接在本机运行 uvicorn 不受影响。

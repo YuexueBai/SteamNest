@@ -11,18 +11,22 @@
 
 from __future__ import annotations
 
+from collections import deque
 from datetime import datetime
 import logging
 import re
+import threading
+import time
 from typing import Literal
-from urllib.parse import parse_qsl, urlencode, urlparse
+from urllib.parse import parse_qsl, unquote_plus, urlencode, urlparse
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request, status
 from fastapi.responses import PlainTextResponse, RedirectResponse
 from sqlalchemy.orm import Session
 
 import app.alipay_service as alipay_service
 import app.award_orders as award_orders
+import app.email_verification as email_verification
 import app.game_orders as game_orders
 import app.payment_lifecycle as payment_lifecycle
 from app import config
@@ -31,6 +35,7 @@ from app.database import get_db
 from app.dependencies import get_current_user
 from app.domain_types import AwardOrderStatus, GameOrderStatus
 from app.framework.contracts import AppError
+from app.framework.metrics import metrics_registry
 from app.models import AwardOrder, GameOrder, User
 from app.schemas import (
     AlipayCheckoutOut,
@@ -50,6 +55,109 @@ _MOBILE_UA_RE = re.compile(
     r"(?:Mobile|Android|iPhone|iPad|iPod|HarmonyOS|Windows Phone)",
     re.IGNORECASE,
 )
+_RAW_CHARSET_RE = re.compile(rb"(?:^|&)charset=([^&]+)", re.IGNORECASE)
+_CT_CHARSET_RE = re.compile(r"charset=([A-Za-z0-9_-]+)", re.IGNORECASE)
+_MAX_NOTIFY_FIELDS = 128
+
+
+class _SlidingWindowRateLimiter:
+    """线程安全的轻量滑动窗口限流器（固定上限防内存膨胀）。"""
+
+    def __init__(self, *, window_seconds: float = 60.0, max_buckets: int = 4096) -> None:
+        self._window = window_seconds
+        self._max_buckets = max_buckets
+        self._lock = threading.Lock()
+        self._hits: dict[str, deque[float]] = {}
+
+    def allow(self, key: str, limit: int) -> bool:
+        if limit <= 0:
+            return True
+        now = time.monotonic()
+        cutoff = now - self._window
+        with self._lock:
+            if len(self._hits) >= self._max_buckets and key not in self._hits:
+                # 清理已过期的桶，防止大量随机 IP 撑爆内存。
+                stale_keys = [
+                    k for k, dq in self._hits.items() if not dq or dq[-1] <= cutoff
+                ]
+                for k in stale_keys:
+                    self._hits.pop(k, None)
+                if len(self._hits) >= self._max_buckets:
+                    oldest_key = next(iter(self._hits))
+                    self._hits.pop(oldest_key, None)
+            dq = self._hits.get(key)
+            if dq is None:
+                dq = deque()
+                self._hits[key] = dq
+            while dq and dq[0] <= cutoff:
+                dq.popleft()
+            if len(dq) >= limit:
+                return False
+            dq.append(now)
+            return True
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+
+
+_payment_rate_limiter = _SlidingWindowRateLimiter(window_seconds=60.0)
+_sync_throttle_lock = threading.Lock()
+_sync_recent_cache: dict[tuple[int, str, int], tuple[float, AlipaySyncOut]] = {}
+_SYNC_CACHE_MAX_ENTRIES = 2048
+
+
+def reset_payment_rate_limits() -> None:
+    """清理进程内支付限流与 sync 节流缓存（供测试或运维重置）。"""
+
+    _payment_rate_limiter.reset()
+    with _sync_throttle_lock:
+        _sync_recent_cache.clear()
+
+
+def _enforce_rate_limit(bucket: str, limit: int) -> None:
+    if not _payment_rate_limiter.allow(bucket, limit):
+        metrics_registry.record_payment_event("rate_limited")
+        raise AppError(
+            "Too many payment requests; please try again shortly",
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            code="rate_limited",
+        )
+
+
+def _get_cached_sync_result(
+    user_id: int, order_type: str, order_id: int
+) -> AlipaySyncOut | None:
+    min_interval = float(config.ALIPAY_SYNC_MIN_INTERVAL_SECONDS)
+    if min_interval <= 0:
+        return None
+    now = time.monotonic()
+    with _sync_throttle_lock:
+        entry = _sync_recent_cache.get((user_id, order_type, order_id))
+        if entry is None:
+            return None
+        cached_at, cached_result = entry
+        if now - cached_at < min_interval:
+            return cached_result
+        _sync_recent_cache.pop((user_id, order_type, order_id), None)
+        return None
+
+
+def _store_cached_sync_result(
+    user_id: int, order_type: str, order_id: int, result: AlipaySyncOut
+) -> None:
+    min_interval = float(config.ALIPAY_SYNC_MIN_INTERVAL_SECONDS)
+    if min_interval <= 0:
+        return
+    now = time.monotonic()
+    with _sync_throttle_lock:
+        if len(_sync_recent_cache) >= _SYNC_CACHE_MAX_ENTRIES:
+            cutoff = now - min_interval
+            for k in [k for k, (ts, _) in _sync_recent_cache.items() if ts <= cutoff]:
+                _sync_recent_cache.pop(k, None)
+            if len(_sync_recent_cache) >= _SYNC_CACHE_MAX_ENTRIES:
+                _sync_recent_cache.pop(next(iter(_sync_recent_cache)), None)
+        _sync_recent_cache[(user_id, order_type, order_id)] = (now, result)
 
 
 def _is_mobile_user_agent(user_agent: str | None) -> bool:
@@ -82,7 +190,12 @@ def _resolve_quit_url(
     if quit_url:
         candidate = quit_url.strip()
         parsed = urlparse(candidate)
-        if parsed.scheme in ("http", "https") and parsed.netloc:
+        if (
+            parsed.scheme in ("http", "https")
+            and parsed.netloc
+            and parsed.username is None
+            and parsed.password is None
+        ):
             origin = f"{parsed.scheme}://{parsed.netloc}"
             if _is_allowed_origin(origin):
                 return candidate[:400]
@@ -91,25 +204,37 @@ def _resolve_quit_url(
 
 
 def _is_allowed_origin(origin: str) -> bool:
-    """仅允许本机开发地址或与已配置前端/回跳地址同源的 origin，避免开放重定向。"""
+    """仅允许已配置同源 origin（生产强制 HTTPS）；仅沙箱或显式允许时才放行 localhost。"""
 
     parsed = urlparse(origin)
-    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+    if (
+        parsed.scheme.lower() not in ("http", "https")
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
         return False
     if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
         return False
 
+    allow_local = bool(config.ALIPAY_IS_SANDBOX or config.ALIPAY_ALLOW_LOCALHOST_ORIGINS)
     host = parsed.hostname.lower()
     if host in _LOCAL_HOSTS:
-        return True
+        return allow_local
+
+    if not allow_local and parsed.scheme.lower() != "https":
+        return False
 
     allowed_origins: set[str] = set()
     for configured in (config.ALIPAY_FRONTEND_URL, config.ALIPAY_RETURN_URL):
         if not configured:
             continue
         p = urlparse(configured)
-        if p.scheme and p.netloc:
-            allowed_origins.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
+        if not p.scheme or not p.netloc or p.username is not None or p.password is not None:
+            continue
+        if not allow_local and p.scheme.lower() != "https":
+            continue
+        allowed_origins.add(f"{p.scheme.lower()}://{p.netloc.lower()}")
     return f"{parsed.scheme.lower()}://{parsed.netloc.lower()}" in allowed_origins
 
 
@@ -122,12 +247,23 @@ def _resolve_return_url(return_origin: str | None) -> str:
 
 
 def _resolve_frontend_base(request: Request) -> str:
-    """根据配置或当前请求推导前端根地址，供回跳后重定向到 ``/account``。"""
+    """根据配置或受信任请求头推导前端根地址（仅 TRUST_PROXY_HEADERS=true 时读取转发头）。"""
 
     if config.ALIPAY_FRONTEND_URL:
         return config.ALIPAY_FRONTEND_URL.rstrip("/")
-    scheme = (request.headers.get("x-forwarded-proto") or request.url.scheme or "http").split(",")[0].strip()
-    host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    if config.TRUST_PROXY_HEADERS:
+        scheme = (
+            request.headers.get("x-forwarded-proto") or request.url.scheme or "http"
+        ).split(",")[0].strip()
+        host = (
+            request.headers.get("x-forwarded-host")
+            or request.headers.get("host")
+            or request.url.netloc
+            or ""
+        ).split(",")[0].strip()
+    else:
+        scheme = (request.url.scheme or "http").strip()
+        host = (request.headers.get("host") or request.url.netloc or "").split(",")[0].strip()
     if host:
         candidate = f"{scheme}://{host}"
         if _is_allowed_origin(candidate):
@@ -288,6 +424,9 @@ def create_alipay_checkout(
 ) -> AlipayCheckoutOut:
     """为指定待支付订单发起支付宝官方收银台下单（电脑网站支付 / 手机网站支付）。"""
 
+    _enforce_rate_limit(
+        f"checkout:u:{current_user.id}", config.ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE
+    )
     client = _require_alipay_ready()
     order = _load_order_for_user(db, current_user.id, payload.order_type, payload.order_id)
 
@@ -361,6 +500,8 @@ def create_alipay_checkout(
             pc_mode=None,
             pay_url=wap_res.pay_url,
             form_html=wap_res.form_html,
+            form_action=wap_res.form_action,
+            form_fields=wap_res.params,
             embed_pay_url=None,
             embed_form_html=None,
             expires_at=order.expires_at,
@@ -384,7 +525,7 @@ def create_alipay_checkout(
         notify_url=config.ALIPAY_NOTIFY_URL or None,
         expires_at=order.expires_at,
         qr_pay_mode="4",
-        qrcode_width=payload.qr_width or 220,
+        qrcode_width=payload.qr_width or 200,
     )
     return AlipayCheckoutOut(
         order_type=payload.order_type,
@@ -396,6 +537,8 @@ def create_alipay_checkout(
         pc_mode=config.ALIPAY_PC_MODE,  # type: ignore[arg-type]
         pay_url=redirect_res.pay_url,
         form_html=redirect_res.form_html,
+        form_action=redirect_res.form_action,
+        form_fields=redirect_res.params,
         embed_pay_url=embed_res.pay_url,
         embed_form_html=embed_res.form_html,
         expires_at=order.expires_at,
@@ -416,6 +559,9 @@ def sync_alipay_order(
 ) -> AlipaySyncOut:
     """向支付宝主动查单；确认已支付后幂等落库并触发后台履约。"""
 
+    _enforce_rate_limit(
+        f"sync:u:{current_user.id}", config.ALIPAY_SYNC_RATE_LIMIT_PER_MINUTE
+    )
     client = _require_alipay_ready()
     order = _load_order_for_user(db, current_user.id, order_type, order_id)
     out_trade_no = alipay_service.build_out_trade_no(order_type, order.id, order.created_at)
@@ -541,9 +687,33 @@ def sync_alipay_order(
             message="订单已取消。",
         )
 
+    is_locally_overdue = (
+        order.expires_at is not None and ensure_utc(order.expires_at) <= utc_now()
+    )
+    if not is_locally_overdue:
+        cached_sync = _get_cached_sync_result(current_user.id, order_type, order.id)
+        if cached_sync is not None and cached_sync.order_status == order.status:
+            return cached_sync
+
     query_res = client.query_trade(out_trade_no=out_trade_no)
     if not query_res.exists:
-        return AlipaySyncOut(
+        if is_locally_overdue:
+            if order_type == "game":
+                game_orders.expire_pending_orders(db, user_id=current_user.id)
+            else:
+                award_orders.expire_pending_orders(db, user_id=current_user.id)
+            db.refresh(order)
+            return AlipaySyncOut(
+                order_type=order_type,
+                order_id=order.id,
+                out_trade_no=out_trade_no,
+                paid=False,
+                order_status=order.status,
+                trade_status="TRADE_CLOSED",
+                trade_no=None,
+                message="订单已超时关闭，请重新下单。",
+            )
+        unpaid_out = AlipaySyncOut(
             order_type=order_type,
             order_id=order.id,
             out_trade_no=out_trade_no,
@@ -553,6 +723,8 @@ def sync_alipay_order(
             trade_no=None,
             message="支付宝尚未收到该订单付款，请在收银台完成支付。",
         )
+        _store_cached_sync_result(current_user.id, order_type, order.id, unpaid_out)
+        return unpaid_out
 
     if query_res.paid:
         if query_res.total_amount_cents != int(order.price_cents):
@@ -629,7 +801,24 @@ def sync_alipay_order(
             message=paid_message,
         )
 
-    return AlipaySyncOut(
+    if is_locally_overdue:
+        if order_type == "game":
+            game_orders.expire_pending_orders(db, user_id=current_user.id)
+        else:
+            award_orders.expire_pending_orders(db, user_id=current_user.id)
+        db.refresh(order)
+        return AlipaySyncOut(
+            order_type=order_type,
+            order_id=order.id,
+            out_trade_no=out_trade_no,
+            paid=False,
+            order_status=order.status,
+            trade_status=query_res.trade_status or "TRADE_CLOSED",
+            trade_no=query_res.trade_no,
+            message="订单已超时关闭，请重新下单。",
+        )
+
+    pending_out = AlipaySyncOut(
         order_type=order_type,
         order_id=order.id,
         out_trade_no=out_trade_no,
@@ -639,6 +828,8 @@ def sync_alipay_order(
         trade_no=query_res.trade_no,
         message=f"当前支付宝交易状态：{query_res.trade_status or 'WAIT_BUYER_PAY'}，尚未支付完成。",
     )
+    _store_cached_sync_result(current_user.id, order_type, order.id, pending_out)
+    return pending_out
 
 
 @router.get("/alipay/return")
@@ -650,6 +841,17 @@ def alipay_return(
     """支付宝同步回跳：RSA2 验签 + 主动查单复核 + 幂等确认付款 + 重定向回前端账号中心。"""
 
     frontend_base = _resolve_frontend_base(request)
+    client_ip = email_verification.extract_client_ip(request) or "unknown"
+    if not _payment_rate_limiter.allow(
+        f"return:ip:{client_ip}", config.ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE
+    ):
+        metrics_registry.record_payment_event("rate_limited")
+        return RedirectResponse(
+            url=_build_frontend_redirect(
+                frontend_base, payment="error", reason="rate_limited"
+            ),
+            status_code=status.HTTP_302_FOUND,
+        )
     if not alipay_service.is_alipay_configured():
         return RedirectResponse(
             url=_build_frontend_redirect(
@@ -687,6 +889,54 @@ def alipay_return(
                 order_id=order_id,
                 payment="error",
                 reason="app_id_mismatch",
+            ),
+            status_code=status.HTTP_302_FOUND,
+        )
+
+    if not client.settings.is_sandbox and not client.settings.seller_id:
+        payment_lifecycle.emit_payment_alert(
+            "missing_seller_id",
+            "Production Alipay return received while ALIPAY_SELLER_ID is not configured",
+            out_trade_no=out_trade_no,
+        )
+        return RedirectResponse(
+            url=_build_frontend_redirect(
+                frontend_base,
+                order_type=order_type,
+                order_id=order_id,
+                payment="error",
+                reason="not_configured",
+            ),
+            status_code=status.HTTP_302_FOUND,
+        )
+
+    returned_seller_id = params.get("seller_id", "").strip()
+    seller_mismatch = bool(
+        client.settings.seller_id
+        and (
+            (not client.settings.is_sandbox and returned_seller_id != client.settings.seller_id)
+            or (returned_seller_id and returned_seller_id != client.settings.seller_id)
+        )
+    )
+    if seller_mismatch:
+        logger.warning("Alipay return seller_id mismatch: %s", returned_seller_id)
+        metrics_registry.record_payment_event("return_seller_mismatch")
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type="return_seller_mismatch",
+            order_type=order_type,
+            order_id=order_id,
+            out_trade_no=out_trade_no,
+            detail=f"expected={client.settings.seller_id}; actual={returned_seller_id}",
+            commit=True,
+        )
+        return RedirectResponse(
+            url=_build_frontend_redirect(
+                frontend_base,
+                order_type=order_type,
+                order_id=order_id,
+                payment="error",
+                reason="seller_id_mismatch",
             ),
             status_code=status.HTTP_302_FOUND,
         )
@@ -850,20 +1100,92 @@ def alipay_return(
     )
 
 
-def _parse_alipay_form(raw_body: bytes) -> dict[str, str]:
-    for encoding in ("utf-8", "gb18030"):
+def _parse_alipay_form(
+    raw_body: bytes, content_type: str | None = None
+) -> dict[str, str]:
+    """按支付宝回调声明的 charset（表单字段或 Content-Type）解析表单参数，确保 GBK/GB18030 与 UTF-8 验签字节一致。"""
+
+    declared: str | None = None
+    match = _RAW_CHARSET_RE.search(raw_body)
+    if match:
+        try:
+            declared = unquote_plus(match.group(1).decode("ascii", errors="ignore")).strip()
+        except Exception:  # noqa: BLE001
+            declared = None
+    if not declared and content_type:
+        ct_match = _CT_CHARSET_RE.search(content_type)
+        if ct_match:
+            declared = ct_match.group(1).strip()
+
+    preferred = alipay_service.normalize_alipay_charset(declared) if declared else None
+    ordered_encodings = list(dict.fromkeys(enc for enc in (preferred, "utf-8", "gb18030") if enc))
+
+    for encoding in ordered_encodings:
         try:
             text = raw_body.decode(encoding)
-            return dict(parse_qsl(text, keep_blank_values=True))
+            pairs = parse_qsl(
+                text,
+                keep_blank_values=True,
+                encoding=encoding,
+                errors="strict",
+            )
+            if len(pairs) > _MAX_NOTIFY_FIELDS:
+                raise AppError(
+                    "Too many form fields in Alipay notify",
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    code="alipay_notify_too_many_fields",
+                )
+            return dict(pairs)
         except UnicodeDecodeError:
             continue
-    return dict(parse_qsl(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True))
+
+    text = raw_body.decode("utf-8", errors="replace")
+    pairs = parse_qsl(
+        text, keep_blank_values=True, encoding="utf-8", errors="replace"
+    )
+    if len(pairs) > _MAX_NOTIFY_FIELDS:
+        raise AppError(
+            "Too many form fields in Alipay notify",
+            status_code=status.HTTP_400_BAD_REQUEST,
+            code="alipay_notify_too_many_fields",
+        )
+    return dict(pairs)
 
 
 async def _read_raw_request_body(request: Request) -> bytes:
-    """异步读取原始请求体，随后把同步 DB / 验签逻辑交由 FastAPI 线程池执行，避免阻塞事件循环。"""
+    """流式读取并限制原始请求体大小，同时施加 IP 限流，防止匿名大包消耗内存/CPU。"""
 
-    return await request.body()
+    client_ip = email_verification.extract_client_ip(request) or "unknown"
+    _enforce_rate_limit(
+        f"notify:ip:{client_ip}", config.ALIPAY_NOTIFY_RATE_LIMIT_PER_MINUTE
+    )
+
+    max_bytes = int(config.ALIPAY_NOTIFY_MAX_BODY_BYTES)
+    content_length = request.headers.get("content-length")
+    if content_length and content_length.strip().isdigit():
+        if int(content_length.strip()) > max_bytes:
+            metrics_registry.record_payment_event("notify_payload_too_large")
+            raise AppError(
+                "Alipay notify payload exceeds maximum allowed size",
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                code="payload_too_large",
+            )
+
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        total += len(chunk)
+        if total > max_bytes:
+            metrics_registry.record_payment_event("notify_payload_too_large")
+            raise AppError(
+                "Alipay notify payload exceeds maximum allowed size",
+                status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                code="payload_too_large",
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 @router.post("/alipay/notify", response_class=PlainTextResponse)
@@ -871,47 +1193,107 @@ def alipay_notify(
     background: BackgroundTasks,
     raw_body: bytes = Depends(_read_raw_request_body),
     db: Session = Depends(get_db),
+    content_type: str | None = Header(default=None, alias="Content-Type"),
 ) -> PlainTextResponse:
     """支付宝服务器异步通知：线程池内完成 RSA2 验签 + 核对商户/金额 + 原子入账，履约与晚到退款全异步。"""
+
+    metrics_registry.record_payment_event("notify_received")
+
+    if len(raw_body) > int(config.ALIPAY_NOTIFY_MAX_BODY_BYTES):
+        metrics_registry.record_payment_event("notify_payload_too_large")
+        return PlainTextResponse("failure", status_code=status.HTTP_413_CONTENT_TOO_LARGE)
 
     if not alipay_service.is_alipay_configured():
         return PlainTextResponse("failure", status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     client = alipay_service.get_alipay_client()
-    params = _parse_alipay_form(raw_body)
+    ct_header = content_type if isinstance(content_type, str) else None
+    try:
+        params = _parse_alipay_form(raw_body, content_type=ct_header)
+    except AppError as exc:
+        metrics_registry.record_payment_event("notify_malformed")
+        logger.warning("Alipay notify rejected while parsing form: %s", exc.detail)
+        return PlainTextResponse("failure", status_code=status.HTTP_400_BAD_REQUEST)
+
     out_trade_no = params.get("out_trade_no", "").strip()
 
     if not client.verify_callback_params(params):
         logger.warning("Alipay notify signature verification failed: out_trade_no=%s", out_trade_no)
+        metrics_registry.record_payment_event("notify_sig_failed")
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type="notify_sig_failed",
+            out_trade_no=out_trade_no or None,
+            detail=f"charset={params.get('charset') or 'utf-8'}",
+            commit=True,
+        )
         return PlainTextResponse("failure", status_code=status.HTTP_400_BAD_REQUEST)
 
     if params.get("app_id", "").strip() != client.settings.app_id:
         logger.warning("Alipay notify app_id mismatch: %s", params.get("app_id"))
+        metrics_registry.record_payment_event("notify_app_id_mismatch")
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type="notify_app_id_mismatch",
+            out_trade_no=out_trade_no or None,
+            detail=f"actual={params.get('app_id')}",
+            commit=True,
+        )
         return PlainTextResponse("failure", status_code=status.HTTP_400_BAD_REQUEST)
+
+    if not client.settings.is_sandbox and not client.settings.seller_id:
+        payment_lifecycle.emit_payment_alert(
+            "missing_seller_id",
+            "Production Alipay notify rejected because ALIPAY_SELLER_ID is not configured",
+            out_trade_no=out_trade_no,
+        )
+        return PlainTextResponse("failure", status_code=status.HTTP_503_SERVICE_UNAVAILABLE)
 
     if client.settings.seller_id and params.get("seller_id", "").strip() != client.settings.seller_id:
         logger.warning("Alipay notify seller_id mismatch: %s", params.get("seller_id"))
+        metrics_registry.record_payment_event("notify_seller_mismatch")
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type="notify_seller_mismatch",
+            out_trade_no=out_trade_no or None,
+            detail=f"expected={client.settings.seller_id}; actual={params.get('seller_id')}",
+            commit=True,
+        )
         return PlainTextResponse("failure", status_code=status.HTTP_400_BAD_REQUEST)
 
     loaded = _load_order_by_out_trade_no(db, out_trade_no)
     if loaded is None:
         logger.warning("Alipay notify for unknown out_trade_no: %s", out_trade_no)
+        metrics_registry.record_payment_event("notify_order_not_found")
         return PlainTextResponse("failure", status_code=status.HTTP_404_NOT_FOUND)
 
     order_type, order = loaded
     notified_cents = alipay_service.parse_amount_to_cents(params.get("total_amount"))
     if notified_cents != int(order.price_cents):
-        logger.error(
-            "Alipay notify amount mismatch: out_trade_no=%s expected=%s actual=%s",
-            out_trade_no,
-            order.price_cents,
-            notified_cents,
+        metrics_registry.record_payment_event("notify_amount_mismatch")
+        payment_lifecycle.record_payment_audit(
+            db,
+            event_type="notify_amount_mismatch",
+            order_type=order_type,
+            order_id=order.id,
+            out_trade_no=out_trade_no,
+            amount_cents=notified_cents,
+            detail=f"expected={order.price_cents}; actual={notified_cents}",
+            commit=True,
+        )
+        payment_lifecycle.emit_payment_alert(
+            "notify_amount_mismatch",
+            f"Alipay notify amount mismatch for {order_type} order #{order.id}",
+            out_trade_no=out_trade_no,
+            expected_cents=int(order.price_cents),
+            actual_cents=notified_cents,
         )
         return PlainTextResponse("failure", status_code=status.HTTP_400_BAD_REQUEST)
 
     trade_status = params.get("trade_status", "").strip().upper()
     if trade_status in alipay_service.PAID_TRADE_STATUSES:
         if _is_order_refunded(order_type, order) or _is_order_refunding(order_type, order):
+            metrics_registry.record_payment_event("notify_succeeded")
             return PlainTextResponse("success")
         payment_ref = params.get("trade_no", "").strip() or out_trade_no
         gmt_payment = alipay_service.parse_alipay_beijing_time(params.get("gmt_payment"))
@@ -945,11 +1327,16 @@ def alipay_notify(
                         order_type,
                         order.id,
                     )
+                    metrics_registry.record_payment_event("notify_late_refund_scheduled")
                     return PlainTextResponse("success")
+            metrics_registry.record_payment_event("notify_confirm_failed")
             return PlainTextResponse("failure", status_code=status.HTTP_409_CONFLICT)
+        metrics_registry.record_payment_event("notify_succeeded")
         return PlainTextResponse("success")
 
     if trade_status == "TRADE_CLOSED":
+        metrics_registry.record_payment_event("notify_succeeded")
         return PlainTextResponse("success")
 
+    metrics_registry.record_payment_event("notify_succeeded")
     return PlainTextResponse("success")

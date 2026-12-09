@@ -31,6 +31,10 @@ logger = logging.getLogger(__name__)
 _MAX_REDIRECTS = 10
 _DEFAULT_POOL_SIZE = 16
 _IDLE_CONN_TTL_SECONDS = 45.0
+# 只有严格安全的只读方法才默认允许在复用陈旧 Keep-Alive 连接时透明重发一次；
+# POST / PATCH / PUT / DELETE 等非安全或非幂等请求默认严禁底层透明重试，
+# 防止「上游已扣款但读响应前断连」被放大成重复提交。
+_DEFAULT_IDEMPOTENT_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 
 @dataclass(frozen=True)
@@ -199,7 +203,11 @@ class _HostPool:
             )
         return http.client.HTTPConnection(self.host, self.port, timeout=timeout)
 
-    def acquire(self, timeout: float) -> tuple[http.client.HTTPConnection, bool]:
+    def acquire(
+        self, timeout: float, *, allow_reuse: bool = True
+    ) -> tuple[http.client.HTTPConnection, bool]:
+        if not allow_reuse:
+            return self._create(timeout), False
         now = time.monotonic()
         while True:
             try:
@@ -302,6 +310,8 @@ class HttpGateway:
         headers: dict[str, str],
         body: bytes | None,
         timeout: float,
+        *,
+        idempotent: bool | None = None,
     ) -> tuple[int, Message, bytes]:
         parsed = urlparse(url)
         scheme = parsed.scheme.lower()
@@ -328,9 +338,21 @@ class HttpGateway:
                 target = f"{target}?{parsed.query}"
 
         pool = self._pool_for(scheme, parsed.hostname, port, proxy)
+        allow_retry = (
+            bool(idempotent)
+            if idempotent is not None
+            else (method.upper() in _DEFAULT_IDEMPOTENT_METHODS)
+        )
+        max_attempts = 2 if allow_retry else 1
 
-        for attempt in range(2):
-            conn, reused = pool.acquire(timeout)
+        for attempt in range(max_attempts):
+            # 非幂等请求（allow_retry=False，如所有 POST）直接新建干净连接，
+            # 既杜绝复用陈旧 Keep-Alive 连接导致的 RemoteDisconnected，又杜绝底层透明重发。
+            conn, reused = (
+                pool.acquire(timeout)
+                if allow_retry
+                else pool.acquire(timeout, allow_reuse=False)
+            )
             try:
                 conn.request(method, target, body=body, headers=req_headers)
                 resp = conn.getresponse()
@@ -348,8 +370,8 @@ class HttpGateway:
                     conn.close()
                 except Exception:  # noqa: BLE001
                     pass
-                # 仅当复用了陈旧 Keep-Alive 连接时透明重连一次。
-                if reused and attempt == 0:
+                # 仅当请求允许幂等重试且复用了陈旧 Keep-Alive 连接时才透明重连一次。
+                if allow_retry and reused and attempt == 0:
                     continue
                 raise HttpTransportError(f"Unable to reach upstream: {exc}", status_code=502) from exc
             except TimeoutError as exc:
@@ -378,6 +400,7 @@ class HttpGateway:
         timeout: float = 10.0,
         cookie_jar: CookieJar | None = None,
         follow_redirects: bool = True,
+        idempotent: bool | None = None,
     ) -> HttpResponse:
         current_url = build_url(url, params)
         current_method = method.upper()
@@ -401,7 +424,12 @@ class HttpGateway:
                     req_headers = dict(adapter.header_items())
 
                 status_code, msg, raw = self._send_once(
-                    current_method, current_url, req_headers, current_body, timeout
+                    current_method,
+                    current_url,
+                    req_headers,
+                    current_body,
+                    timeout,
+                    idempotent=idempotent,
                 )
                 final_status = status_code
                 if cookie_jar is not None and adapter is not None:
@@ -467,6 +495,7 @@ class HttpGateway:
         *,
         timeout: float = 10.0,
         cookie_jar: CookieJar | None = None,
+        idempotent: bool | None = None,
     ) -> tuple[bytes, str]:
         """兼容已有 `urllib.request.Request` 调用方，直接复用本长连接池。"""
 
@@ -481,6 +510,7 @@ class HttpGateway:
             data=bytes(body) if body is not None else None,
             timeout=timeout,
             cookie_jar=cookie_jar,
+            idempotent=idempotent,
         )
         return resp.body, resp.url
 

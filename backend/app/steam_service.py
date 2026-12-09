@@ -8,6 +8,7 @@ Steam 官方只提供好友列表/玩家资料的 Web API；余额读取、自�
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 import json
+import logging
 import re
 import time
 from datetime import datetime, timezone
@@ -42,6 +43,7 @@ _BROWSER_USER_AGENT = (
 _FRIEND_LIST_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetFriendList/v1/"
 _PLAYER_SUMMARIES_URL = f"{STEAM_WEB_API_BASE}/ISteamUser/GetPlayerSummaries/v2/"
 _STORE_HOST = urlparse(STEAM_STORE_BASE).hostname or "store.steampowered.com"
+logger = logging.getLogger(__name__)
 # 结账页面与商店页分开部署；自动购买同时兼容 checkout 与 store 两个入口。
 _STEAM_CHECKOUT_BASE = "https://checkout.steampowered.com"
 
@@ -161,6 +163,7 @@ def _request(
     opener=None,
     *,
     cookie_jar: CookieJar | None = None,
+    idempotent: bool | None = None,
 ) -> tuple[bytes, str]:
     """执行请求（底层复用 Keep-Alive 长连接池），统一转换为 SteamServiceError。"""
 
@@ -170,6 +173,7 @@ def _request(
             request,
             timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS,
             cookie_jar=jar,
+            idempotent=idempotent,
         )
     except HttpTransportError as exc:
         if exc.upstream_status is not None:
@@ -1835,7 +1839,7 @@ def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
 #   3. POST checkout.steampowered.com/checkout/inittransaction  初始化钱包直发礼物交易
 #   4. GET  checkout.steampowered.com/checkout/getfinalprice/   复核最终实扣金额与可支付状态
 #   5. POST checkout.steampowered.com/checkout/finalizetransaction  完成钱包扣款并直接送出礼物
-#   6. GET  store.steampowered.com/api/gettransactionstatus/    校验交易状态（审计）
+#   6. GET  checkout.steampowered.com/checkout/gettransactionstatus/ 权威校验交易状态
 # 调用方必须把提交后无法确认的失败视为「未完成」，保留订单与预扣，绝不自动重复扣款。
 
 _ACCOUNT_CART_BASE = f"{STEAM_WEB_API_BASE}/IAccountCartService"
@@ -1886,9 +1890,48 @@ _STEAM_CURRENCY_CODES: dict[int, str] = {
 class SteamPurchaseUnconfirmed(SteamServiceError):
     """结账已提交但无法确认结果；调用方不得自动重试扣款。"""
 
-    def __init__(self, detail: str, transid: str | None = None) -> None:
+    def __init__(
+        self,
+        detail: str,
+        transid: str | None = None,
+        *,
+        finalize_payload: dict | None = None,
+        status_payload: dict | None = None,
+        billing_result: dict | None = None,
+    ) -> None:
         super().__init__(detail, status_code=502, code="purchase_unconfirmed")
         self.transid = transid
+        self.finalize_payload = (
+            dict(finalize_payload) if isinstance(finalize_payload, dict) else None
+        )
+        self.status_payload = (
+            dict(status_payload) if isinstance(status_payload, dict) else None
+        )
+        self.billing_result = (
+            dict(billing_result) if isinstance(billing_result, dict) else None
+        )
+
+
+class SteamPurchaseNotCharged(SteamServiceError):
+    """已执行一次结账提交，且经 Steam 账户账单核验确认未发生扣款。"""
+
+    def __init__(
+        self,
+        detail: str,
+        transid: str | None = None,
+        *,
+        finalize_payload: dict | None = None,
+        billing_result: dict | None = None,
+        code: str = "purchase_not_charged",
+    ) -> None:
+        super().__init__(detail, status_code=502, code=code)
+        self.transid = transid
+        self.finalize_payload = (
+            dict(finalize_payload) if isinstance(finalize_payload, dict) else None
+        )
+        self.billing_result = (
+            dict(billing_result) if isinstance(billing_result, dict) else None
+        )
 
 
 def _success_flag(value: object) -> bool:
@@ -1939,6 +1982,7 @@ _PURCHASE_RESULT_MESSAGES = {
     24: "Recipient does not own the required base game for this DLC",
     25: "Steam wallet country mismatch; the gift cannot be purchased in this region",
     26: "The Steam wallet balance is not enough to complete the purchase",
+    53: "Steam temporarily rate-limited this service account due to too many recent purchase attempts; try again later or switch service accounts",
     70: "Recipient already owns this item or part of this bundle",
     73: "Steam rejected the gift checkout parameters or currency",
 }
@@ -1961,7 +2005,7 @@ def _purchase_detail(payload: dict, fallback: str) -> str:
 def _classify_checkout_error(
     payload: dict, fallback: str, *, default_code: str = "purchase_init_failed"
 ) -> SteamServiceError:
-    """将 Steam checkout 错误码分类为语义化的 SteamServiceError（透传 detail=24/70/10/26）。"""
+    """将 Steam checkout 错误码分类为语义化的 SteamServiceError（透传 detail=24/70/10/26/53）。"""
 
     detail_code = _as_int(payload.get("purchaseresultdetail"))
     if detail_code == 24:
@@ -1994,6 +2038,12 @@ def _classify_checkout_error(
             _PURCHASE_RESULT_MESSAGES[26],
             status_code=409,
             code="insufficient_balance",
+        )
+    if detail_code == 53:
+        return SteamServiceError(
+            _PURCHASE_RESULT_MESSAGES[53],
+            status_code=429,
+            code="steam_purchase_rate_limited",
         )
     return SteamServiceError(
         _purchase_detail(payload, fallback),
@@ -2056,8 +2106,13 @@ def _purchase_request_json(
     params: dict[str, object] | None = None,
     jar: CookieJar,
     timeout: float | None = None,
+    idempotent: bool | None = None,
 ) -> dict:
-    """带结账/商店 CookieJar 的 JSON 请求；登录跳转与非 JSON 响应统一视为失败。"""
+    """带结账/商店 CookieJar 的 JSON 请求；登录跳转与非 JSON 响应统一视为失败。
+
+    所有 POST 结账请求（inittransaction / finalizetransaction）默认 ``idempotent=False``，
+    严禁底层 HTTP 连接池在断连时透明重发。
+    """
 
     host = urlparse(url).hostname or _STORE_HOST
     headers = {
@@ -2078,10 +2133,14 @@ def _purchase_request_json(
         headers=headers,
         method=method,
     )
+    effective_idempotent = (
+        idempotent if idempotent is not None else (method.upper() in ("GET", "HEAD"))
+    )
     body, final_url = _request(
         request,
         timeout=timeout,
         cookie_jar=jar,
+        idempotent=effective_idempotent,
     )
     if "/login" in (final_url or "") or "login.steampowered.com" in (final_url or ""):
         raise SteamServiceError(
@@ -2113,6 +2172,7 @@ def _account_cart_post(
     input_obj: dict[str, object] | None = None,
     *,
     timeout: float | None = None,
+    idempotent: bool = False,
 ) -> dict:
     """调用 Steam 现代账户购物车接口 ``IAccountCartService/<endpoint>/v1/``。"""
 
@@ -2131,7 +2191,11 @@ def _account_cart_post(
         },
         method="POST",
     )
-    raw, _ = _request(request, timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS)
+    raw, _ = _request(
+        request,
+        timeout=timeout or STEAM_HTTP_TIMEOUT_SECONDS,
+        idempotent=idempotent,
+    )
     try:
         payload = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -2275,6 +2339,369 @@ def _extract_quoted_packages(price_payload: dict) -> list[dict]:
     return packages
 
 
+_ACCOUNT_HISTORY_URL = f"{STEAM_STORE_BASE}/account/history/?l=english"
+_HISTORY_ROW_RE = re.compile(
+    r'<tr\b[^>]*class="[^"]*\bwallet_table_row\b[^"]*"[^>]*>.*?</tr>',
+    re.IGNORECASE | re.DOTALL,
+)
+_HISTORY_TRANSID_RE = re.compile(r"transid=(\d+)", re.IGNORECASE)
+_HISTORY_RECIPIENT_RE = re.compile(
+    r"steamcommunity\.com/profiles/(\d{17})", re.IGNORECASE
+)
+_HISTORY_SIGNED_MONEY_RE = re.compile(r"([+-])?\s*[^\d+-]*(\d[\d,]*(?:\.\d{1,2})?)")
+
+
+def _extract_history_cell(row_html: str, class_token: str) -> tuple[str, str]:
+    """抽取账单行中指定 class 的 <td>，返回 ``(class_attr, inner_html)``。"""
+
+    match = re.search(
+        rf'<td\b[^>]*class="([^"]*\b{re.escape(class_token)}\b[^"]*)"[^>]*>(.*?)</td>',
+        row_html,
+        re.IGNORECASE | re.DOTALL,
+    )
+    if not match:
+        return "", ""
+    return match.group(1), match.group(2)
+
+
+def _parse_signed_money_cents(text: str | None) -> int | None:
+    """解析 Steam 账单中的带符号金额文本（如 '-¥ 228.00' -> -22800，'+¥ 69.00' -> 6900）。"""
+
+    if not text:
+        return None
+    cleaned = _html_text(text) or ""
+    if not cleaned:
+        return None
+    match = _HISTORY_SIGNED_MONEY_RE.search(cleaned)
+    if not match:
+        return None
+    sign = -1 if match.group(1) == "-" else 1
+    number_str = match.group(2).replace(",", "")
+    if "." in number_str:
+        cents = _money_to_cents(number_str)
+    else:
+        try:
+            cents = int(number_str) * 100
+        except ValueError:
+            cents = None
+    if cents is None:
+        return None
+    return sign * cents
+
+
+def parse_account_purchase_history(html: str) -> tuple[list[dict[str, object]], bool]:
+    """解析 Steam 商店账户账单页（``/account/history/?l=english``）。
+
+    返回 ``(entries, table_found)``。``table_found`` 表示页面确实是有效的账单页
+    （用于区分「有效账单里查无此交易」与「抓到了登录页/错误页」）。
+    """
+
+    if not html:
+        return [], False
+    rows = _HISTORY_ROW_RE.findall(html)
+    table_found = bool(rows) or ("wallet_history_table" in html)
+    entries: list[dict[str, object]] = []
+
+    for row_html in rows:
+        transid_match = _HISTORY_TRANSID_RE.search(row_html)
+        transid = transid_match.group(1) if transid_match else None
+
+        _, date_inner = _extract_history_cell(row_html, "wht_date")
+        items_cls, items_inner = _extract_history_cell(row_html, "wht_items")
+        type_cls, type_inner = _extract_history_cell(row_html, "wht_type")
+        total_cls, total_inner = _extract_history_cell(row_html, "wht_total")
+        _, change_inner = _extract_history_cell(row_html, "wht_wallet_change")
+        _, balance_inner = _extract_history_cell(row_html, "wht_wallet_balance")
+
+        first_item_div = re.search(r"<div\b[^>]*>(.*?)</div>", items_inner, re.IGNORECASE | re.DOTALL)
+        item_title = (
+            (_html_text(first_item_div.group(1)) or "")
+            if first_item_div
+            else (_html_text(items_inner) or "")
+        )
+        recipient_match = _HISTORY_RECIPIENT_RE.search(items_inner)
+        recipient_steam_id = recipient_match.group(1) if recipient_match else None
+
+        type_divs = re.findall(r"<div\b[^>]*>(.*?)</div>", type_inner, re.IGNORECASE | re.DOTALL)
+        type_text = (_html_text(type_divs[0]) or "") if type_divs else (_html_text(type_inner) or "")
+        payment_match = re.search(
+            r'<div\b[^>]*class="[^"]*wth_payment[^"]*"[^>]*>(.*?)</div>',
+            type_inner,
+            re.IGNORECASE | re.DOTALL,
+        )
+        payment_text = (_html_text(payment_match.group(1)) or "") if payment_match else ""
+
+        total_text = _html_text(total_inner) or ""
+        wallet_change_text = _html_text(change_inner) or ""
+        wallet_balance_text = _html_text(balance_inner) or ""
+        wallet_change_cents = _parse_signed_money_cents(wallet_change_text)
+        total_cents = _parse_signed_money_cents(total_text)
+        if total_cents is not None:
+            total_cents = abs(total_cents)
+
+        status_divs = re.findall(
+            r'<div\b[^>]*class="[^"]*(?:wth_status|wht_status|wth_item_refunded)[^"]*"[^>]*>(.*?)</div>',
+            row_html,
+            re.IGNORECASE | re.DOTALL,
+        )
+        status_texts = [_html_text(s) or "" for s in status_divs]
+        status_tokens = " ".join(
+            [type_text, payment_text, total_text] + status_texts
+        ).lower()
+        cls_tokens = f"{items_cls} {type_cls} {total_cls}".lower()
+
+        is_refund_row = (
+            type_text.strip().lower() == "refund"
+            or "wallet credit" in payment_text.lower()
+        )
+        is_refunded_mark = (
+            "wht_refunded" in cls_tokens
+            or "wht_item_refunded" in cls_tokens
+            or any("refund" in s.lower() for s in status_texts)
+        )
+        is_failed = any(
+            word in status_tokens for word in ("failed", "canceled", "cancelled", "declined")
+        )
+        is_pending = any(word in status_tokens for word in ("pending", "processing"))
+        is_gift = (
+            "gift" in type_text.lower()
+            or "gift sent to" in (_html_text(items_inner) or "").lower()
+        )
+        is_charged_purchase = (
+            not is_refund_row
+            and not is_failed
+            and not is_pending
+            and (
+                (wallet_change_cents is not None and wallet_change_cents < 0)
+                or "purchase" in type_text.lower()
+            )
+        )
+
+        entries.append(
+            {
+                "transid": transid,
+                "date": _html_text(date_inner) or "",
+                "item_title": item_title,
+                "recipient_steam_id": recipient_steam_id,
+                "type": type_text,
+                "payment": payment_text,
+                "total_text": total_text,
+                "total_cents": total_cents,
+                "wallet_change_text": wallet_change_text,
+                "wallet_change_cents": wallet_change_cents,
+                "wallet_balance_text": wallet_balance_text,
+                "is_gift": is_gift,
+                "is_refund_row": is_refund_row,
+                "is_refunded_mark": is_refunded_mark,
+                "is_failed": is_failed,
+                "is_pending": is_pending,
+                "is_charged_purchase": is_charged_purchase,
+            }
+        )
+    return entries, table_found
+
+
+def fetch_account_purchase_history(
+    cookie_jar: CookieJar, *, timeout: float = 15.0
+) -> tuple[list[dict[str, object]], bool, str | None]:
+    """拉取服务账号的 Steam 商店账单页并解析。
+
+    返回 ``(entries, table_found, error_detail)``；绝不抛出异常掩盖外层流程。
+    """
+
+    try:
+        html, final_url = request_text_get_with_jar(
+            _ACCOUNT_HISTORY_URL,
+            cookie_jar,
+            headers={"Referer": f"{STEAM_STORE_BASE}/account/"},
+            timeout=timeout,
+        )
+    except SteamServiceError as exc:
+        return (
+            [],
+            False,
+            f"http={exc.upstream_status or exc.status_code} detail={exc.detail}",
+        )
+    except Exception as exc:  # noqa: BLE001
+        return [], False, f"{type(exc).__name__}: {exc}"
+
+    lowered_url = (final_url or "").lower()
+    if "/login" in lowered_url or "login.steampowered.com" in lowered_url:
+        return [], False, "redirected_to_login"
+
+    entries, table_found = parse_account_purchase_history(html)
+    if not table_found:
+        return [], False, "history_table_missing"
+    return entries, True, None
+
+
+def lookup_transaction_in_account_history(
+    transid: str,
+    *,
+    cookie_jar: CookieJar,
+    timeout: float = 15.0,
+) -> dict[str, object]:
+    """以 Steam 账户账单为权威账本，按 ``transid`` 确认该笔交易的真实执行状态。
+
+    可能返回的 ``state``：
+    - ``charged``：账单中存在该 ``transid`` 的有效扣款购买记录（礼物已送出）
+    - ``refunded``：账单中该 ``transid`` 已退款
+    - ``failed``：账单中明确标注该 ``transid`` 失败/取消（未扣款）
+    - ``pending``：账单中标注该 ``transid`` 处理中
+    - ``not_found``：成功读取到有效账单页，但其中不存在该 ``transid``
+    - ``unavailable``：账单页读取失败（网络异常/会话过期/页面结构异常）
+    """
+
+    clean_transid = str(transid or "").strip()
+    entries, table_found, error_detail = fetch_account_purchase_history(
+        cookie_jar, timeout=timeout
+    )
+    if not table_found:
+        return {
+            "state": "unavailable",
+            "transid": clean_transid,
+            "error": error_detail,
+            "row_count": 0,
+        }
+
+    matches = [entry for entry in entries if entry.get("transid") == clean_transid]
+    if not matches:
+        return {
+            "state": "not_found",
+            "transid": clean_transid,
+            "row_count": len(entries),
+        }
+
+    refund_match = next(
+        (m for m in matches if m.get("is_refund_row") or m.get("is_refunded_mark")),
+        None,
+    )
+    if refund_match is not None:
+        return {
+            "state": "refunded",
+            "transid": clean_transid,
+            "matched_rows": len(matches),
+            "entry": refund_match,
+        }
+
+    charged_match = next((m for m in matches if m.get("is_charged_purchase")), None)
+    if charged_match is not None:
+        return {
+            "state": "charged",
+            "transid": clean_transid,
+            "matched_rows": len(matches),
+            "entry": charged_match,
+        }
+
+    failed_match = next((m for m in matches if m.get("is_failed")), None)
+    if failed_match is not None:
+        return {
+            "state": "failed",
+            "transid": clean_transid,
+            "matched_rows": len(matches),
+            "entry": failed_match,
+        }
+
+    pending_match = next((m for m in matches if m.get("is_pending")), None)
+    if pending_match is not None:
+        return {
+            "state": "pending",
+            "transid": clean_transid,
+            "matched_rows": len(matches),
+            "entry": pending_match,
+        }
+
+    return {
+        "state": "unknown",
+        "transid": clean_transid,
+        "matched_rows": len(matches),
+        "entry": matches[0],
+    }
+
+
+def _summarize_checkout_payload(payload: dict | None) -> dict[str, object] | None:
+    """抽取结账/交易状态响应中的关键审计字段，保留第一现场且避免敏感凭据泄露。"""
+
+    if not isinstance(payload, dict):
+        return None
+    summary: dict[str, object] = {}
+    for key in (
+        "success",
+        "purchaseresultdetail",
+        "transid",
+        "specificerrortext",
+        "error",
+        "appcausingerror",
+        "strError",
+        "status",
+    ):
+        if key not in payload:
+            continue
+        value = payload.get(key)
+        if isinstance(value, str):
+            summary[key] = _html_text(value)[:300]
+        elif isinstance(value, (int, float, bool)) or value is None:
+            summary[key] = value
+        else:
+            summary[key] = str(value)[:200]
+    return summary
+
+
+def _is_transaction_completed(status_payload: dict | None) -> bool:
+    """仅当 Steam 交易状态接口明确返回 success=1 且 purchaseresultdetail=0/None 时判为已完成。"""
+
+    if not isinstance(status_payload, dict):
+        return False
+    return _success_flag(status_payload.get("success")) and _as_int(
+        status_payload.get("purchaseresultdetail")
+    ) in (0, None)
+
+
+def _query_transaction_status(
+    transid: str,
+    *,
+    jar: CookieJar,
+    country: str,
+    language: str,
+    timeout: float,
+) -> tuple[dict | None, str | None, str | None]:
+    """权威查询 Steam 结账交易状态，优先走 checkout 域（避免 store /api 返回 403）。
+
+    返回 ``(payload, endpoint_url, error_detail)``。
+    """
+
+    candidates = (
+        (
+            f"{_STEAM_CHECKOUT_BASE}/checkout/gettransactionstatus/",
+            {"count": 1, "transid": transid, "cc": country, "l": language},
+        ),
+        (
+            f"{STEAM_STORE_BASE}/api/gettransactionstatus/",
+            {"cc": country, "l": language, "transid": transid},
+        ),
+    )
+    last_error: str | None = None
+    last_url: str | None = None
+    for url, params in candidates:
+        last_url = url
+        try:
+            payload = _purchase_request_json(
+                url,
+                method="GET",
+                params=params,
+                jar=jar,
+                timeout=timeout,
+            )
+            return payload, url, None
+        except SteamServiceError as exc:
+            last_error = f"http={exc.upstream_status or exc.status_code} detail={exc.detail}"
+            # 仅当端点明确不支持（404/405）时回落到旧 store 入口；403 也尝试一次兼容路径。
+            if exc.upstream_status in (403, 404, 405):
+                continue
+            break
+    return None, last_url, last_error
+
+
 def purchase_gift_copy(
     app_id: int,
     package_id: int | None = None,
@@ -2295,6 +2722,8 @@ def purchase_gift_copy(
     dry_run: bool = False,
     allow_price_discovery: bool = False,
     timeout: float | None = None,
+    on_transid_created: Callable[[str, int | None, str | None], None] | None = None,
+    on_finalize_audit: Callable[[dict[str, object]], None] | None = None,
 ) -> dict:
     """通过现代 Steam 账户购物车（IAccountCartService）用钱包直接购买并赠送游戏/DLC/捆绑包。
 
@@ -2647,20 +3076,25 @@ def purchase_gift_copy(
             }
 
         if remaining() <= 1.0:
-            raise timeout_error(pending=True)
+            raise timeout_error(pending=False)
+
+        # 在真正发起不可逆的 finalizetransaction 之前，通知调用方立即把 transid 落库并留痕。
+        if on_transid_created is not None:
+            on_transid_created(transid, total_cents, currency)
 
         # 5. 最终提交扣款并由 Steam 直接向收礼人发出礼物
         finalize_form = {"sessionid": checkout_sid, "transid": transid}
         finalize_payload: dict | None = None
+        finalize_endpoint: str | None = None
         last_error: SteamServiceError | None = None
-        ambiguous_finalize = False
         for base, path in (
             (_STEAM_CHECKOUT_BASE, "/checkout/finalizetransaction"),
             (STEAM_STORE_BASE, "/api/finalizetransaction"),
         ):
+            finalize_endpoint = f"{base}{path}"
             try:
                 finalize_payload = _purchase_request_json(
-                    f"{base}{path}",
+                    finalize_endpoint,
                     form=finalize_form,
                     jar=jar,
                     timeout=remaining(),
@@ -2669,62 +3103,253 @@ def purchase_gift_copy(
             except SteamServiceError as exc:
                 last_error = exc
                 # 401/403/404/405 说明这个入口没有受理交易，可以安全尝试下一个；
-                # 超时/5xx/网络错误时交易可能已经提交，必须按「未确认」处理。
+                # 超时/5xx/网络错误时交易可能已经提交，必须停止重发并走权威核验。
                 if exc.upstream_status in (401, 403, 404, 405):
                     continue
-                ambiguous_finalize = True
                 break
 
         # 一旦进入 finalizetransaction，不再在异常路径里动购物车，避免掩盖现场。
         cart_dirty = False
 
-        if finalize_payload is None:
-            if ambiguous_finalize:
-                raise SteamPurchaseUnconfirmed(
-                    "Steam checkout did not confirm the final transaction",
-                    transid=transid,
-                )
-            raise SteamServiceError(
-                "Steam checkout could not complete the wallet transaction",
-                status_code=502,
-                code="purchase_finalize_failed",
-            ) from last_error
-        if not _success_flag(finalize_payload.get("success")):
-            raise _classify_checkout_error(
-                finalize_payload,
-                "Steam rejected the wallet transaction",
-                default_code="purchase_finalize_failed",
+        # 6. 权威核验：以 Steam 服务账号的真实账户账单（/account/history/?l=english）
+        #    为准确认本次 transid 的实际执行状态，彻底摆脱对 finalize 响应码的死规则依赖。
+        history_jar = cookie_jar if cookie_jar is not None else jar
+        billing_timeout = min(max(remaining(), 5.0), 15.0)
+        billing_result = lookup_transaction_in_account_history(
+            transid,
+            cookie_jar=history_jar,
+            timeout=billing_timeout,
+        )
+        billing_checks = 1
+        # Steam 账单落库可能有短暂延迟：首次为 not_found / pending 时短暂缓冲后复查一次。
+        if (
+            billing_result.get("state") in ("not_found", "pending")
+            and remaining() > 2.5
+        ):
+            time.sleep(1.5)
+            billing_result = lookup_transaction_in_account_history(
+                transid,
+                cookie_jar=history_jar,
+                timeout=min(max(remaining(), 5.0), 15.0),
             )
+            billing_checks = 2
 
-        verified = False
-        try:
-            status_payload = _purchase_request_json(
-                f"{STEAM_STORE_BASE}/api/gettransactionstatus/",
-                method="GET",
-                params={"cc": country, "l": language, "transid": transid},
+        billing_state = str(billing_result.get("state") or "unavailable")
+        finalize_ok = finalize_payload is not None and _success_flag(
+            finalize_payload.get("success")
+        )
+
+        # 仅当账单暂不可读时，补充查询 checkout/gettransactionstatus/ 作为兜底信号。
+        status_payload: dict | None = None
+        status_url: str | None = None
+        status_error: str | None = None
+        status_completed = False
+        if billing_state == "unavailable":
+            status_timeout = min(max(remaining(), 3.0), 8.0)
+            status_payload, status_url, status_error = _query_transaction_status(
+                transid,
                 jar=jar,
-                timeout=remaining(),
+                country=country,
+                language=language,
+                timeout=status_timeout,
             )
-            verified = _success_flag(status_payload.get("success")) and status_payload.get(
-                "purchaseresultdetail"
-            ) in (0, "0", None)
-        except SteamServiceError:
-            # 交易已完成，校验失败只影响审计，不影响「已扣款」的判断。
-            verified = False
+            if (
+                not finalize_ok
+                and isinstance(status_payload, dict)
+                and _as_int(status_payload.get("success")) == 22
+                and remaining() > 2.5
+            ):
+                time.sleep(1.0)
+                status_payload, status_url, status_error = _query_transaction_status(
+                    transid,
+                    jar=jar,
+                    country=country,
+                    language=language,
+                    timeout=min(max(remaining(), 3.0), 8.0),
+                )
+            status_completed = _is_transaction_completed(status_payload)
 
-        return {
-            "transid": transid,
-            "total_cents": total_cents,
-            "base_cents": base_cents,
-            "discount_cents": discount_cents,
-            "currency": currency,
-            "formatted_total": formatted_total,
-            "cart_subtotal_cents": cart_subtotal_cents,
-            "quoted_packages": quoted_packages,
-            "verified": verified,
-            "dry_run": False,
-            "direct_gift": True,
-        }
+        def emit_finalize_audit(outcome: str) -> None:
+            billing_entry = billing_result.get("entry")
+            billing_summary: dict[str, object] = {
+                "state": billing_state,
+                "checks": billing_checks,
+                "row_count": billing_result.get("row_count"),
+                "matched_rows": billing_result.get("matched_rows"),
+                "error": billing_result.get("error"),
+            }
+            if isinstance(billing_entry, dict):
+                billing_summary["entry"] = {
+                    "transid": billing_entry.get("transid"),
+                    "type": billing_entry.get("type"),
+                    "payment": billing_entry.get("payment"),
+                    "item_title": billing_entry.get("item_title"),
+                    "recipient_steam_id": billing_entry.get("recipient_steam_id"),
+                    "wallet_change_text": billing_entry.get("wallet_change_text"),
+                    "wallet_change_cents": billing_entry.get("wallet_change_cents"),
+                    "wallet_balance_text": billing_entry.get("wallet_balance_text"),
+                }
+            audit_record: dict[str, object] = {
+                "transid": transid,
+                "outcome": outcome,
+                "finalize_endpoint": finalize_endpoint,
+                "finalize_payload": _summarize_checkout_payload(finalize_payload),
+                "finalize_error": (
+                    f"http={last_error.upstream_status or last_error.status_code} detail={last_error.detail}"
+                    if last_error is not None
+                    else None
+                ),
+                "billing": billing_summary,
+                "status_endpoint": status_url,
+                "status_payload": _summarize_checkout_payload(status_payload),
+                "status_error": status_error,
+                "total_cents": total_cents,
+                "currency": currency,
+            }
+            if outcome in ("unconfirmed", "billing_not_charged"):
+                logger.warning("Steam checkout finalize %s: %s", outcome, audit_record)
+            elif outcome in ("confirmed_via_billing", "confirmed_via_status") and not finalize_ok:
+                logger.warning(
+                    "Steam checkout finalize returned non-1 but confirmed (%s): %s",
+                    outcome,
+                    audit_record,
+                )
+            else:
+                logger.info("Steam checkout finalize %s: %s", outcome, audit_record)
+            if on_finalize_audit is not None:
+                try:
+                    on_finalize_audit(audit_record)
+                except Exception:  # noqa: BLE001 - 审计回调失败不能篡改资金结果判断
+                    logger.exception(
+                        "Steam checkout finalize audit callback failed for transid=%s",
+                        transid,
+                    )
+
+        # 分支 A：Steam 账户账单确认该 transid 已扣款成交（权威真相，压倒 finalize 任意返回值）。
+        if billing_state == "charged":
+            billing_entry = billing_result.get("entry")
+            if isinstance(billing_entry, dict):
+                charged_cents = billing_entry.get("wallet_change_cents")
+                if isinstance(charged_cents, int) and charged_cents < 0:
+                    total_cents = abs(charged_cents)
+            emit_finalize_audit("confirmed_via_billing")
+            return {
+                "transid": transid,
+                "total_cents": total_cents,
+                "base_cents": base_cents,
+                "discount_cents": discount_cents,
+                "currency": currency,
+                "formatted_total": formatted_total,
+                "cart_subtotal_cents": cart_subtotal_cents,
+                "quoted_packages": quoted_packages,
+                "verified": True,
+                "verification_source": "account_history",
+                "billing_state": billing_state,
+                "confirmed_via_status": not finalize_ok,
+                "dry_run": False,
+                "direct_gift": True,
+                "finalize_payload": _summarize_checkout_payload(finalize_payload),
+            }
+
+        # 分支 B：Steam 账户账单明确证明未扣款：
+        #   1) 账单直接标注该 transid 为 failed；或
+        #   2) finalize 明确返回非 1 响应（无传输断连）且两次读取有效账单均查无该 transid。
+        if billing_state == "failed" or (
+            billing_state == "not_found"
+            and finalize_payload is not None
+            and not finalize_ok
+        ):
+            emit_finalize_audit("billing_not_charged")
+            reason_hint = (
+                _purchase_detail(
+                    finalize_payload,
+                    f"finalize success={finalize_payload.get('success')}, "
+                    f"detail={finalize_payload.get('purchaseresultdetail')}",
+                )
+                if finalize_payload is not None
+                else "transaction failed in Steam billing history"
+            )
+            detail_msg = (
+                f"Steam billing history confirmed transaction {transid} was not charged "
+                f"(billing_state={billing_state}, reason={reason_hint})"
+            )
+            raise SteamPurchaseNotCharged(
+                detail_msg,
+                transid=transid,
+                finalize_payload=finalize_payload,
+                billing_result=billing_result,
+            )
+
+        # 分支 C：账单页暂不可读（如网络抖动或纯接口单测），降级参考 finalize + gettransactionstatus。
+        if billing_state == "unavailable":
+            if finalize_ok:
+                emit_finalize_audit("finalized")
+                return {
+                    "transid": transid,
+                    "total_cents": total_cents,
+                    "base_cents": base_cents,
+                    "discount_cents": discount_cents,
+                    "currency": currency,
+                    "formatted_total": formatted_total,
+                    "cart_subtotal_cents": cart_subtotal_cents,
+                    "quoted_packages": quoted_packages,
+                    "verified": status_completed,
+                    "verification_source": "finalize_fallback",
+                    "billing_state": billing_state,
+                    "dry_run": False,
+                    "direct_gift": True,
+                    "finalize_payload": _summarize_checkout_payload(finalize_payload),
+                }
+            if status_completed:
+                emit_finalize_audit("confirmed_via_status")
+                return {
+                    "transid": transid,
+                    "total_cents": total_cents,
+                    "base_cents": base_cents,
+                    "discount_cents": discount_cents,
+                    "currency": currency,
+                    "formatted_total": formatted_total,
+                    "cart_subtotal_cents": cart_subtotal_cents,
+                    "quoted_packages": quoted_packages,
+                    "verified": True,
+                    "verification_source": "transaction_status_fallback",
+                    "billing_state": billing_state,
+                    "confirmed_via_status": True,
+                    "dry_run": False,
+                    "direct_gift": True,
+                    "finalize_payload": _summarize_checkout_payload(finalize_payload),
+                }
+
+        # 分支 D：其余任何歧义情况（如传输超时/断连后账单未见、finalize=1 但账单未见、
+        # 账单显示 pending / refunded / unknown、或账单不可读且 finalize 非 1），
+        # 一律标记为未确认并停止，绝不盲猜、绝不自动重试扣款。
+        emit_finalize_audit("unconfirmed")
+        if finalize_payload is not None:
+            raw_success = finalize_payload.get("success")
+            raw_detail = finalize_payload.get("purchaseresultdetail")
+            extra_text = _purchase_detail(
+                finalize_payload,
+                f"finalize success={raw_success}, purchaseresultdetail={raw_detail}",
+            )
+            detail_msg = (
+                f"Steam checkout did not confirm transaction {transid} "
+                f"(billing_state={billing_state}, success={raw_success}, detail={raw_detail}: {extra_text}); "
+                "automatic retry stopped to prevent double charge"
+            )
+        else:
+            err_hint = last_error.detail if last_error is not None else "no response"
+            detail_msg = (
+                f"Steam checkout did not confirm transaction {transid} "
+                f"(billing_state={billing_state}, {err_hint}); "
+                "automatic retry stopped to prevent double charge"
+            )
+        raise SteamPurchaseUnconfirmed(
+            detail_msg,
+            transid=transid,
+            finalize_payload=finalize_payload,
+            status_payload=status_payload,
+            billing_result=billing_result,
+        ) from last_error
     finally:
         if cart_dirty:
             safe_cleanup_cart()

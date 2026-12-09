@@ -48,6 +48,7 @@ AWARD_ORDER_PARTIALLY_DELIVERED = "award_order.partially_delivered"
 AWARD_ORDER_FAILED = "award_order.failed"
 AWARD_ORDER_CANCELLED = "award_order.cancelled"
 AWARD_ORDER_REFUNDED = "award_order.refunded"
+PAYMENT_ALERT = "payment.alert"
 FEATURE_UPDATED = "feature.updated"
 
 _producer: Any = None

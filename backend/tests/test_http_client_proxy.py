@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 from app.framework.http_client import (
     HttpGateway,
+    HttpTransportError,
     _HostPool,
     _host_matches_proxy,
     _parse_proxy_url,
@@ -257,6 +258,82 @@ class HttpClientProxyTests(unittest.TestCase):
 
         self.assertEqual(resp.status, 200)
         self.assertEqual(resp.body, b"recovered")
+
+    def test_gateway_never_retries_non_idempotent_post_on_stale_reused_connection(self) -> None:
+        gateway = HttpGateway(proxy_url="", proxy_hosts=())
+        request_calls = 0
+
+        class StalePostConn:
+            sock = object()
+            timeout = 5.0
+
+            def request(self, *_args: Any, **_kwargs: Any) -> None:
+                nonlocal request_calls
+                request_calls += 1
+
+            def getresponse(self) -> Any:
+                raise http.client.RemoteDisconnected("closed after server processed POST")
+
+            def close(self) -> None:
+                pass
+
+        pool = gateway._pool_for("https", "checkout.steampowered.com", 443, None)
+        with patch.object(
+            pool, "acquire", side_effect=[(StalePostConn(), True), (StalePostConn(), False)]
+        ) as acquire_mock:
+            with self.assertRaises(HttpTransportError):
+                gateway.request(
+                    "POST",
+                    "https://checkout.steampowered.com/checkout/finalizetransaction",
+                    data=b"sessionid=abc&transid=123",
+                )
+
+        # POST 默认非幂等：既不复用陈旧连接（allow_reuse=False），也严禁透明重发。
+        self.assertEqual(request_calls, 1)
+        self.assertEqual(acquire_mock.call_count, 1)
+        self.assertEqual(acquire_mock.call_args.kwargs.get("allow_reuse"), False)
+
+    def test_host_pool_fresh_acquire_skips_stale_pooled_connection(self) -> None:
+        pool = _HostPool("https", "checkout.steampowered.com", 443, ssl.create_default_context())
+        stale_conn = object()
+        fresh_conn = object()
+        pool._queue.put_nowait((stale_conn, 10**12))  # type: ignore[arg-type]
+
+        with patch.object(pool, "_create", return_value=fresh_conn) as create_mock:
+            conn, reused = pool.acquire(5.0, allow_reuse=False)
+
+        self.assertIs(conn, fresh_conn)
+        self.assertFalse(reused)
+        create_mock.assert_called_once_with(5.0)
+
+    def test_gateway_respects_explicit_idempotent_false_for_get(self) -> None:
+        gateway = HttpGateway(proxy_url="", proxy_hosts=())
+
+        class StaleConn:
+            sock = object()
+            timeout = 5.0
+
+            def request(self, *_args: Any, **_kwargs: Any) -> None:
+                pass
+
+            def getresponse(self) -> Any:
+                raise ConnectionResetError("peer reset")
+
+            def close(self) -> None:
+                pass
+
+        pool = gateway._pool_for("https", "api.steampowered.com", 443, None)
+        with patch.object(
+            pool, "acquire", side_effect=[(StaleConn(), True), (StaleConn(), False)]
+        ) as acquire_mock:
+            with self.assertRaises(HttpTransportError):
+                gateway.request(
+                    "GET",
+                    "https://api.steampowered.com/ping",
+                    idempotent=False,
+                )
+
+        self.assertEqual(acquire_mock.call_count, 1)
 
 
 if __name__ == "__main__":

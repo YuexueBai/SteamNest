@@ -265,4 +265,31 @@ python -m app.game_cli clear-unconfirmed 42 --confirm-not-charged --reason "核�
 
 前端同步适配：`SteamNestFrontEnd` 已同步补齐 `GameOrderStatus` / `AwardOrderStatus` 的 `refunding` 状态类型、中文文案标签及 `AccountCenterPage` 的 `order_refunding` 回跳提示映射。
 
-> 后续可按需排期的中低优先级优化（不影响上线阻断）：生产模式强制校验 `ALIPAY_SELLER_ID` / `ALIPAY_NOTIFY_URL` 非空、GBK 回调编码验签、前端退款详情展示补全及 T+1 自动账单对账。
+---
+
+## 8. 支付链路中危安全加固完成记录（M1–M18，2026-12-08）
+
+> 审查与复审工具：Claude CLI（只读静态审查 + 第二轮终审）
+> 自动化验证：后端 `python -m unittest discover -s tests -p "test_*.py"` **134/134 全部通过**（含新增 `backend/tests/test_payment_medium_hardening.py`）；前端 `vue-tsc --noEmit && vite build` 构建通过。
+> 终审结论：**Medium（M1–M18）全部 Pass，首轮复审提出的 13 项补强（N1–N12、N16）全部闭环，未引入新的 Critical / High / Medium 缺陷。**
+
+| 编号 | 风险主题 | 落地修复要点 | 涉及核心文件 | CLI 终审状态 |
+| --- | --- | --- | --- | --- |
+| **M1 / M15** | 生产 `seller_id` 与 `ALIPAY_NOTIFY_URL` 校验 | 启动期生产模式强制要求 `ALIPAY_SELLER_ID` 非空，且 `ALIPAY_NOTIFY_URL`、`ALIPAY_FRONTEND_URL` 必须为公网 HTTPS（拒绝尾点与 IPv4-mapped IPv6 回环）；`notify` 与 `return` 均严格核对 `seller_id` | `alipay_service.py`, `routers/payments.py`, `.env.example` | **Pass** |
+| **M2** | 开放重定向与转发头信任 | `_is_allowed_origin` 拒绝 userinfo，生产强制 HTTPS 且默认禁止 localhost（仅沙箱或 `ALIPAY_ALLOW_LOCALHOST_ORIGINS` 放行）；`_resolve_frontend_base` 仅在 `TRUST_PROXY_HEADERS=true` 时读取 `X-Forwarded-*` | `config.py`, `routers/payments.py` | **Pass** |
+| **M3** | 退款金额/交易号核对 | 同步与 `query_refund` 两条路径均强制核对 `out_trade_no`、`trade_no`、`out_request_no` 与实退金额等于请求金额；不符立即转 `RefundTaskStatus.MANUAL_REVIEW` 并写入审计与告警，绝不误标 `refunded` | `domain_types.py`, `payment_lifecycle.py` | **Pass** |
+| **M4** | 离线退款虚假记账 | `offline=true` 强制要求存在 `paid_at` 或 `payment_reference`（`force=true` 亦不可绕过），支持记录操作员与凭证号（`offline:<voucher>`），claim 阶段写入 `offline:pending` 避免孤儿自愈误触发在线退款 | `payment_lifecycle.py`, `routers/admin_console.py`, `game_cli.py` | **Pass** |
+| **M5 / M13** | 解绑关单与异步非阻塞关单队列 | 取消、过期、解绑三条路径统一走 `enqueue_alipay_trade_close` 有界后台线程池，按 `out_trade_no` 去重，不再阻塞 `GET /orders` 与维护循环，停机优雅关闭 | `payment_lifecycle.py`, `game_orders.py`, `award_orders.py`, `main.py` | **Pass** |
+| **M6** | 前端终态/过期停轮询与后端过期联动 | 前端 `alipayPayment` store 在 `paid`、`cancelled/refunded/refunding` 终态与倒计时超时后立即停止轮询并触发一次终态核对；后端 `sync` 对已过期未付款订单绕过节流缓存并立刻触发本地过期关单 | `alipayPayment.ts`, `AlipayCheckoutDialog.ts/.vue`, `routers/payments.py` | **Pass** |
+| **M7** | `/payments/config` 永久缓存 | 前端改为 60s TTL 缓存，并在 checkout 返回 `409`/`503` 时主动失效缓存 | `api/payments.ts`, `alipayPayment.ts`, `AccountCenterPage.ts` | **Pass** |
+| **M8** | 前端盲信 URL `payment=success` | `AccountCenterPage` 将回跳 query 仅作为触发信号，必须经后端 `syncAlipayOrder` 核验订单归属与真实付款状态后才提示成功并跨标签广播 | `AccountCenterPage.ts` | **Pass** |
+| **M9** | `window.open(..., 'noopener')` 误判拦截 | 改用先开空白新标签判断返回值、再立即清空 `opener` 并导航的策略，兼顾防反向劫持与准确检测弹窗拦截 | `alipayPayment.ts` | **Pass** |
+| **M10** | 移除 `form_html` `innerHTML`/`document.write` 注入 | 后端新增结构化 `form_action`/`form_fields` 字段；前端彻底移除服务端 HTML 注入，优先校验官方 HTTPS `pay_url`，兜底使用纯 DOM API 构造表单 | `alipay_service.py`, `schemas.py`, `routers/payments.py`, `alipayPayment.ts` | **Pass** |
+| **M11** | iframe 域名白名单与尺寸防裁剪 | 嵌入 iframe 前通过 `isSafeAlipayUrl` 强制校验官方支付宝 HTTPS 域名且异源；二维码尺寸调至 200px 置于 240×240 容器内并移除过时属性（待沙箱/真机目视确认无裁剪） | `alipayPayment.ts`, `AlipayCheckoutDialog.ts/.vue/.css` | **Pass（代码层）** |
+| **M12** | 公共支付接口限流与大包防护 | 新增有界滑动窗口限流（checkout/sync/return/notify，`return` 限流重定向错误提示）、`sync` 最小间隔缓存合并、`notify` 流式请求体上限（64 KiB）与表单字段数上限（128） | `config.py`, `routers/payments.py` | **Pass** |
+| **M14** | 审计、指标、告警与 T+1 账单对账 | 新增 `payment_audit_logs` 审计表（`SAVEPOINT` 隔离不污染外层资金事务）、`/system/metrics` 支付事件计数、`payment.alert` 告警事件，以及 `alipay.data.dataservice.bill.downloadurl.query` + 受控白名单跳转下载 + UTF-8/GB18030 表头校验解析 + SQL 键集分页 T+1 每日自动/管理端手动对账 | `models.py`, `database.py`, `framework/metrics.py`, `events.py`, `alipay_service.py`, `payment_lifecycle.py`, `maintenance.py`, `routers/admin_console.py` | **Pass（代码层）** |
+| **M16** | 奖励部分交付退款核算 | `partially_delivered` 订单默认仅按未送达点数比例退款并返回明细构成；超额或全额退款须显式 `force=true` 且提供退款原因；持久化重试任务同步更新最新意图金额 | `payment_lifecycle.py`, `schemas.py`, `routers/admin_console.py` | **Pass** |
+| **M17** | GBK/GB18030 通知按 `charset` 验签 | 表单解析优先按回调 `charset` / `Content-Type` 解码，`verify_callback_params` 按同一 `charset` 编码原文字节验签，补充 GBK 中文通知单测 | `alipay_service.py`, `routers/payments.py` | **Pass** |
+| **M18** | 退款保留原始 `order.error` | `refund_order` 终态写回不再写入/覆盖 `order.error`，退款原因独立落入 `refund_reason` | `payment_lifecycle.py` | **Pass** |
+
+> 上线前实测提醒：在真实支付宝沙箱/生产环境中完成一次 `ALIPAY_PC_MODE=embed` 二维码弹窗目视确认（M11），并用一笔真实 T+1 账单样本（含部分退款行）验证账单下载跳转与字段映射（M14）。

@@ -219,8 +219,20 @@ def ensure_schema_updates() -> None:
                     "CREATE INDEX IF NOT EXISTS ix_refund_tasks_status_next_retry "
                     "ON refund_tasks (status, next_retry_at)"
                 )
+            has_payment_audit_logs = bool(
+                connection.exec_driver_sql("PRAGMA table_info(payment_audit_logs)").fetchall()
+            )
+            if has_payment_audit_logs:
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_order "
+                    "ON payment_audit_logs (order_type, order_id)"
+                )
+                connection.exec_driver_sql(
+                    "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_event_created "
+                    "ON payment_audit_logs (event_type, created_at)"
+                )
     except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to ensure cache_snapshots/refund_tasks indexes: %s", exc)
+        logger.warning("Unable to ensure cache_snapshots/refund_tasks/payment_audit_logs indexes: %s", exc)
 
 
 def begin_immediate(db: Session) -> None:

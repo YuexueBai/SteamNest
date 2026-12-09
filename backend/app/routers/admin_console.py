@@ -4,6 +4,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 from pydantic import BaseModel
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app import cache, config, mail_accounts, maintenance, payment_lifecycle
@@ -15,16 +16,21 @@ from app.features import (
     set_feature_enabled,
 )
 from app.framework.refresh import refresh_coordinator
-from app.models import AdminUser, AwardOrder, GameOrder
+from app.models import AdminUser, AwardOrder, GameOrder, PaymentAuditLog
 from app.schemas import (
     AdminOut,
     AdminRefundOut,
     AdminRefundRequest,
+    BillReconcileDiscrepancyOut,
+    BillReconcileOut,
+    BillReconcileRequest,
     Credentials,
     FeatureListOut,
     FeatureOut,
     FeatureUpdateIn,
     MailStatusOut,
+    PaymentAuditLogOut,
+    RefundBreakdownOut,
     TokenOut,
 )
 
@@ -188,7 +194,11 @@ def admin_refund_order(
         )
 
     req = payload or AdminRefundRequest()
-    reason = req.reason or f"管理员 {current_admin.username} 审核退款"
+    reason = req.reason or (
+        None
+        if (order_type == "award" and order.status == "partially_delivered" and req.force)
+        else f"管理员 {current_admin.username} 审核退款"
+    )
     outcome = payment_lifecycle.refund_order(
         db,
         order_type,
@@ -196,6 +206,22 @@ def admin_refund_order(
         reason=reason,
         offline=req.offline,
         force=req.force,
+        refund_amount_cents=req.refund_amount_cents,
+        operator=f"admin:{current_admin.username}",
+        voucher=req.voucher,
+    )
+    breakdown_out = (
+        RefundBreakdownOut(
+            order_price_cents=outcome.refund_breakdown.order_price_cents,
+            requested_refund_cents=outcome.refund_breakdown.requested_refund_cents,
+            is_partial=outcome.refund_breakdown.is_partial,
+            delivered_items=outcome.refund_breakdown.delivered_items,
+            undelivered_items=outcome.refund_breakdown.undelivered_items,
+            delivered_points=outcome.refund_breakdown.delivered_points,
+            undelivered_points=outcome.refund_breakdown.undelivered_points,
+        )
+        if outcome.refund_breakdown is not None
+        else None
     )
     return AdminRefundOut(
         order_type=outcome.order_type,
@@ -206,5 +232,57 @@ def admin_refund_order(
         refund_reason=outcome.refund_reason,
         alipay_refunded=outcome.alipay_refunded,
         already_refunded=outcome.already_refunded,
+        refund_breakdown=breakdown_out,
         message=outcome.message,
+    )
+
+
+@router.get("/payments/audit-logs", response_model=list[PaymentAuditLogOut])
+def list_payment_audit_logs(
+    event_type: str | None = Query(default=None, max_length=64),
+    order_type: Literal["game", "award"] | None = Query(default=None),
+    order_id: int | None = Query(default=None, gt=0),
+    limit: int = Query(default=50, ge=1, le=200),
+    _current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> list[PaymentAuditLog]:
+    """管理端查询支付与退款审计日志（验签/金额异常、退款操作、账单对账差错）。"""
+
+    stmt = select(PaymentAuditLog).order_by(PaymentAuditLog.id.desc())
+    if event_type:
+        stmt = stmt.where(PaymentAuditLog.event_type == event_type.strip())
+    if order_type:
+        stmt = stmt.where(PaymentAuditLog.order_type == order_type)
+    if order_id is not None:
+        stmt = stmt.where(PaymentAuditLog.order_id == order_id)
+    return list(db.scalars(stmt.limit(limit)).all())
+
+
+@router.post("/payments/reconcile-bill", response_model=BillReconcileOut)
+def admin_reconcile_alipay_bill(
+    payload: BillReconcileRequest,
+    _current_admin: AdminUser = Depends(get_current_admin),
+    db: Session = Depends(get_db),
+) -> BillReconcileOut:
+    """管理端手动触发指定日期的支付宝 T+1 账单下载与流水核对。"""
+
+    summary = payment_lifecycle.reconcile_alipay_bill_for_date(db, payload.bill_date)
+    return BillReconcileOut(
+        bill_date=summary.bill_date,
+        bill_available=summary.bill_available,
+        total_bill_records=summary.total_bill_records,
+        matched_count=summary.matched_count,
+        discrepancy_count=summary.discrepancy_count,
+        discrepancies=[
+            BillReconcileDiscrepancyOut(
+                kind=d.kind,
+                out_trade_no=d.out_trade_no,
+                order_type=d.order_type,
+                order_id=d.order_id,
+                alipay_amount_cents=d.alipay_amount_cents,
+                local_amount_cents=d.local_amount_cents,
+                detail=d.detail,
+            )
+            for d in summary.discrepancies
+        ],
     )

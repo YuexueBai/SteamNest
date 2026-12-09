@@ -130,6 +130,7 @@ class MetricsRegistry:
         self._lock = threading.Lock()
         self._routes: dict[str, _LatencyBucket] = {}
         self._upstream: dict[str, _LatencyBucket] = {}
+        self._payment_counters: dict[str, int] = {}
         self._started_at = time.time()
 
     def _bucket(self, store: dict[str, _LatencyBucket], key: str) -> _LatencyBucket:
@@ -187,6 +188,13 @@ class MetricsRegistry:
                 duration_ms, is_error=is_error
             )
 
+    def record_payment_event(self, event_name: str, count: int = 1) -> None:
+        key = (event_name or "").strip()
+        if not key or count <= 0:
+            return
+        with self._lock:
+            self._payment_counters[key] = self._payment_counters.get(key, 0) + count
+
     def snapshot(self) -> dict[str, Any]:
         with self._lock:
             routes = {
@@ -201,17 +209,20 @@ class MetricsRegistry:
                     self._upstream.items(), key=lambda kv: kv[1].count, reverse=True
                 )
             }
+            payments = dict(sorted(self._payment_counters.items()))
         return {
             "uptime_seconds": round(max(0.0, time.time() - self._started_at), 1),
             "window_size": _WINDOW_SIZE,
             "routes": routes,
             "upstream": upstream,
+            "payments": payments,
         }
 
     def reset(self) -> None:
         with self._lock:
             self._routes.clear()
             self._upstream.clear()
+            self._payment_counters.clear()
             self._started_at = time.time()
 
 

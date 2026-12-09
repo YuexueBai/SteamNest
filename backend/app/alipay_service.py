@@ -14,17 +14,21 @@
 from __future__ import annotations
 
 import base64
+import csv
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from functools import lru_cache
 import html
+import io
+import ipaddress
 import json
 import logging
 from pathlib import Path
 import re
 from typing import Any, Literal
 from urllib.parse import urlencode, urlparse
+import zipfile
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives import hashes, serialization
@@ -54,6 +58,64 @@ _SANDBOX_GATEWAY_HOSTS = frozenset(
         "openapi.alipay.com",
     }
 )
+_LOCAL_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
+_BILL_DOWNLOAD_HOST_SUFFIXES = (
+    ".alipay.com",
+    ".alipayobjects.com",
+    ".alipaydev.com",
+    ".aliyuncs.com",
+)
+_CHARSET_ALIASES: dict[str, str] = {
+    "utf-8": "utf-8",
+    "utf8": "utf-8",
+    "gbk": "gb18030",
+    "gb2312": "gb18030",
+    "gb18030": "gb18030",
+}
+_BILL_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def normalize_alipay_charset(charset: str | None) -> str | None:
+    """将支付宝回调/表单声明的 charset 规范化为 Python 编解码名；非法编码返回 None。"""
+
+    raw = (charset or "").strip().lower()
+    if not raw:
+        return "utf-8"
+    return _CHARSET_ALIASES.get(raw)
+
+
+def _is_public_https_url(raw_url: str) -> bool:
+    cleaned = (raw_url or "").strip()
+    parsed = urlparse(cleaned)
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if (
+        parsed.scheme.lower() != "https"
+        or not host
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False
+    if host in _LOCAL_LOOPBACK_HOSTS or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if ip.is_loopback or ip.is_private or ip.is_link_local or ip.is_unspecified:
+            return False
+    except ValueError:
+        pass
+    return True
+
+
+def _is_allowed_bill_download_url(raw_url: str) -> bool:
+    if not _is_public_https_url(raw_url):
+        return False
+    host = (urlparse(raw_url.strip()).hostname or "").strip().lower().rstrip(".")
+    return any(
+        host == suffix.lstrip(".") or host.endswith(suffix)
+        for suffix in _BILL_DOWNLOAD_HOST_SUFFIXES
+    )
 
 
 def validate_gateway_url(gateway_url: str, *, is_sandbox: bool) -> str:
@@ -105,6 +167,29 @@ class AlipayPagePayResult:
     pay_url: str
     form_html: str
     params: dict[str, str]
+    form_action: str = ""
+
+
+@dataclass(frozen=True)
+class AlipayBillDownloadResult:
+    available: bool
+    bill_date: str
+    bill_type: str
+    download_url: str | None
+    code: str
+    msg: str
+    sub_code: str | None = None
+    sub_msg: str | None = None
+
+
+@dataclass(frozen=True)
+class AlipayBillRecord:
+    trade_no: str
+    out_trade_no: str
+    biz_type: Literal["trade", "refund"]
+    amount_cents: int
+    out_request_no: str | None = None
+    completed_time: str | None = None
 
 
 @dataclass(frozen=True)
@@ -545,25 +630,34 @@ class AlipayClient:
         self._private_key = load_private_key(settings.app_private_key)
         self._public_key = load_public_key(settings.alipay_public_key)
 
-    def sign_text(self, content: str) -> str:
+    def sign_text(self, content: str, *, charset: str = "utf-8") -> str:
+        encoding = normalize_alipay_charset(charset)
+        if encoding is None:
+            raise AlipayError(f"Unsupported Alipay charset: {charset!r}", status_code=400)
         signature = self._private_key.sign(
-            content.encode("utf-8"),
+            content.encode(encoding),
             padding.PKCS1v15(),
             hashes.SHA256(),
         )
         return base64.b64encode(signature).decode("ascii")
 
-    def verify_text(self, content: str, sign: str | None) -> bool:
+    def verify_text(
+        self, content: str, sign: str | None, *, charset: str = "utf-8"
+    ) -> bool:
         if not sign:
+            return False
+        encoding = normalize_alipay_charset(charset)
+        if encoding is None:
             return False
         try:
             signature_bytes = base64.b64decode(sign.strip().encode("ascii"))
+            payload_bytes = content.encode(encoding)
         except Exception:  # noqa: BLE001
             return False
         try:
             self._public_key.verify(
                 signature_bytes,
-                content.encode("utf-8"),
+                payload_bytes,
                 padding.PKCS1v15(),
                 hashes.SHA256(),
             )
@@ -573,10 +667,11 @@ class AlipayClient:
 
     def sign_params(self, params: dict[str, Any]) -> str:
         unsigned = build_sign_content(params, exclude_sign_type=False)
-        return self.sign_text(unsigned)
+        charset = str(params.get("charset") or "utf-8")
+        return self.sign_text(unsigned, charset=charset)
 
     def verify_callback_params(self, params: dict[str, Any]) -> bool:
-        """验证支付宝同步回跳（return_url）或异步通知（notify_url）签名。"""
+        """验证支付宝同步回跳（return_url）或异步通知（notify_url）签名（按回调 charset 验签）。"""
 
         sign = params.get("sign")
         if not isinstance(sign, str) or not sign.strip():
@@ -584,8 +679,13 @@ class AlipayClient:
         sign_type = str(params.get("sign_type") or "RSA2").strip().upper()
         if sign_type != "RSA2":
             return False
+        charset = normalize_alipay_charset(
+            str(params.get("charset")) if params.get("charset") is not None else None
+        )
+        if charset is None:
+            return False
         unsigned = build_sign_content(params, exclude_sign_type=True)
-        return self.verify_text(unsigned, sign)
+        return self.verify_text(unsigned, sign, charset=charset)
 
     def verify_gateway_response(
         self, raw_body: str, response_key: str, sign: str | None
@@ -751,6 +851,7 @@ class AlipayClient:
 
         separator = "&" if "?" in self.settings.gateway_url else "?"
         pay_url = f"{self.settings.gateway_url}{separator}{urlencode(params, encoding='utf-8')}"
+        form_action = f"{self.settings.gateway_url}{separator}charset=utf-8"
         form_html = build_auto_submit_form(self.settings.gateway_url, params)
         return AlipayPagePayResult(
             flow="page",
@@ -758,6 +859,7 @@ class AlipayClient:
             pay_url=pay_url,
             form_html=form_html,
             params=params,
+            form_action=form_action,
         )
 
     def build_wap_pay(
@@ -799,6 +901,7 @@ class AlipayClient:
 
         separator = "&" if "?" in self.settings.gateway_url else "?"
         pay_url = f"{self.settings.gateway_url}{separator}{urlencode(params, encoding='utf-8')}"
+        form_action = f"{self.settings.gateway_url}{separator}charset=utf-8"
         form_html = build_auto_submit_form(self.settings.gateway_url, params)
         return AlipayPagePayResult(
             flow="wap",
@@ -806,6 +909,7 @@ class AlipayClient:
             pay_url=pay_url,
             form_html=form_html,
             params=params,
+            form_action=form_action,
         )
 
     def query_trade(
@@ -1062,6 +1166,222 @@ class AlipayClient:
             sub_msg=sub_msg,
         )
 
+    def query_bill_download_url(
+        self,
+        bill_date: str,
+        *,
+        bill_type: str = "trade",
+    ) -> AlipayBillDownloadResult:
+        """调用 ``alipay.data.dataservice.bill.downloadurl.query`` 查询 T+1 日对账单下载地址。"""
+
+        cleaned_date = (bill_date or "").strip()
+        if not _BILL_DATE_RE.match(cleaned_date):
+            raise AlipayError("bill_date must be in YYYY-MM-DD format", status_code=400)
+        cleaned_type = (bill_type or "trade").strip() or "trade"
+
+        body = self._post_gateway_json(
+            "alipay.data.dataservice.bill.downloadurl.query",
+            {"bill_type": cleaned_type, "bill_date": cleaned_date},
+            "alipay_data_dataservice_bill_downloadurl_query_response",
+        )
+        code = str(body.get("code") or "")
+        msg = str(body.get("msg") or "")
+        sub_code = str(body.get("sub_code")) if body.get("sub_code") else None
+        sub_msg = str(body.get("sub_msg")) if body.get("sub_msg") else None
+
+        if code == "40004" and (sub_code or "").upper() in (
+            "ISP.BILL_NOT_EXIST",
+            "ISP.BILL_NOT_GENERATED",
+        ):
+            return AlipayBillDownloadResult(
+                available=False,
+                bill_date=cleaned_date,
+                bill_type=cleaned_type,
+                download_url=None,
+                code=code,
+                msg=msg,
+                sub_code=sub_code,
+                sub_msg=sub_msg,
+            )
+
+        if code != "10000":
+            detail = sub_msg or msg or "Alipay bill download URL query failed"
+            raise AlipayError(
+                f"Alipay bill query error ({sub_code or code}): {detail}",
+                status_code=502,
+                code="alipay_bill_query_error",
+            )
+
+        download_url = str(body.get("bill_download_url") or "").strip() or None
+        return AlipayBillDownloadResult(
+            available=bool(download_url),
+            bill_date=cleaned_date,
+            bill_type=cleaned_type,
+            download_url=download_url,
+            code=code,
+            msg=msg,
+            sub_code=sub_code,
+            sub_msg=sub_msg,
+        )
+
+
+def parse_alipay_bill_csv_bytes(raw_bytes: bytes) -> list[AlipayBillRecord]:
+    """解析支付宝对账单 CSV（兼容 ZIP 压缩包与 GB18030/UTF-8 编码）。"""
+
+    csv_payloads: list[bytes] = []
+    if raw_bytes.startswith(b"PK\x03\x04"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as archive:
+            for name in archive.namelist():
+                lower = name.lower()
+                if not lower.endswith(".csv"):
+                    continue
+                # 跳过汇总表，只解析明细表（支付宝明细文件名通常不含“汇总”）。
+                if "汇总" in name or "summary" in lower:
+                    continue
+                csv_payloads.append(archive.read(name))
+    else:
+        csv_payloads.append(raw_bytes)
+
+    records: list[AlipayBillRecord] = []
+    for payload in csv_payloads:
+        if not payload.strip():
+            continue
+        text: str | None = None
+        # 优先按 UTF-8（含 BOM）再按 GB18030 尝试，且必须命中合法表头列名，避免误解码静默返回空列表。
+        for encoding in ("utf-8-sig", "utf-8", "gb18030"):
+            try:
+                candidate = payload.decode(encoding)
+            except UnicodeDecodeError:
+                continue
+            non_comment = [
+                line
+                for line in candidate.splitlines()
+                if line.strip() and not line.lstrip().startswith("#")
+            ]
+            if not non_comment:
+                text = candidate
+                break
+            header_line = non_comment[0]
+            if "商户订单号" in header_line or "out_trade_no" in header_line:
+                text = candidate
+                break
+        if text is None:
+            raise AlipayError(
+                "Unable to decode Alipay bill CSV or recognize expected header columns",
+                status_code=502,
+                code="alipay_bill_parse_error",
+            )
+
+        lines = [
+            line for line in text.splitlines() if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if not lines:
+            continue
+
+        reader = csv.DictReader(lines)
+        for row in reader:
+            cleaned = {
+                (k or "").strip(): (v or "").strip()
+                for k, v in row.items()
+                if k is not None
+            }
+            out_trade_no = cleaned.get("商户订单号") or cleaned.get("out_trade_no") or ""
+            trade_no = cleaned.get("支付宝交易号") or cleaned.get("trade_no") or ""
+            if not out_trade_no:
+                continue
+            raw_biz = cleaned.get("业务类型") or cleaned.get("biz_type") or ""
+            is_refund = "退" in raw_biz or raw_biz.lower() == "refund"
+            amount_text = (
+                cleaned.get("订单金额（元）")
+                or cleaned.get("订单金额(元)")
+                or cleaned.get("商家实收（元）")
+                or cleaned.get("amount")
+                or ""
+            )
+            # 退款行在支付宝账单中常为负数（如 -81.00），取绝对值换算为分。
+            if amount_text.startswith("-"):
+                amount_text = amount_text[1:].strip()
+            amount_cents = parse_amount_to_cents(amount_text)
+            if amount_cents is None:
+                continue
+            out_request_no = (
+                cleaned.get("退款批次号/请求号")
+                or cleaned.get("out_request_no")
+                or None
+            )
+            completed_time = (
+                cleaned.get("完成时间")
+                or cleaned.get("completed_time")
+                or None
+            )
+            records.append(
+                AlipayBillRecord(
+                    trade_no=trade_no,
+                    out_trade_no=out_trade_no,
+                    biz_type="refund" if is_refund else "trade",
+                    amount_cents=amount_cents,
+                    out_request_no=out_request_no or None,
+                    completed_time=completed_time or None,
+                )
+            )
+    return records
+
+
+def download_and_parse_bill_csv(
+    download_url: str, *, timeout_seconds: float = 30.0
+) -> list[AlipayBillRecord]:
+    """下载支付宝 T+1 账单文件并解析（仅允许在官方 HTTPS 白名单域名内跟随有限跳转）。"""
+
+    current_url = (download_url or "").strip()
+    max_redirects = 3
+    response = None
+    for _ in range(max_redirects + 1):
+        if not _is_allowed_bill_download_url(current_url):
+            raise AlipayError(
+                f"Disallowed Alipay bill download URL: {current_url!r}",
+                status_code=502,
+                code="alipay_invalid_bill_url",
+            )
+        try:
+            response = http_gateway.request(
+                "GET",
+                current_url,
+                timeout=timeout_seconds,
+                follow_redirects=False,
+            )
+        except HttpTransportError as exc:
+            raise AlipayError(
+                f"Unable to download Alipay bill: {exc.message}",
+                status_code=exc.status_code,
+                code="alipay_bill_download_error",
+            ) from exc
+        if 300 <= response.status < 400:
+            location = (response.headers.get("location") or "").strip()
+            if not location:
+                raise AlipayError(
+                    f"Redirect HTTP {response.status} missing Location header downloading Alipay bill",
+                    status_code=502,
+                    code="alipay_bill_download_error",
+                )
+            current_url = location
+            continue
+        break
+    else:
+        raise AlipayError(
+            "Too many redirects downloading Alipay bill",
+            status_code=502,
+            code="alipay_bill_download_error",
+        )
+
+    assert response is not None
+    if response.status >= 300:
+        raise AlipayError(
+            f"Unexpected HTTP {response.status} downloading Alipay bill",
+            status_code=502,
+            code="alipay_bill_download_error",
+        )
+    return parse_alipay_bill_csv_bytes(response.body)
+
 
 def _decode_gateway_body(raw: bytes, content_type: str | None) -> str:
     """支付宝网关有时以 GBK 返回，优先按 Content-Type 解码并自动回退。"""
@@ -1114,14 +1434,28 @@ def validate_payment_runtime_config() -> None:
         )
 
     if not config.ALIPAY_IS_SANDBOX:
-        if not config.ALIPAY_NOTIFY_URL or not config.ALIPAY_NOTIFY_URL.startswith("https://"):
-            logger.error(
-                "Production Alipay mode is active but ALIPAY_NOTIFY_URL is missing or not HTTPS: %r",
-                config.ALIPAY_NOTIFY_URL,
-            )
         if not config.ALIPAY_SELLER_ID:
-            logger.error(
-                "Production Alipay mode is active but ALIPAY_SELLER_ID is not configured"
+            raise RuntimeError(
+                "Unsafe payment configuration: Production Alipay mode requires "
+                "ALIPAY_SELLER_ID to be configured to verify callback payee identity."
+            )
+        if not _is_public_https_url(config.ALIPAY_NOTIFY_URL):
+            raise RuntimeError(
+                "Unsafe payment configuration: Production Alipay mode requires "
+                "ALIPAY_NOTIFY_URL to be a public HTTPS URL "
+                f"(got {config.ALIPAY_NOTIFY_URL!r})."
+            )
+        if not _is_public_https_url(config.ALIPAY_FRONTEND_URL):
+            raise RuntimeError(
+                "Unsafe payment configuration: Production Alipay mode requires "
+                "ALIPAY_FRONTEND_URL to be a public HTTPS URL "
+                f"(got {config.ALIPAY_FRONTEND_URL!r})."
+            )
+    else:
+        if not config.ALIPAY_NOTIFY_URL:
+            logger.warning(
+                "Alipay sandbox mode is active with empty ALIPAY_NOTIFY_URL; "
+                "relying on return_url and active sync fallback only."
             )
 
 

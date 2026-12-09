@@ -221,7 +221,16 @@ class PaymentHardeningTests(unittest.TestCase):
                 if status == AwardOrderStatus.PENDING_PAYMENT.value
                 else None
             ),
-            paid_at=now if status == AwardOrderStatus.PAID.value else None,
+            paid_at=now
+            if status
+            in (
+                AwardOrderStatus.PAID.value,
+                AwardOrderStatus.DELIVERING.value,
+                AwardOrderStatus.DELIVERED.value,
+                AwardOrderStatus.PARTIALLY_DELIVERED.value,
+                AwardOrderStatus.FAILED.value,
+            )
+            else None,
         )
         db.add(order)
         db.flush()

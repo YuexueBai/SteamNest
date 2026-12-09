@@ -95,7 +95,11 @@ try {
     if (Test-Path $OutputArchive) {
         Remove-Item $OutputArchive -Force
     }
-    & tar -czf $OutputArchive -C $stageDir .
+    # Git for Windows 的 GNU tar 会把 'E:\...' 误判为远程主机（Cannot connect to E:），
+    # 优先使用 Windows 自带的 bsdtar，保证绝对路径可用。
+    $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path $tarExe)) { $tarExe = 'tar' }
+    & $tarExe -czf $OutputArchive -C $stageDir .
     if ($LASTEXITCODE -ne 0) {
         throw "tar 打包失败 (exit=$LASTEXITCODE)"
     }
