@@ -16,7 +16,7 @@ cd backend
 uvicorn app.main:app --reload
 ```
 
-启动时会自动读取仓库根目录 `.env`。不配置 `REDIS_URL` / `KAFKA_BOOTSTRAP_SERVERS` 时，缓存降级为进程内 L1 + SQLite L3，事件只写库不发布。
+启动时会自动读取仓库根目录 `.env`。不配置 `REDIS_URL` / `KAFKA_BOOTSTRAP_SERVERS` 时，缓存降级为进程内 L1 + SQLite L3；未配置 Kafka 时事件直接丢弃，业务流程自身的数据仍会写库，不能依赖事件做审计或回放。
 
 - 管理后台：<http://127.0.0.1:8000/admin.html>（`/` 会 302 跳转）
 - 健康检查：<http://127.0.0.1:8000/health>
@@ -68,7 +68,7 @@ curl http://localhost:8080/health
 - `GET /steam/gift-providers`、`GET /steam/gift-eligibility`：服务账号、赠送资格与钱包余额
 - `GET|POST /steam/orders`、`POST /steam/orders/{id}/gift|cancel`、`POST /steam/orders/payment-callback`
 
-下单只校验「实时钱包余额 − 未释放预扣」，不要求已有礼物副本。余额未知返回 503 `balance_unavailable`，不足返回 409 `insufficient_balance`，币种不一致返回 409 `balance_currency_mismatch`。
+下单默认使用「缓存钱包余额 − 未释放预扣」；余额缺失/异常，或估算余量低于「订单所需 × `STEAM_ORDER_TIGHT_BALANCE_RATIO`（默认 1.2）」时，才同步回源防超卖。不要求已有礼物副本。余额未知返回 503 `balance_unavailable`，不足返回 409 `insufficient_balance`，币种不一致返回 409 `balance_currency_mismatch`。
 
 自动购买使用现代 Steam 购物车直发礼物流：`DeleteCart → AddItemsToCart（绑定收礼人）→ inittransaction → getfinalprice → finalizetransaction → 账户账单核验`。资金安全约束：
 
@@ -80,6 +80,13 @@ curl http://localhost:8080/health
   - `clear-unconfirmed <id> --confirm-not-charged --reason ...`
   - `reset-purchase <id>`（仅 `failed` / `dry_run`）
   - `refund <id> [--offline] [--force] [--reason ...]`
+
+Steam 侧已知限制（无法从代码推断，改动赠送链路前必读）：
+
+- Complete the Set 捆绑包按收礼人库去重报价；若收礼人把「游戏详情」设为私密，Steam 可能无法扣除已拥有项，导致全价或校验失败。
+- 服务账号与收礼人商店区域不一致时，可能触发跨区补差价或发行商区域限制，无法赠送。
+- Must Purchase Together 捆绑包全有或全无：收礼人已拥有包内任意一项即无法赠送。
+- `detail=24` = 收礼人缺少该 DLC 所需本体；`detail=70` = 已拥有该内容或捆绑包中的部分项。两者都应在下单前由 `/steam/games/quote` 拦截。
 
 ### 社区奖励
 
@@ -99,13 +106,13 @@ curl http://localhost:8080/health
 
 异步通知为主通道，同步回跳只作为触发信号并强制服务端 `alipay.trade.query` 复核。退款使用 `refunding` 中间态与条件 `UPDATE` 原子占位，`out_request_no` 按订单确定性生成；`fund_change=N` 时二次查询确认，失败写入 `refund_tasks` 指数退避重试。迟到支付按支付宝实际付款时间 + `ALIPAY_LATE_PAYMENT_GRACE_SECONDS` 判定。
 
-领域事件（`user.*`、`steam.bound|unbound`、`friend_request.updated`、`game_order.*`、`award_order.*`、`payment.alert`、`feature.updated`）写入 Kafka；未配置 Kafka 时只写库。
+领域事件（`user.*`、`steam.bound|unbound`、`friend_request.updated`、`game_order.*`、`award_order.*`、`payment.alert`、`feature.updated`）写入 Kafka；未配置 Kafka 时事件被丢弃，业务数据仍写库。
 
 ### 注册邮箱验证
 
 - `GET /auth/config`、`POST /auth/register/email-code`、`POST /auth/register`
 - `MAIL_MODE=disabled|console|smtp`；`console` 只把验证码打到日志，`smtp` 走真实发信。
-- 验证码只存哈希；同一邮箱 60 秒冷却、600 秒有效、最多输错 5 次；发信与核销使用两阶段短事务，绝不在 SQLite 写锁内调用 SMTP。
+- 验证码只存哈希；同一邮箱 60 秒冷却、600 秒有效、最多输错 5 次；发信使用两阶段短事务（先落 `sending`，SMTP 在事务外执行，成功后再置 `active`）；核销在单个短事务内条件消费验证码并建号，SMTP 永不进入 SQLite 写锁。
 - 站点发信邮箱 `MAIL_DEFAULT_*` 与 Steam 服务账号绑定邮箱 `STEAM_SERVICE_MAIL_*` 严格隔离，后者不会回落到前者。
 
 ## 管理后台与功能开关
@@ -117,7 +124,7 @@ curl http://localhost:8080/health
 | `game_shop` | `false` | 游戏搜索、推荐、可购项、报价与下单 |
 | `community_rewards` | `false` | `/steam/awards/*` 目录、offer 与下单 |
 
-开关实时读库，`PATCH /admin/features/{key}` 立即生效。关闭后只阻断新浏览/下单，存量订单仍可查看、支付、取消与重试。新增付费功能必须在 `FEATURE_DEFINITIONS` 登记并使用 `Depends(require_feature(...))`。
+开关经 30 秒缓存读取（L1 3 秒），`PATCH /admin/features/{key}` 会立即失效缓存并生效。关闭后只阻断新浏览/下单，存量订单仍可查看、支付、取消与重试。新增付费功能必须在 `FEATURE_DEFINITIONS` 登记并使用 `Depends(require_feature(...))`。
 
 ## 运维
 

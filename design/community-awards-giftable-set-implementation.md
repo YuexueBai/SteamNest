@@ -43,10 +43,10 @@ Steam 没有「按收礼人返回可赠送奖励」的接口。可赠送集合�
 2. `selectable = available_points >= total_points` 保持不变。
 3. 不新增数据库表/列；`gifted` 完全由现有订单与条目台账计算。
 4. 不提供 `gift_status` 等永远 `ready` 的字段；前端「读取中」用请求生命周期表达。
-5. 下单 `POST /steam/awards/orders` 复用同一份 `giftable_reactionids` 校验，不另写一套判断；不在集合内返回 `409 award_unavailable`。
+5. 下单 `POST /steam/awards/orders` 复用同一份集合校验：不在 `remaining` 或已在本站赠送的项返回 `409 award_unavailable`；点数不足返回 `409 insufficient_points`。
 
 ## 已知边界
 
-- 点数有 60 秒进程内缓存，`giftable` 可能滞后最多 60 秒。
+- 点数默认缓存 30 分钟；订单活跃期由脏标记按 30 秒节流刷新，因此 `giftable` 最长可能滞后约 30 分钟（活跃期约 30 秒）。
 - `gifted_reactionids` 只覆盖本站订单；在别处获得的荣誉只体现为 `award_catalog[].obtained`。
 - 点数预占与并发下单依赖 `BEGIN IMMEDIATE` + 进程内锁；多实例部署需数据库/分布式锁。

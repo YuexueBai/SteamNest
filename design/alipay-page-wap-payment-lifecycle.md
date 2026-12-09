@@ -31,6 +31,7 @@
 - 游戏订单：`pending_payment → paid → gifted`；`cancelled`；退款经 `refunding → refunded`。
 - 奖励订单：`pending_payment → paid → delivering → delivered / partially_delivered / failed`；取消/退款同上。`delivering` 持有独占 `delivery_lease_token` 与心跳。
 - `out_trade_no = SN{G|A}{order_id}T{created_ts}`；`out_request_no = RF{G|A}{order_id}T{created_ts}`。同一订单重复拉起收银台、重复退款都复用同一单号。
+- **跨环境风险**：单号不含部署前缀。若 staging 与生产共用同一个支付宝 App，且订单 id 与创建秒相同，会生成相同 `out_trade_no` 互相干扰。两套环境必须使用不同 App，或在上线前给单号加部署前缀并落库。
 - 所有支付/取消/退款状态迁移使用条件 `UPDATE ... WHERE status=...` 并校验 `rowcount`，禁止「先 SELECT 再整体赋值」。
 
 ## 3. 退款与资金安全护栏（`app/payment_lifecycle.py`）
@@ -60,7 +61,7 @@
 | `ALIPAY_REFUND_RETRY_*` | 退款失败持久化重试上限与退避 |
 | `STEAM_ALLOW_SANDBOX_REAL_DELIVERY` | 默认 `false`；显式开启才允许沙箱支付 + 真实交付 |
 
-生产启动校验：非沙箱时拒绝空 `ALIPAY_SELLER_ID`、非 HTTPS 的 notify/frontend、localhost 回跳；沙箱 + 真实交付直接拒绝启动。
+生产启动校验：非沙箱时拒绝空 `ALIPAY_SELLER_ID`、非公网 HTTPS 的 notify/frontend；沙箱 + 真实交付直接拒绝启动。`return_origin` / `quit_url` 的 localhost 限制在**每次请求**由 `_is_allowed_origin` 执行，不是启动期校验。
 
 ## 5. 数据库
 
@@ -94,6 +95,7 @@
 - [ ] 生产 `.env`：正式网关、`ALIPAY_IS_SANDBOX=false`、`ALIPAY_SELLER_ID`、HTTPS 三个回调地址。
 - [ ] Nginx 已放行 `/payments/` 并确认支付宝能访问 `/payments/alipay/notify`。
 - [ ] 用 0.01–1 元真实订单验证：下单 → 付款 → notify 入账 → 回跳 → 履约/退款。
+- [ ] 确认退款窗口：支付宝标准交易退款有效期通常为 12 个月；按签约协议核对退款是否退回原交易手续费（通常不退）。超期订单只能线下处理并记账。
 - [ ] 首次启用 `embed` 时目视确认二维码无裁剪；用一笔含部分退款的 T+1 账单验证对账解析。
 
 ## 8. 加固记录（2026-12-08）

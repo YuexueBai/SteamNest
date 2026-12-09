@@ -1,6 +1,7 @@
 # SteamNest 专用轻量 Mihomo 配置：
 # 1. 仅在 Docker 内网监听 7890（不映射宿主机端口，公网不可访问）
-# 2. 仅放行 steamcommunity.com 走节点，其余所有域名直接 REJECT（与后端 STEAM_PROXY_HOSTS 双重隔离）
+# 2. 仅放行 steamcommunity.com / store.steampowered.com / login.steampowered.com 走节点，
+#    其余所有域名直接 REJECT（与后端 STEAM_PROXY_HOSTS 双重隔离）
 # 3. 自动剔除机场信息伪节点，并对 steamcommunity.com 做连通性测速自动择优
 
 mixed-port: 7890

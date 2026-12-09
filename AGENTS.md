@@ -2,7 +2,7 @@
 
 ## Layout
 
-- `backend/app/`: FastAPI. `routers/` = HTTP, `framework/` = shared infrastructure, `tests/` = unittest.
+- `backend/app/`: FastAPI. `routers/` = HTTP, `framework/` = shared infrastructure; `backend/tests/` = unittest.
 - `frontend/`: admin console static pages only; the user SPA lives in the separate `SteamNestFrontEnd` repo.
 - `deploy/`: JD Cloud scripts and configs; root `docker-compose.yml` is the full local stack.
 
@@ -18,7 +18,9 @@
 - SQLite deployments are single-process; startup rejects `WEB_CONCURRENCY` / `UVICORN_WORKERS` > 1.
 - `backend/app/config.py` is the SSOT for env names and defaults; root `.env` is auto-loaded locally.
 - Steam sessions need a domain-scoped `CookieJar`; flat `Cookie` headers break `jwt/refresh` and loop on 302.
-- `steamcommunity.com` may require `STEAM_HTTP_PROXY`; store / checkout / api / Alipay stay direct.
+- Default proxy policy is `steamcommunity.com` only; the JD Cloud Beijing deployment additionally routes
+  `store.steampowered.com` / `login.steampowered.com` through `http://proxy:7890` (see the release runbook).
+  Checkout / api / Alipay stay direct.
 - `finalizetransaction` is non-idempotent: any unknown result means "verify against the Steam account
   billing history first"; never auto-retry a charge. Default `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS=1`.
 - An order with a persisted `transid` / `purchase_reference` must never auto-purchase again.
@@ -32,7 +34,7 @@
 ## Verification
 
 - Any change: run the unittest command above (current suite: 151 tests).
-- Schema change: `ensure_schema_updates()` in `backend/app/database.py`; prefer Alembic for column changes.
+- Schema change: extend `ensure_schema_updates()` in `backend/app/database.py`; the project does not use Alembic yet.
 - API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.
 
 ## Documentation & comment hygiene

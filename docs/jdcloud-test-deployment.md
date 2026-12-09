@@ -66,7 +66,9 @@ docker compose -f /srv/steamnest/docker-compose.test.yml exec backend \
 | 注册流程 | `MAIL_MODE=console` 时在 backend 日志看到 6 位验证码 |
 | Steam 绑定预览 | 正常返回昵称与头像 |
 | 支付宝沙箱 | notify 返回 200，订单变 `paid`；真实交付开关为 false 时跳过 Steam 扣款 |
-| `docker stats --no-stream` | 两个容器总内存约 200–350 MB |
+| `docker stats --no-stream` | 基础 2 个容器约 200–350 MB；启用代理后为 3 个容器 |
+
+> 可选代理：只有存在 `/srv/steamnest/secrets/proxy/nodes.yaml` 时，`jdcloud-deploy.sh` 才会启用第 3 个 `steamnest-proxy`。首次启用先 `mkdir -p /srv/steamnest/secrets/proxy` 并放入订阅，然后把 `.env` 的 `STEAM_HTTP_PROXY` 设为 `http://proxy:7890`、`STEAM_PROXY_HOSTS` 设为 `steamcommunity.com,store.steampowered.com,login.steampowered.com`，再重建 backend。
 
 ## 6. 常见问题
 

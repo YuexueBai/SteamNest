@@ -103,7 +103,7 @@
 {"success": 2, "purchaseresultdetail": 0}
 ```
 
-在 Steam 的语义里，这一组合表示「该交易已经处理/已完成」（重复提交或再次查询已完成交易时会返回该结果）。但后端：
+在 Steam 的语义里，这一组合表示「该交易已经处理/已完成」（重复提交或再次查询已完成交易时会返回该结果）。但后端（以下行号为修复前 commit `ad6d804` 的位置，当前实现已重构）：
 
 - `_success_flag()`（`app/steam_service.py:1894`）只接受 `1`，`2` 被判为失败；
 - `_purchase_detail()`（`app/steam_service.py:1947`）优先取 `specificerrortext` / `error`，都没有，再看

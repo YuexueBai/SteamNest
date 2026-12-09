@@ -21,7 +21,7 @@
 - `data/app.db`（SQLite，属主 `10001:10001`）；`avatars/`（UID 10001）
 - `secrets/.env`（600）；`secrets/ServiceAccount.json`（10001，600）；`secrets/admin.htpasswd`；`secrets/proxy/nodes.yaml`
 
-3 个容器：`steamnest-nginx`（8080→80）、`steamnest-backend`（内网 8000，UID 10001）、`steamnest-proxy`（mihomo，仅内网 `http://proxy:7890`，只承接 `steamcommunity.com` / `store.steampowered.com` / `login.steampowered.com`；`checkout.steampowered.com`、`api.steampowered.com`、支付宝、QQ 邮箱直连）。
+基础 2 个容器：`steamnest-nginx`（8080→80）、`steamnest-backend`（内网 8000，UID 10001）。启用代理后增加第 3 个 `steamnest-proxy`（mihomo，仅内网 `http://proxy:7890`）。代理分流：`steamcommunity.com` / `store.steampowered.com` / `login.steampowered.com`；`checkout.steampowered.com`、`api.steampowered.com`、支付宝、QQ 邮箱直连。启用代理时后端 `.env` 必须设置 `STEAM_HTTP_PROXY=http://proxy:7890` 与 `STEAM_PROXY_HOSTS=steamcommunity.com,store.steampowered.com,login.steampowered.com`。
 
 ## 二、发版 SOP
 
@@ -83,7 +83,7 @@ scp E:\projects2\SteamNest\backend\config\ServiceAccount.json root@117.72.29.107
 ssh root@117.72.29.107 "chown 10001:10001 /srv/steamnest/secrets/ServiceAccount.json && chmod 600 /srv/steamnest/secrets/ServiceAccount.json && docker compose -f /srv/steamnest/docker-compose.test.yml -f /srv/steamnest/docker-compose.proxy.yml up -d --force-recreate backend && docker exec steamnest-nginx nginx -s reload && sleep 3 && curl -fsS http://127.0.0.1:8080/health && echo"
 
 :: 3. 代理订阅（把 你的订阅链接 替换为真实 Clash 订阅）
-ssh root@117.72.29.107 "curl -fsSL -A 'clash.meta' '你的订阅链接' -o /srv/steamnest/secrets/proxy/nodes.yaml && chmod 600 /srv/steamnest/secrets/proxy/nodes.yaml && docker restart steamnest-proxy && sleep 5 && docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.steam_service as ss; print(len(ss.fetch_featured_games()))'"
+ssh root@117.72.29.107 "mkdir -p /srv/steamnest/secrets/proxy && curl -fsSL -A 'clash.meta' '你的订阅链接' -o /srv/steamnest/secrets/proxy/nodes.yaml && chmod 600 /srv/steamnest/secrets/proxy/nodes.yaml && docker compose -f /srv/steamnest/docker-compose.test.yml -f /srv/steamnest/docker-compose.proxy.yml up -d proxy && sleep 5 && docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.steam_service as ss; print(len(ss.fetch_featured_games()))'"
 
 :: 4. 分流规则
 scp E:\projects2\SteamNest\deploy\mihomo-community-only.yaml root@117.72.29.107:/srv/steamnest/mihomo-community-only.yaml
@@ -109,6 +109,6 @@ ssh root@117.72.29.107 "docker compose -f /srv/steamnest/docker-compose.test.yml
 1. **重建 backend 后必须重载 Nginx**：容器 IP 会变化，不 reload 会持续 502。
 2. **ServiceAccount.json 属主必须是 `10001:10001`**，且单文件挂载覆盖后必须 `--force-recreate backend`。
 3. **不要上传本地 `.env`**：本地含 `127.0.0.1` 回调与 CRLF；线上只维护 `.env.jdcloud.local`。
-4. **北京机房分流**：`steamcommunity.com` 被阻断，`store.steampowered.com` 间歇超时，`STEAM_PROXY_HOSTS` 需包含 `steamcommunity.com,store.steampowered.com,login.steampowered.com`，与 `mihomo-community-only.yaml` 保持一致；checkout/api/支付宝/QQ 邮箱直连。
+4. **北京机房分流**：历史实测 `api/store/login/checkout` 均可直连，但 `steamcommunity.com` 被阻断、`store.steampowered.com` 间歇超时 20s+。线上策略因此让 `steamcommunity.com,store.steampowered.com,login.steampowered.com` 走代理，`checkout/api/支付宝/QQ 邮箱` 直连；`.env` 的 `STEAM_HTTP_PROXY` 必须是 `http://proxy:7890`，且 `STEAM_PROXY_HOSTS` 与 `mihomo-community-only.yaml` 保持一致。代码默认值仍是仅代理 `steamcommunity.com`，这是本地/直连部署的安全缺省。
 5. **CMD / PowerShell 5.1 兼容**：不用 `&&` 拼接多条本地命令；远程命令外层双引号、内层单引号。
 6. **保留可回滚旧包**：先上传 `.new`，再由服务器原子轮转为 `.prev`。
