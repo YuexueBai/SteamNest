@@ -710,14 +710,12 @@ def _provider_error(reason: str) -> SteamServiceError:
     return SteamServiceError(detail, status_code=409, code=reason)
 
 
-def create_order(
+def _validate_award_order_request(
     db: Session,
     user_id: int,
     provider_steam_id: str,
     reactionids: list[str],
-) -> AwardOrder:
-    """复核所选单个服务账号条件后创建订单；锁外完成全部 Steam 回源，锁内仅做 DB 落库。"""
-
+) -> tuple[list[str], object, ServiceAccount]:
     selected = list(
         dict.fromkeys(
             str(rid).strip() for rid in reactionids if str(rid).strip()
@@ -740,8 +738,17 @@ def create_order(
         )
     if account.steam_id == binding.steam_id:
         raise _provider_error(AwardProviderReason.TARGET_IS_PROVIDER.value)
+    return selected, binding, account
 
-    # 锁外并行复核：目标资料、目录（已缓存）、目标已得奖励、仅所选 1 个服务账号的实时点数。
+
+def _load_award_order_context(
+    db: Session,
+    binding,
+    account: ServiceAccount,
+    selected: list[str],
+) -> tuple[dict, dict[str, dict], int, bool]:
+    """锁外并行复核资料、目录、已获得奖励与实时点数，必要时强刷一次防超卖。"""
+
     summary = _require_public_profile(binding.steam_id)
     service_accounts.remember_steam_profile(
         avatar_store.KIND_USERS,
@@ -803,7 +810,138 @@ def create_order(
                     else "points_unavailable"
                 )
                 raise _provider_error(reason) from exc
+    return summary, remaining_by_id, points, did_force_refresh
 
+
+def _refresh_award_order_points(account: ServiceAccount) -> tuple[int, bool]:
+    try:
+        return award_service.fetch_points(account, force=True), True
+    except SteamServiceError as exc:
+        reason = (
+            "cookie_expired" if exc.code == "cookie_expired" else "points_unavailable"
+        )
+        raise _provider_error(reason) from exc
+
+
+def _try_create_award_order_locked(
+    db: Session,
+    user_id: int,
+    binding,
+    account: ServiceAccount,
+    selected: list[str],
+    remaining_by_id: dict[str, dict],
+    points: int,
+    did_force_refresh: bool,
+    provider_nickname: str | None,
+    target_personaname: str | None,
+) -> tuple[AwardOrder | None, bool]:
+    """锁内原子校验点数、未完成订单并落库；余量吃紧时返回需要锁外强刷。"""
+
+    expire_pending_orders(db, user_id=user_id)
+
+    gifted = gifted_reactionids_by_provider(
+        db, binding.steam_id, [account.steam_id]
+    )[account.steam_id]
+    if any(rid not in remaining_by_id or rid in gifted for rid in selected):
+        raise SteamServiceError(
+            "Some selected community awards are no longer available",
+            status_code=409,
+            code="award_unavailable",
+        )
+
+    required_points = sum(remaining_by_id[rid]["points_cost"] for rid in selected)
+    reserved = reserved_points(db, account.steam_id)
+    tight_threshold = int(
+        math.ceil(required_points * config.STEAM_ORDER_TIGHT_BALANCE_RATIO)
+    )
+    if not did_force_refresh and (points - reserved) < tight_threshold:
+        return None, True
+
+    begin_immediate(db)
+    reserved = reserved_points(db, account.steam_id)
+    if points - reserved < required_points:
+        db.rollback()
+        raise _provider_error("insufficient_points")
+
+    if _has_incomplete_order(db, user_id):
+        db.rollback()
+        raise SteamServiceError(
+            "You already have an unfinished community award order",
+            status_code=409,
+            code="unfinished_order",
+        )
+
+    pricing = ensure_pricing(db)
+    now = utc_now()
+    list_price_cents = compute_price_cents(
+        required_points, pricing.price_cents_per_1000_points
+    )
+    price_cents = list_price_cents
+
+    order = AwardOrder(
+        user_id=user_id,
+        provider_steam_id=account.steam_id,
+        provider_nickname=(provider_nickname or "")[:128] or None,
+        target_steam_id=binding.steam_id,
+        target_personaname=(target_personaname or "")[:128] or None,
+        currency=pricing.currency,
+        price_cents=price_cents,
+        list_price_cents=list_price_cents,
+        price_formatted=format_price(price_cents, pricing.currency),
+        required_points=required_points,
+        status=PENDING_PAYMENT,
+        points_before=points,
+        created_at=now,
+        updated_at=now,
+        expires_at=now + timedelta(seconds=STEAM_AWARD_ORDER_HOLD_SECONDS),
+    )
+    try:
+        db.add(order)
+        db.flush()
+
+        for reactionid in selected:
+            award = remaining_by_id[reactionid]
+            db.add(
+                AwardOrderItem(
+                    order_id=order.id,
+                    reactionid=reactionid,
+                    title=award["title"],
+                    points_cost=award["points_cost"],
+                    status=ITEM_PENDING,
+                )
+            )
+
+        db.commit()
+    except IntegrityError as exc:
+        db.rollback()
+        raise SteamServiceError(
+            "You already have an unfinished community award order",
+            status_code=409,
+            code="unfinished_order",
+        ) from exc
+    db.refresh(order)
+    award_service.mark_points_dirty(
+        account.steam_id, "award_order_created", db=db
+    )
+    app_cache.invalidate(tags=("award_showcase",))
+    _publish_order_event(order, events.AWARD_ORDER_CREATED)
+    return order, False
+
+
+def create_order(
+    db: Session,
+    user_id: int,
+    provider_steam_id: str,
+    reactionids: list[str],
+) -> AwardOrder:
+    """复核所选单个服务账号条件后创建订单；锁外完成全部 Steam 回源，锁内仅做 DB 落库。"""
+
+    selected, binding, account = _validate_award_order_request(
+        db, user_id, provider_steam_id, reactionids
+    )
+    summary, remaining_by_id, points, did_force_refresh = _load_award_order_context(
+        db, binding, account, selected
+    )
     provider_nickname = (
         account.nickname
         or avatar_store.cached_name(avatar_store.KIND_PROVIDERS, account.steam_id)
@@ -813,113 +951,28 @@ def create_order(
     # 若并发下单导致入锁后的真实可用点数落入 < 1.2x 吃紧区间，则先释放锁到锁外强刷一次再重试入锁。
     order: AwardOrder | None = None
     for _ in range(2):
-        needs_refresh_outside_lock = False
         with _locks.acquire_many(f"user:{user_id}", f"provider:{account.steam_id}"):
-            expire_pending_orders(db, user_id=user_id)
-
-            gifted = gifted_reactionids_by_provider(
-                db, binding.steam_id, [account.steam_id]
-            )[account.steam_id]
-            if any(rid not in remaining_by_id or rid in gifted for rid in selected):
-                raise SteamServiceError(
-                    "Some selected community awards are no longer available",
-                    status_code=409,
-                    code="award_unavailable",
-                )
-
-            required_points = sum(remaining_by_id[rid]["points_cost"] for rid in selected)
-            reserved = reserved_points(db, account.steam_id)
-            tight_threshold = int(
-                math.ceil(required_points * config.STEAM_ORDER_TIGHT_BALANCE_RATIO)
+            created, needs_refresh_outside_lock = _try_create_award_order_locked(
+                db,
+                user_id,
+                binding,
+                account,
+                selected,
+                remaining_by_id,
+                points,
+                did_force_refresh,
+                provider_nickname,
+                summary.get("personaname"),
             )
-            if not did_force_refresh and (points - reserved) < tight_threshold:
-                needs_refresh_outside_lock = True
-            else:
-                begin_immediate(db)
-                reserved = reserved_points(db, account.steam_id)
-                if points - reserved < required_points:
-                    db.rollback()
-                    raise _provider_error("insufficient_points")
-
-                if _has_incomplete_order(db, user_id):
-                    db.rollback()
-                    raise SteamServiceError(
-                        "You already have an unfinished community award order",
-                        status_code=409,
-                        code="unfinished_order",
-                    )
-
-                pricing = ensure_pricing(db)
-                now = utc_now()
-                list_price_cents = compute_price_cents(
-                    required_points, pricing.price_cents_per_1000_points
-                )
-                price_cents = list_price_cents
-
-                order = AwardOrder(
-                    user_id=user_id,
-                    provider_steam_id=account.steam_id,
-                    provider_nickname=(provider_nickname or "")[:128] or None,
-                    target_steam_id=binding.steam_id,
-                    target_personaname=(summary.get("personaname") or "")[:128] or None,
-                    currency=pricing.currency,
-                    price_cents=price_cents,
-                    list_price_cents=list_price_cents,
-                    price_formatted=format_price(price_cents, pricing.currency),
-                    required_points=required_points,
-                    status=PENDING_PAYMENT,
-                    points_before=points,
-                    created_at=now,
-                    updated_at=now,
-                    expires_at=now + timedelta(seconds=STEAM_AWARD_ORDER_HOLD_SECONDS),
-                )
-                try:
-                    db.add(order)
-                    db.flush()
-
-                    for reactionid in selected:
-                        award = remaining_by_id[reactionid]
-                        db.add(
-                            AwardOrderItem(
-                                order_id=order.id,
-                                reactionid=reactionid,
-                                title=award["title"],
-                                points_cost=award["points_cost"],
-                                status=ITEM_PENDING,
-                            )
-                        )
-
-                    db.commit()
-                except IntegrityError as exc:
-                    db.rollback()
-                    raise SteamServiceError(
-                        "You already have an unfinished community award order",
-                        status_code=409,
-                        code="unfinished_order",
-                    ) from exc
-                db.refresh(order)
-                award_service.mark_points_dirty(
-                    account.steam_id, "award_order_created", db=db
-                )
-                app_cache.invalidate(tags=("award_showcase",))
-                _publish_order_event(order, events.AWARD_ORDER_CREATED)
-                return order
+            if created is not None:
+                return created
+            order = created
 
         if needs_refresh_outside_lock:
-            try:
-                points = award_service.fetch_points(account, force=True)
-                did_force_refresh = True
-            except SteamServiceError as exc:
-                reason = (
-                    "cookie_expired"
-                    if exc.code == "cookie_expired"
-                    else "points_unavailable"
-                )
-                raise _provider_error(reason) from exc
+            points, did_force_refresh = _refresh_award_order_points(account)
 
     assert order is not None
     return order
-
 
 def _async_delivery_enabled() -> bool:
     from app.config import STEAM_AWARD_ASYNC_DELIVERY

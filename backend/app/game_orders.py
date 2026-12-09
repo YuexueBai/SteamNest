@@ -1417,6 +1417,341 @@ def _lookup_package_catalog_info(package_id: int) -> tuple[int, str, str, int | 
     return int(final_cents), currency, name, first_app_id
 
 
+@dataclass(frozen=True)
+class _ResolvedGameOrderTarget:
+    item_type: str
+    package_id: int | None
+    bundle_id: int | None
+    target_app_id: int | None
+    app_id: int
+    option_name: str
+    steam_price_cents: int
+    currency: str | None
+
+
+@dataclass(frozen=True)
+class _GameOrderPayment:
+    payable_cents: int
+    currency: str
+    reserved_currency: str
+    rate_bps: int
+
+
+def _validate_game_order_context(
+    db: Session,
+    user_id: int,
+    service_steam_id: str | None,
+) -> tuple[object, object, str]:
+    """释放超时预扣，校验绑定、服务账号、商店会话与好友赠送资格。"""
+
+    # 先取消本用户已超时的订单，释放它们占用的预扣，再计算可用余额。
+    expire_pending_orders(db, user_id=user_id)
+
+    binding = require_bound_steam_account(db, user_id)
+    account = _require_service_account(service_steam_id)
+    resolved_service_id = account.steam_id
+    _require_service_store_session(account)
+    # 下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
+    # 赠送限制；不满足时不创建订单、不预扣余额，避免付款后无法赠送。
+    gift_eligibility.ensure_service_gift_eligibility(
+        db, user_id, service_steam_id=resolved_service_id
+    )
+    return binding, account, resolved_service_id
+
+
+def _resolve_game_order_target(
+    db: Session,
+    user_id: int,
+    binding,
+    service_steam_id: str,
+    *,
+    app_id: int | None,
+    normalized_type: str,
+    package_id: int | None,
+    bundle_id: int | None,
+    target_app_id: int | None,
+    option_name: str | None,
+    quote_id: str | None,
+) -> _ResolvedGameOrderTarget:
+    """按 quote / bundle / package / 旧 app_id 四种入口解析精确购买标的与权威价。"""
+
+    resolved_item_type = normalized_type
+    resolved_package_id: int | None = package_id if normalized_type == "package" else None
+    resolved_bundle_id: int | None = bundle_id if normalized_type == "bundle" else None
+    resolved_target_app_id: int | None = target_app_id
+    resolved_app_id: int = int(app_id) if app_id is not None and app_id > 0 else 0
+    resolved_option_name: str = (option_name or "").strip()
+    steam_price_cents: int
+    price_currency: str | None
+
+    if quote_id:
+        snapshot = _load_quote_snapshot(quote_id)
+        if not isinstance(snapshot, dict):
+            raise SteamServiceError(
+                _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+            )
+        try:
+            snap_expires = ensure_utc(datetime.fromisoformat(str(snapshot["expires_at"])))
+        except (KeyError, ValueError, TypeError):
+            raise SteamServiceError(
+                _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+            )
+        if snap_expires <= utc_now():
+            raise SteamServiceError(
+                _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+            )
+
+        snap_item_type = snapshot.get("item_type")
+        snap_pkg_id = snapshot.get("package_id")
+        snap_bnd_id = snapshot.get("bundle_id")
+        if (
+            snapshot.get("user_id") != user_id
+            or snapshot.get("recipient_steam_id") != binding.steam_id
+            or snapshot.get("service_steam_id") != service_steam_id
+            or snap_item_type != resolved_item_type
+            or (
+                resolved_item_type == "bundle"
+                and resolved_bundle_id is not None
+                and snap_bnd_id != resolved_bundle_id
+            )
+            or (
+                resolved_item_type == "package"
+                and resolved_package_id is not None
+                and snap_pkg_id != resolved_package_id
+            )
+        ):
+            raise SteamServiceError(
+                _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
+            )
+
+        resolved_package_id = snap_pkg_id
+        resolved_bundle_id = snap_bnd_id
+        if not resolved_app_id and snapshot.get("app_id"):
+            resolved_app_id = int(snapshot["app_id"])
+        if resolved_target_app_id is None and snapshot.get("target_app_id"):
+            resolved_target_app_id = int(snapshot["target_app_id"])
+        if not resolved_option_name and snapshot.get("option_name"):
+            resolved_option_name = str(snapshot["option_name"]).strip()
+        steam_price_cents = int(snapshot["steam_price_cents"])
+        price_currency = str(snapshot.get("currency") or "") or None
+
+        if not resolved_option_name:
+            if resolved_item_type == "bundle" and resolved_bundle_id:
+                try:
+                    entity = steam_store_cache.get_store_entity_options(
+                        "bundle", resolved_bundle_id
+                    )
+                    resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
+                    if not resolved_app_id and entity.get("app_id"):
+                        resolved_app_id = int(entity["app_id"])
+                except SteamServiceError:
+                    resolved_option_name = f"Bundle #{resolved_bundle_id}"
+            elif resolved_package_id:
+                resolved_option_name = f"Package #{resolved_package_id}"
+
+    elif resolved_item_type == "bundle":
+        assert resolved_bundle_id is not None
+        quote_res = quote_gift_option(
+            db,
+            user_id,
+            item_type="bundle",
+            bundle_id=resolved_bundle_id,
+            app_id=resolved_app_id or None,
+            option_name=resolved_option_name or None,
+            service_steam_id=service_steam_id,
+        )
+        _raise_if_quote_blocked(quote_res)
+        quoted_price = quote_res.get("price") or {}
+        steam_price_cents = int(quoted_price["final_cents"])
+        price_currency = str(quoted_price.get("currency") or "") or None
+        if not resolved_option_name or not resolved_app_id:
+            try:
+                entity = steam_store_cache.get_store_entity_options(
+                    "bundle", resolved_bundle_id
+                )
+                if not resolved_option_name:
+                    resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
+                if not resolved_app_id and entity.get("app_id"):
+                    resolved_app_id = int(entity["app_id"])
+            except SteamServiceError:
+                if not resolved_option_name:
+                    resolved_option_name = f"Bundle #{resolved_bundle_id}"
+
+    elif resolved_package_id is not None:
+        catalog_cents, catalog_currency, catalog_name, first_app_id = (
+            _lookup_package_catalog_info(resolved_package_id)
+        )
+        if not resolved_option_name:
+            resolved_option_name = catalog_name
+        if not resolved_app_id:
+            resolved_app_id = resolved_target_app_id or first_app_id or 0
+        # 前置试算（复用 5 分钟缓存）：提前拦截 DLC 缺本体（detail=24）和已拥有（detail=70）。
+        quote_res = quote_gift_option(
+            db,
+            user_id,
+            item_type="package",
+            package_id=resolved_package_id,
+            app_id=resolved_app_id or None,
+            target_app_id=resolved_target_app_id,
+            option_name=resolved_option_name,
+            service_steam_id=service_steam_id,
+        )
+        _raise_if_quote_blocked(quote_res)
+        quoted_price = quote_res.get("price") or {}
+        steam_price_cents = int(quoted_price.get("final_cents") or catalog_cents)
+        price_currency = str(quoted_price.get("currency") or catalog_currency) or None
+
+    else:
+        # 向后兼容旧版仅传 app_id 的调用。
+        if resolved_app_id <= 0:
+            raise SteamServiceError(
+                "Invalid app_id", status_code=400, code="invalid_app_id"
+            )
+        details = steam_store_cache.get_game_details(resolved_app_id)
+        if details.get("type") not in (None, "game"):
+            raise SteamServiceError(
+                "Only Steam games can be purchased with this flow",
+                status_code=400,
+                code="not_a_game",
+            )
+        price = details.get("price")
+        if details.get("is_free") or not price or price.get("final_cents") is None:
+            raise SteamServiceError(
+                "The game is free or has no purchasable price in the configured store region",
+                status_code=400,
+                code="not_purchasable",
+            )
+        steam_price_cents = int(price["final_cents"])
+        price_currency = str(price.get("currency") or "") or None
+        if not resolved_option_name:
+            resolved_option_name = str(details.get("name") or f"App {resolved_app_id}").strip()
+        resolved_target_app_id = resolved_app_id
+        # 若商店详情中可直接匹配到对应价格的 package_id，一并锁定入库。
+        packages = [
+            p
+            for p in details.get("packages") or []
+            if isinstance(p, dict) and p.get("package_id") is not None
+        ]
+        matched = [p for p in packages if p.get("final_cents") == steam_price_cents]
+        if not matched and len(packages) == 1 and packages[0].get("final_cents") in (None, steam_price_cents):
+            matched = packages
+        if matched:
+            resolved_package_id = int(matched[0]["package_id"])
+
+    if resolved_app_id <= 0 and resolved_target_app_id:
+        resolved_app_id = int(resolved_target_app_id)
+    if not resolved_option_name:
+        resolved_option_name = (
+            f"Bundle #{resolved_bundle_id}"
+            if resolved_bundle_id
+            else f"Package #{resolved_package_id}"
+            if resolved_package_id
+            else f"App {resolved_app_id}"
+        )
+    return _ResolvedGameOrderTarget(
+        item_type=resolved_item_type,
+        package_id=resolved_package_id,
+        bundle_id=resolved_bundle_id,
+        target_app_id=resolved_target_app_id,
+        app_id=resolved_app_id,
+        option_name=resolved_option_name,
+        steam_price_cents=steam_price_cents,
+        currency=price_currency,
+    )
+
+
+def _compute_game_order_payment(
+    db: Session,
+    account,
+    service_steam_id: str,
+    target: _ResolvedGameOrderTarget,
+) -> _GameOrderPayment:
+    """校验缓存余额并在 BEGIN IMMEDIATE 内复核预扣后计算客户实付金额。"""
+
+    balance, available = _fetch_available_wallet_balance(
+        db, account, target.currency, required_cents=target.steam_price_cents
+    )
+    if available < target.steam_price_cents:
+        raise SteamServiceError(
+            _INSUFFICIENT_BALANCE_ERROR,
+            status_code=409,
+            code="insufficient_balance",
+        )
+
+    pricing = game_pricing.get_game_pricing()
+    payable_cents = game_pricing.compute_payable_cents(
+        target.steam_price_cents, pricing.rate_bps
+    )
+    currency = target.currency or "CNY"
+    reserved_curr = (
+        currency_code(balance.get("balance_currency"))
+        or currency_code(target.currency)
+        or "CNY"
+    )
+    wallet_balance_cents = balance.get("balance_cents")
+
+    # SQLite 下升级为 BEGIN IMMEDIATE，确保“重算预扣总和 → 写入订单”跨进程严格串行，防超卖。
+    begin_immediate(db)
+    if wallet_balance_cents is not None:
+        fresh_held = reserved_cents(db, service_steam_id, reserved_curr)
+        if max(0, int(wallet_balance_cents) - fresh_held) < target.steam_price_cents:
+            db.rollback()
+            raise SteamServiceError(
+                _INSUFFICIENT_BALANCE_ERROR,
+                status_code=409,
+                code="insufficient_balance",
+            )
+    return _GameOrderPayment(
+        payable_cents=payable_cents,
+        currency=currency,
+        reserved_currency=reserved_curr,
+        rate_bps=pricing.rate_bps,
+    )
+
+
+def _persist_game_order(
+    db: Session,
+    user_id: int,
+    binding,
+    service_steam_id: str,
+    target: _ResolvedGameOrderTarget,
+    payment: _GameOrderPayment,
+) -> GameOrder:
+    now = utc_now()
+    display_name = target.option_name[:512]
+    order = GameOrder(
+        user_id=user_id,
+        app_id=target.app_id,
+        game_name=display_name,
+        item_type=target.item_type,
+        package_id=target.package_id,
+        bundle_id=target.bundle_id,
+        target_app_id=target.target_app_id,
+        option_name=display_name,
+        recipient_steam_id=binding.steam_id,
+        service_steam_id=service_steam_id,
+        price_cents=payment.payable_cents,
+        steam_price_cents=target.steam_price_cents,
+        discount_rate_bps=payment.rate_bps,
+        currency=payment.currency,
+        price_formatted=game_pricing.format_price_cents(payment.payable_cents, payment.currency),
+        reserved_cents=target.steam_price_cents,
+        reserved_currency=payment.reserved_currency,
+        status=PENDING_PAYMENT,
+        created_at=now,
+        updated_at=now,
+        expires_at=now + timedelta(seconds=STEAM_ORDER_HOLD_SECONDS),
+    )
+    db.add(order)
+    db.commit()
+    db.refresh(order)
+    service_accounts.mark_wallet_balance_dirty(
+        service_steam_id, "game_order_created", db=db
+    )
+    _publish_order_event(order, events.GAME_ORDER_CREATED)
+    return order
+
+
 def create_order(
     db: Session,
     user_id: int,
@@ -1448,261 +1783,33 @@ def create_order(
         )
 
     with _order_creation_lock:
-        # 先取消本用户已超时的订单，释放它们占用的预扣，再计算可用余额。
-        expire_pending_orders(db, user_id=user_id)
-
-        binding = require_bound_steam_account(db, user_id)
-        account = _require_service_account(service_steam_id)
-        resolved_service_id = account.steam_id
-        _require_service_store_session(account)
-        # 下单前确认服务账号已与绑定账号成为好友，且好友时长满足 Steam 的
-        # 赠送限制；不满足时不创建订单、不预扣余额，避免付款后无法赠送。
-        gift_eligibility.ensure_service_gift_eligibility(
-            db, user_id, service_steam_id=resolved_service_id
+        binding, account, resolved_service_id = _validate_game_order_context(
+            db, user_id, service_steam_id
         )
-
-        resolved_item_type = normalized_type
-        resolved_package_id: int | None = package_id if normalized_type == "package" else None
-        resolved_bundle_id: int | None = bundle_id if normalized_type == "bundle" else None
-        resolved_target_app_id: int | None = target_app_id
-        resolved_app_id: int = int(app_id) if app_id is not None and app_id > 0 else 0
-        resolved_option_name: str = (option_name or "").strip()
-        steam_price_cents: int
-        price_currency: str | None
-
-        if quote_id:
-            snapshot = _load_quote_snapshot(quote_id)
-            if not isinstance(snapshot, dict):
-                raise SteamServiceError(
-                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
-                )
-            try:
-                snap_expires = ensure_utc(datetime.fromisoformat(str(snapshot["expires_at"])))
-            except (KeyError, ValueError, TypeError):
-                raise SteamServiceError(
-                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
-                )
-            if snap_expires <= utc_now():
-                raise SteamServiceError(
-                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
-                )
-
-            snap_item_type = snapshot.get("item_type")
-            snap_pkg_id = snapshot.get("package_id")
-            snap_bnd_id = snapshot.get("bundle_id")
-            if (
-                snapshot.get("user_id") != user_id
-                or snapshot.get("recipient_steam_id") != binding.steam_id
-                or snapshot.get("service_steam_id") != resolved_service_id
-                or snap_item_type != resolved_item_type
-                or (
-                    resolved_item_type == "bundle"
-                    and resolved_bundle_id is not None
-                    and snap_bnd_id != resolved_bundle_id
-                )
-                or (
-                    resolved_item_type == "package"
-                    and resolved_package_id is not None
-                    and snap_pkg_id != resolved_package_id
-                )
-            ):
-                raise SteamServiceError(
-                    _QUOTE_EXPIRED_ERROR, status_code=409, code="quote_expired"
-                )
-
-            resolved_package_id = snap_pkg_id
-            resolved_bundle_id = snap_bnd_id
-            if not resolved_app_id and snapshot.get("app_id"):
-                resolved_app_id = int(snapshot["app_id"])
-            if resolved_target_app_id is None and snapshot.get("target_app_id"):
-                resolved_target_app_id = int(snapshot["target_app_id"])
-            if not resolved_option_name and snapshot.get("option_name"):
-                resolved_option_name = str(snapshot["option_name"]).strip()
-            steam_price_cents = int(snapshot["steam_price_cents"])
-            price_currency = str(snapshot.get("currency") or "") or None
-
-            if not resolved_option_name:
-                if resolved_item_type == "bundle" and resolved_bundle_id:
-                    try:
-                        entity = steam_store_cache.get_store_entity_options(
-                            "bundle", resolved_bundle_id
-                        )
-                        resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
-                        if not resolved_app_id and entity.get("app_id"):
-                            resolved_app_id = int(entity["app_id"])
-                    except SteamServiceError:
-                        resolved_option_name = f"Bundle #{resolved_bundle_id}"
-                elif resolved_package_id:
-                    resolved_option_name = f"Package #{resolved_package_id}"
-
-        elif resolved_item_type == "bundle":
-            assert resolved_bundle_id is not None
-            quote_res = quote_gift_option(
-                db,
-                user_id,
-                item_type="bundle",
-                bundle_id=resolved_bundle_id,
-                app_id=resolved_app_id or None,
-                option_name=resolved_option_name or None,
-                service_steam_id=resolved_service_id,
-            )
-            _raise_if_quote_blocked(quote_res)
-            quoted_price = quote_res.get("price") or {}
-            steam_price_cents = int(quoted_price["final_cents"])
-            price_currency = str(quoted_price.get("currency") or "") or None
-            if not resolved_option_name or not resolved_app_id:
-                try:
-                    entity = steam_store_cache.get_store_entity_options(
-                        "bundle", resolved_bundle_id
-                    )
-                    if not resolved_option_name:
-                        resolved_option_name = entity.get("name") or f"Bundle #{resolved_bundle_id}"
-                    if not resolved_app_id and entity.get("app_id"):
-                        resolved_app_id = int(entity["app_id"])
-                except SteamServiceError:
-                    if not resolved_option_name:
-                        resolved_option_name = f"Bundle #{resolved_bundle_id}"
-
-        elif resolved_package_id is not None:
-            catalog_cents, catalog_currency, catalog_name, first_app_id = (
-                _lookup_package_catalog_info(resolved_package_id)
-            )
-            if not resolved_option_name:
-                resolved_option_name = catalog_name
-            if not resolved_app_id:
-                resolved_app_id = resolved_target_app_id or first_app_id or 0
-            # 前置试算（复用 5 分钟缓存）：提前拦截 DLC 缺本体（detail=24）和已拥有（detail=70）。
-            quote_res = quote_gift_option(
-                db,
-                user_id,
-                item_type="package",
-                package_id=resolved_package_id,
-                app_id=resolved_app_id or None,
-                target_app_id=resolved_target_app_id,
-                option_name=resolved_option_name,
-                service_steam_id=resolved_service_id,
-            )
-            _raise_if_quote_blocked(quote_res)
-            quoted_price = quote_res.get("price") or {}
-            steam_price_cents = int(quoted_price.get("final_cents") or catalog_cents)
-            price_currency = str(quoted_price.get("currency") or catalog_currency) or None
-
-        else:
-            # 向后兼容旧版仅传 app_id 的调用。
-            if resolved_app_id <= 0:
-                raise SteamServiceError(
-                    "Invalid app_id", status_code=400, code="invalid_app_id"
-                )
-            details = steam_store_cache.get_game_details(resolved_app_id)
-            if details.get("type") not in (None, "game"):
-                raise SteamServiceError(
-                    "Only Steam games can be purchased with this flow",
-                    status_code=400,
-                    code="not_a_game",
-                )
-            price = details.get("price")
-            if details.get("is_free") or not price or price.get("final_cents") is None:
-                raise SteamServiceError(
-                    "The game is free or has no purchasable price in the configured store region",
-                    status_code=400,
-                    code="not_purchasable",
-                )
-            steam_price_cents = int(price["final_cents"])
-            price_currency = str(price.get("currency") or "") or None
-            if not resolved_option_name:
-                resolved_option_name = str(details.get("name") or f"App {resolved_app_id}").strip()
-            resolved_target_app_id = resolved_app_id
-            # 若商店详情中可直接匹配到对应价格的 package_id，一并锁定入库。
-            packages = [
-                p
-                for p in details.get("packages") or []
-                if isinstance(p, dict) and p.get("package_id") is not None
-            ]
-            matched = [p for p in packages if p.get("final_cents") == steam_price_cents]
-            if not matched and len(packages) == 1 and packages[0].get("final_cents") in (None, steam_price_cents):
-                matched = packages
-            if matched:
-                resolved_package_id = int(matched[0]["package_id"])
-
-        if resolved_app_id <= 0 and resolved_target_app_id:
-            resolved_app_id = int(resolved_target_app_id)
-        if not resolved_option_name:
-            resolved_option_name = (
-                f"Bundle #{resolved_bundle_id}"
-                if resolved_bundle_id
-                else f"Package #{resolved_package_id}"
-                if resolved_package_id
-                else f"App {resolved_app_id}"
-            )
-
-        balance, available = _fetch_available_wallet_balance(
-            db, account, price_currency, required_cents=steam_price_cents
+        target = _resolve_game_order_target(
+            db,
+            user_id,
+            binding,
+            resolved_service_id,
+            app_id=app_id,
+            normalized_type=normalized_type,
+            package_id=package_id,
+            bundle_id=bundle_id,
+            target_app_id=target_app_id,
+            option_name=option_name,
+            quote_id=quote_id,
         )
-        if available < steam_price_cents:
-            raise SteamServiceError(
-                _INSUFFICIENT_BALANCE_ERROR,
-                status_code=409,
-                code="insufficient_balance",
-            )
-
-        pricing = game_pricing.get_game_pricing()
-        payable_cents = game_pricing.compute_payable_cents(
-            steam_price_cents, pricing.rate_bps
+        payment = _compute_game_order_payment(
+            db, account, resolved_service_id, target
         )
-        currency = price_currency or "CNY"
-        reserved_curr = (
-            currency_code(balance.get("balance_currency"))
-            or currency_code(price_currency)
-            or "CNY"
+        return _persist_game_order(
+            db,
+            user_id,
+            binding,
+            resolved_service_id,
+            target,
+            payment,
         )
-        wallet_balance_cents = balance.get("balance_cents")
-
-        # SQLite 下升级为 BEGIN IMMEDIATE，确保“重算预扣总和 → 写入订单”跨进程严格串行，防超卖。
-        begin_immediate(db)
-        if wallet_balance_cents is not None:
-            fresh_held = reserved_cents(db, resolved_service_id, reserved_curr)
-            if max(0, int(wallet_balance_cents) - fresh_held) < steam_price_cents:
-                db.rollback()
-                raise SteamServiceError(
-                    _INSUFFICIENT_BALANCE_ERROR,
-                    status_code=409,
-                    code="insufficient_balance",
-                )
-
-        now = utc_now()
-        display_name = resolved_option_name[:512]
-        order = GameOrder(
-            user_id=user_id,
-            app_id=resolved_app_id,
-            game_name=display_name,
-            item_type=resolved_item_type,
-            package_id=resolved_package_id,
-            bundle_id=resolved_bundle_id,
-            target_app_id=resolved_target_app_id,
-            option_name=display_name,
-            recipient_steam_id=binding.steam_id,
-            service_steam_id=resolved_service_id,
-            price_cents=payable_cents,
-            steam_price_cents=steam_price_cents,
-            discount_rate_bps=pricing.rate_bps,
-            currency=currency,
-            price_formatted=game_pricing.format_price_cents(payable_cents, currency),
-            reserved_cents=steam_price_cents,
-            reserved_currency=reserved_curr,
-            status=PENDING_PAYMENT,
-            created_at=now,
-            updated_at=now,
-            expires_at=now + timedelta(seconds=STEAM_ORDER_HOLD_SECONDS),
-        )
-        db.add(order)
-        db.commit()
-        db.refresh(order)
-        service_accounts.mark_wallet_balance_dirty(
-            resolved_service_id, "game_order_created", db=db
-        )
-        _publish_order_event(order, events.GAME_ORDER_CREATED)
-        return order
-
 
 def get_order(db: Session, user_id: int, order_id: int) -> GameOrder:
     order = db.get(GameOrder, order_id)
