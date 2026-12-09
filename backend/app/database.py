@@ -69,15 +69,13 @@ def _ensure_columns(
     connection,
     table: str,
     additions: dict[str, str],
-    columns: set[str] | None = None,
-) -> set[str]:
-    existing = columns if columns is not None else _table_columns(connection, table)
+    columns: set[str],
+) -> None:
     for name, ddl in additions.items():
-        if name not in existing:
+        if name not in columns:
             connection.exec_driver_sql(
                 f"ALTER TABLE {table} ADD COLUMN {name} {ddl}"
             )
-    return existing
 
 
 def _ensure_indexes(connection, statements: tuple[str, ...]) -> None:

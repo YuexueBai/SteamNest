@@ -34,7 +34,7 @@
 
 ## Verification
 
-- Any change: run the unittest command above (current suite: 156 tests, includes docs contract).
+- Any change: run the unittest command above (includes docs contract, payments and migration regression).
 - Static gates: `python -m ruff check backend/app` and
   `python -m vulture backend/app --min-confidence 80` (high-confidence dead code only;
   config in `pyproject.toml`, CI in `.github/workflows/ci.yml`).

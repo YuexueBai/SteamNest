@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from sqlalchemy import create_engine
 
@@ -36,7 +36,8 @@ class SchemaMigrationTests(unittest.TestCase):
                 "user_id INTEGER, "
                 "target_steam_id VARCHAR(17), "
                 "status VARCHAR(32), "
-                "expires_at DATETIME)"
+                "expires_at DATETIME, "
+                "free_mode INTEGER)"
             )
             connection.exec_driver_sql(
                 "CREATE TABLE award_pricing (id INTEGER PRIMARY KEY, free_mode INTEGER)"
@@ -89,22 +90,68 @@ class SchemaMigrationTests(unittest.TestCase):
                 for row in connection.exec_driver_sql(f"PRAGMA index_list({table})")
             }
 
+    def _column_info(self, table: str) -> dict[str, dict[str, object]]:
+        with self.legacy_engine.begin() as connection:
+            return {
+                row[1]: {
+                    "type": row[2],
+                    "notnull": bool(row[3]),
+                    "default": row[4],
+                }
+                for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")
+            }
+
+    def _index_info(self, table: str) -> dict[str, dict[str, object]]:
+        with self.legacy_engine.begin() as connection:
+            info: dict[str, dict[str, object]] = {}
+            for row in connection.exec_driver_sql(f"PRAGMA index_list({table})"):
+                name = row[1]
+                info[name] = {
+                    "unique": bool(row[2]),
+                    "partial": bool(row[4]),
+                    "columns": [
+                        column[2]
+                        for column in connection.exec_driver_sql(
+                            f"PRAGMA index_info({name})"
+                        )
+                    ],
+                }
+            return info
+
     def test_incremental_migration_adds_columns_indexes_and_drops_legacy(self) -> None:
         self._run_migration()
 
-        self.assertIn("service_steam_id", self._columns("game_orders"))
-        self.assertIn("purchase_status", self._columns("game_orders"))
-        self.assertIn("refund_reference", self._columns("game_orders"))
-        self.assertIn("ix_game_orders_service_steam_id", self._indexes("game_orders"))
-        self.assertIn("uq_game_orders_active_purchase", self._indexes("game_orders"))
+        game_columns = self._column_info("game_orders")
+        self.assertIn("service_steam_id", game_columns)
+        self.assertIn("purchase_status", game_columns)
+        self.assertIn("refund_reference", game_columns)
+        self.assertEqual("0", game_columns["reserved_cents"]["default"])
+        self.assertEqual("'none'", game_columns["purchase_status"]["default"])
+        self.assertEqual("0", game_columns["purchase_attempts"]["default"])
+        self.assertEqual("'package'", game_columns["item_type"]["default"])
 
-        self.assertIn("delivery_lease_token", self._columns("award_orders"))
-        self.assertIn("refunded_cents", self._columns("award_orders"))
-        self.assertIn("uq_award_orders_user_pending", self._indexes("award_orders"))
+        game_indexes = self._index_info("game_orders")
+        self.assertEqual(["service_steam_id"], game_indexes["ix_game_orders_service_steam_id"]["columns"])
+        self.assertFalse(game_indexes["ix_game_orders_service_steam_id"]["unique"])
+        self.assertEqual(
+            {"unique": True, "partial": True, "columns": ["service_steam_id"]},
+            game_indexes["uq_game_orders_active_purchase"],
+        )
 
-        self.assertIn("email", self._columns("users"))
-        self.assertIn("email_verified_at", self._columns("users"))
-        self.assertIn("uq_users_email", self._indexes("users"))
+        award_columns = self._column_info("award_orders")
+        self.assertIn("delivery_lease_token", award_columns)
+        self.assertIn("refunded_cents", award_columns)
+        self.assertNotIn("free_mode", award_columns)
+        award_indexes = self._index_info("award_orders")
+        self.assertEqual(
+            {"unique": True, "partial": True, "columns": ["user_id"]},
+            award_indexes["uq_award_orders_user_pending"],
+        )
+
+        user_columns = self._column_info("users")
+        self.assertIn("email", user_columns)
+        self.assertIn("email_verified_at", user_columns)
+        self.assertTrue(self._index_info("users")["uq_users_email"]["unique"])
 
         self.assertNotIn("free_mode", self._columns("award_pricing"))
         self.assertIn("ix_cache_snapshots_category", self._indexes("cache_snapshots"))
@@ -118,9 +165,13 @@ class SchemaMigrationTests(unittest.TestCase):
             self.assertEqual(rows, [("old_u", None)])
 
     def test_non_sqlite_database_is_untouched(self) -> None:
-        with patch.object(database, "DATABASE_URL", "postgresql://example/db"):
+        fake_engine = MagicMock()
+        with (
+            patch.object(database, "engine", fake_engine),
+            patch.object(database, "DATABASE_URL", "postgresql://example/db"),
+        ):
             database.ensure_schema_updates()
-        # 没有异常即说明提前返回；旧库不会被 SQLite 迁移触达。
+        fake_engine.begin.assert_not_called()
 
     def test_critical_migration_failure_aborts_startup(self) -> None:
         with (
@@ -153,6 +204,7 @@ class SchemaMigrationTests(unittest.TestCase):
         # 索引步骤失败后，关键列迁移与遗留列清理仍应继续执行。
         self.assertIn("email", self._columns("users"))
         self.assertNotIn("free_mode", self._columns("award_pricing"))
+        self.assertNotIn("free_mode", self._columns("award_orders"))
 
 
 if __name__ == "__main__":
