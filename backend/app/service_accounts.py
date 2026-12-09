@@ -614,10 +614,6 @@ def _fetch_player_summaries_with_account_keys(
     return summaries
 
 
-def provider_profile_cache_key(steam_id: str) -> str:
-    return f"profile:{avatar_store.KIND_PROVIDERS}:{steam_id}"
-
-
 def fetch_cached_user_summary(
     steam_id: str, *, force: bool = False
 ) -> dict[str, Any] | None:
@@ -1298,24 +1294,6 @@ def store_credentials(account: ServiceAccount | None) -> tuple[str, str]:
             return session_id, login_secure
 
     return "", ""
-
-
-def add_domain_cookies(jar: CookieJar, domain: str, pairs: dict[str, str]) -> None:
-    """把一组扁平 Cookie 挂到指定域名下（旧配置没有域名信息时的兜底）。"""
-
-    normalized = domain.lower().lstrip(".")
-    for name, value in pairs.items():
-        jar.set_cookie(
-            make_cookie(
-                name=name,
-                value=value,
-                domain=normalized,
-                domain_initial_dot=False,
-                path="/",
-                secure=True,
-                discard=False,
-            )
-        )
 
 
 def wallet_balance_cache_key(steam_id: str) -> str:

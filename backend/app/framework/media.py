@@ -198,11 +198,6 @@ class AsyncMediaPipeline:
                 except OSError as exc:
                     logger.warning("Flushing media manifest failed: %s", exc)
 
-    def read_manifest(self) -> dict[str, Any]:
-        with self._lock:
-            manifest = self._load_manifest_locked()
-            return json.loads(json.dumps(manifest))
-
     def _public_url(self, relative_path: str) -> str:
         return f"{self.public_base}/{relative_path.lstrip('/')}"
 

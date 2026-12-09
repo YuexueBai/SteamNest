@@ -213,11 +213,6 @@ def _get_json(
         raise SteamServiceError("Steam returned an invalid JSON response", status_code=502) from exc
 
 
-def _require_api_key() -> None:
-    if not steam_api_configured():
-        raise SteamServiceError("STEAM_API_KEY is not configured", status_code=503)
-
-
 def _parse_unix_timestamp(value: object) -> datetime | None:
     try:
         timestamp = int(value)

@@ -421,13 +421,6 @@ def refresh_awards_catalog_if_due(
     )
 
 
-def invalidate_target_reactions(target_steam_id: str) -> None:
-    """精准失效指定收礼人的已得奖励缓存。"""
-
-    if target_steam_id:
-        app_cache.invalidate(target_reactions_cache_key(target_steam_id))
-
-
 def update_target_reactions_cache(
     target_steam_id: str, reactionids: set[str]
 ) -> None:
@@ -567,8 +560,3 @@ def add_reaction(account: ServiceAccount, target_steam_id: str, reactionid: str)
             status_code=502,
             code="reaction_rejected",
         )
-
-
-def clear_caches() -> None:
-    service_accounts.clear_config_cache()
-    app_cache.invalidate(tags=(_CACHE_TAG,))

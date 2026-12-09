@@ -323,13 +323,6 @@ def _require_service_store_session(account) -> tuple[str, str]:
     return session_id, login_secure
 
 
-def _format_price(price: dict) -> str | None:
-    cents = price.get("final_cents")
-    if cents is None:
-        return None
-    return game_pricing.format_price_cents(cents, price.get("currency"))
-
-
 # --- 余额预扣 ---
 
 
@@ -430,15 +423,6 @@ def _fetch_available_wallet_balance(
 
     held = reserved_cents(db, account.steam_id, wallet_currency or price_code)
     return balance, max(0, int(cents) - held)
-
-
-def _release_reservation(order: GameOrder, now: datetime) -> None:
-    """释放订单占用的余额；幂等，重复调用不会改变已写入的释放时间。"""
-
-    if order.reservation_released_at is not None:
-        return
-    order.reservation_released_at = now
-    order.updated_at = now
 
 
 # --- 自动购买（Steam 钱包） ---
