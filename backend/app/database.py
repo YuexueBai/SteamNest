@@ -37,6 +37,27 @@ class Base(DeclarativeBase):
     pass
 
 
+class SchemaMigrationError(RuntimeError):
+    """SQLite 增量迁移失败；启动阶段应显式失败，而不是带着不一致 schema 运行。"""
+
+
+def _run_critical_step(step: str, fn) -> None:
+    try:
+        fn()
+    except Exception as exc:
+        logger.exception("SQLite schema migration step failed: %s", step)
+        raise SchemaMigrationError(f"SQLite schema migration failed: {step}") from exc
+
+
+def _run_best_effort_step(step: str, fn) -> None:
+    """索引/遗留列清理允许降级：记录完整异常栈后继续启动。"""
+
+    try:
+        fn()
+    except Exception:
+        logger.exception("SQLite schema migration step failed (continuing): %s", step)
+
+
 def _table_columns(connection, table: str) -> set[str]:
     return {
         row[1]
@@ -109,138 +130,133 @@ def _ensure_game_orders_schema() -> None:
             ),
         )
 
+
+def _ensure_game_orders_active_purchase_index() -> None:
     # 同一服务账号只允许一个 purchasing 订单；历史数据若有重复，索引创建失败但
-    # 业务层的原子 UPDATE 仍然生效，这里只记录日志，不阻塞启动。
-    try:
-        with engine.begin() as connection:
-            connection.exec_driver_sql(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uq_game_orders_active_purchase "
-                "ON game_orders (service_steam_id) WHERE purchase_status = 'purchasing'"
-            )
-    except Exception as exc:  # noqa: BLE001 - 迁移不能因历史脏数据阻塞启动
-        logger.warning("Unable to create the active game purchase index: %s", exc)
+    # 业务层的原子 UPDATE 仍然生效，因此这里只记录完整异常栈，不阻塞启动。
+    with engine.begin() as connection:
+        if not _table_columns(connection, "game_orders"):
+            return
+        connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uq_game_orders_active_purchase "
+            "ON game_orders (service_steam_id) WHERE purchase_status = 'purchasing'"
+        )
 
 
-def _ensure_award_orders_schema() -> None:
-    # 补齐 award_orders 新增列与高频查询复合索引（与 models.py 声明一致）。
-    try:
-        with engine.begin() as connection:
-            order_cols = _table_columns(connection, "award_orders")
-            if not order_cols:
-                return
-            _ensure_columns(
-                connection,
-                "award_orders",
-                {
-                    "delivery_lease_token": "VARCHAR(64)",
-                    "refund_reference": "VARCHAR(128)",
-                    "refunded_cents": "INTEGER",
-                    "refunded_at": "DATETIME",
-                    "refund_reason": "VARCHAR(256)",
-                },
-                order_cols,
-            )
-            _ensure_indexes(
-                connection,
-                (
-                    "CREATE INDEX IF NOT EXISTS ix_award_orders_provider_status "
-                    "ON award_orders (provider_steam_id, status)",
-                    "CREATE INDEX IF NOT EXISTS ix_award_orders_user_status "
-                    "ON award_orders (user_id, status)",
-                    "CREATE INDEX IF NOT EXISTS ix_award_orders_target_provider_status "
-                    "ON award_orders (target_steam_id, provider_steam_id, status)",
-                    "CREATE INDEX IF NOT EXISTS ix_award_orders_status_expires "
-                    "ON award_orders (status, expires_at)",
-                ),
-            )
-            try:
-                connection.exec_driver_sql(
-                    "CREATE UNIQUE INDEX IF NOT EXISTS uq_award_orders_user_pending "
-                    "ON award_orders (user_id) WHERE status = 'pending_payment'"
-                )
-            except Exception as idx_exc:  # noqa: BLE001
-                logger.warning(
-                    "Unable to create uq_award_orders_user_pending index: %s",
-                    idx_exc,
-                )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to migrate award_orders columns/indexes: %s", exc)
+def _ensure_award_orders_columns() -> None:
+    # 补齐 award_orders 新增列（与 models.py 声明一致）；列缺失会导致 ORM 查询失败。
+    with engine.begin() as connection:
+        order_cols = _table_columns(connection, "award_orders")
+        if not order_cols:
+            return
+        _ensure_columns(
+            connection,
+            "award_orders",
+            {
+                "delivery_lease_token": "VARCHAR(64)",
+                "refund_reference": "VARCHAR(128)",
+                "refunded_cents": "INTEGER",
+                "refunded_at": "DATETIME",
+                "refund_reason": "VARCHAR(256)",
+            },
+            order_cols,
+        )
+
+
+def _ensure_award_orders_indexes() -> None:
+    with engine.begin() as connection:
+        order_cols = _table_columns(connection, "award_orders")
+        if not order_cols:
+            return
+        _ensure_indexes(
+            connection,
+            (
+                "CREATE INDEX IF NOT EXISTS ix_award_orders_provider_status "
+                "ON award_orders (provider_steam_id, status)",
+                "CREATE INDEX IF NOT EXISTS ix_award_orders_user_status "
+                "ON award_orders (user_id, status)",
+                "CREATE INDEX IF NOT EXISTS ix_award_orders_target_provider_status "
+                "ON award_orders (target_steam_id, provider_steam_id, status)",
+                "CREATE INDEX IF NOT EXISTS ix_award_orders_status_expires "
+                "ON award_orders (status, expires_at)",
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_award_orders_user_pending "
+                "ON award_orders (user_id) WHERE status = 'pending_payment'",
+            ),
+        )
 
 
 def _drop_legacy_award_columns() -> None:
     # 独立清理历史遗留 free_mode 列，避免旧版 SQLite 不支持 DROP COLUMN 时连带跳过新增列迁移。
-    try:
-        with engine.begin() as connection:
-            pricing_cols = _table_columns(connection, "award_pricing")
-            if "free_mode" in pricing_cols:
-                connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
-            order_cols = _table_columns(connection, "award_orders")
-            if "free_mode" in order_cols:
-                connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to drop legacy free_mode column: %s", exc)
+    with engine.begin() as connection:
+        pricing_cols = _table_columns(connection, "award_pricing")
+        if "free_mode" in pricing_cols:
+            connection.exec_driver_sql("ALTER TABLE award_pricing DROP COLUMN free_mode")
+        order_cols = _table_columns(connection, "award_orders")
+        if "free_mode" in order_cols:
+            connection.exec_driver_sql("ALTER TABLE award_orders DROP COLUMN free_mode")
 
 
-def _ensure_users_schema() -> None:
-    # 补齐 users 表新增邮箱绑定列与唯一索引（兼容存量老用户 email 为 NULL）。
-    try:
-        with engine.begin() as connection:
-            user_columns = _table_columns(connection, "users")
-            if user_columns:
-                _ensure_columns(
-                    connection,
-                    "users",
-                    {
-                        "email": "VARCHAR(255)",
-                        "email_verified_at": "DATETIME",
-                    },
-                    user_columns,
-                )
-                _ensure_indexes(
-                    connection,
-                    (
-                        "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email "
-                        "ON users (email)",
-                    ),
-                )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to migrate users email columns: %s", exc)
+def _ensure_users_columns() -> None:
+    # 补齐 users 表新增邮箱绑定列（兼容存量老用户 email 为 NULL）；列缺失会导致 ORM 查询失败。
+    with engine.begin() as connection:
+        user_columns = _table_columns(connection, "users")
+        if not user_columns:
+            return
+        _ensure_columns(
+            connection,
+            "users",
+            {
+                "email": "VARCHAR(255)",
+                "email_verified_at": "DATETIME",
+            },
+            user_columns,
+        )
+
+
+def _ensure_users_indexes() -> None:
+    with engine.begin() as connection:
+        if not _table_columns(connection, "users"):
+            return
+        _ensure_indexes(
+            connection,
+            (
+                "CREATE UNIQUE INDEX IF NOT EXISTS uq_users_email "
+                "ON users (email)",
+            ),
+        )
 
 
 def _ensure_cache_and_payment_indexes() -> None:
     # 确保 L3 缓存快照与支付相关表索引齐全（兼容存量 SQLite 数据库）。
-    try:
-        with engine.begin() as connection:
-            if _table_columns(connection, "cache_snapshots"):
-                _ensure_indexes(
-                    connection,
-                    (
-                        "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_category "
-                        "ON cache_snapshots (category)",
-                        "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_dirty_at "
-                        "ON cache_snapshots (dirty_at)",
-                    ),
-                )
-            if _table_columns(connection, "refund_tasks"):
-                _ensure_indexes(
-                    connection,
-                    (
-                        "CREATE INDEX IF NOT EXISTS ix_refund_tasks_status_next_retry "
-                        "ON refund_tasks (status, next_retry_at)",
-                    ),
-                )
-            if _table_columns(connection, "payment_audit_logs"):
-                _ensure_indexes(
-                    connection,
-                    (
-                        "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_order "
-                        "ON payment_audit_logs (order_type, order_id)",
-                        "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_event_created "
-                        "ON payment_audit_logs (event_type, created_at)",
-                    ),
-                )
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("Unable to ensure cache_snapshots/refund_tasks/payment_audit_logs indexes: %s", exc)
+    with engine.begin() as connection:
+        if _table_columns(connection, "cache_snapshots"):
+            _ensure_indexes(
+                connection,
+                (
+                    "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_category "
+                    "ON cache_snapshots (category)",
+                    "CREATE INDEX IF NOT EXISTS ix_cache_snapshots_dirty_at "
+                    "ON cache_snapshots (dirty_at)",
+                ),
+            )
+        if _table_columns(connection, "refund_tasks"):
+            _ensure_indexes(
+                connection,
+                (
+                    "CREATE INDEX IF NOT EXISTS ix_refund_tasks_status_next_retry "
+                    "ON refund_tasks (status, next_retry_at)",
+                ),
+            )
+        if _table_columns(connection, "payment_audit_logs"):
+            _ensure_indexes(
+                connection,
+                (
+                    "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_order "
+                    "ON payment_audit_logs (order_type, order_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_payment_audit_logs_event_created "
+                    "ON payment_audit_logs (event_type, created_at)",
+                ),
+            )
 
 
 def ensure_schema_updates() -> None:
@@ -248,16 +264,23 @@ def ensure_schema_updates() -> None:
 
     ``Base.metadata.create_all`` 只建新表，不会给已有表加列；本地联调库因此需要
     这里的一小步迁移。其它数据库请使用正式的迁移工具。
+    关键列迁移失败会抛出 ``SchemaMigrationError`` 阻止启动；索引/遗留列清理失败只记录异常栈。
     """
 
     if not DATABASE_URL.startswith("sqlite"):
         return
 
-    _ensure_game_orders_schema()
-    _ensure_award_orders_schema()
-    _drop_legacy_award_columns()
-    _ensure_users_schema()
-    _ensure_cache_and_payment_indexes()
+    _run_critical_step("game_orders columns/indexes", _ensure_game_orders_schema)
+    _run_best_effort_step(
+        "game_orders active-purchase unique index",
+        _ensure_game_orders_active_purchase_index,
+    )
+    _run_critical_step("award_orders columns", _ensure_award_orders_columns)
+    _run_best_effort_step("award_orders indexes", _ensure_award_orders_indexes)
+    _run_best_effort_step("legacy free_mode columns", _drop_legacy_award_columns)
+    _run_critical_step("users columns", _ensure_users_columns)
+    _run_best_effort_step("users unique email index", _ensure_users_indexes)
+    _run_best_effort_step("cache/payment indexes", _ensure_cache_and_payment_indexes)
 
 def begin_immediate(db: Session) -> None:
     """在 SQLite 上升级为 BEGIN IMMEDIATE 事务，跨进程串行化读写临界区（防超卖与丢失更新）。

@@ -122,6 +122,38 @@ class SchemaMigrationTests(unittest.TestCase):
             database.ensure_schema_updates()
         # 没有异常即说明提前返回；旧库不会被 SQLite 迁移触达。
 
+    def test_critical_migration_failure_aborts_startup(self) -> None:
+        with (
+            patch.object(database, "engine", self.legacy_engine),
+            patch.object(database, "DATABASE_URL", f"sqlite:///{self.db_path}"),
+            patch.object(database.logger, "exception"),
+            patch.object(
+                database,
+                "_ensure_award_orders_columns",
+                side_effect=RuntimeError("simulated column failure"),
+            ),
+        ):
+            with self.assertRaises(database.SchemaMigrationError) as ctx:
+                database.ensure_schema_updates()
+        self.assertIsInstance(ctx.exception.__cause__, RuntimeError)
+
+    def test_best_effort_migration_failure_continues(self) -> None:
+        with (
+            patch.object(database, "engine", self.legacy_engine),
+            patch.object(database, "DATABASE_URL", f"sqlite:///{self.db_path}"),
+            patch.object(database.logger, "exception"),
+            patch.object(
+                database,
+                "_ensure_award_orders_indexes",
+                side_effect=RuntimeError("simulated index failure"),
+            ),
+        ):
+            database.ensure_schema_updates()
+
+        # 索引步骤失败后，关键列迁移与遗留列清理仍应继续执行。
+        self.assertIn("email", self._columns("users"))
+        self.assertNotIn("free_mode", self._columns("award_pricing"))
+
 
 if __name__ == "__main__":
     unittest.main()
