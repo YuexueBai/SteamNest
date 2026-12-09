@@ -550,6 +550,255 @@ def create_alipay_checkout(
     "/alipay/orders/{order_type}/{order_id}/sync",
     response_model=AlipaySyncOut,
 )
+def _delivery_enabled_for(order_type: OrderType) -> bool:
+    return (
+        game_orders.is_delivery_enabled()
+        if order_type == "game"
+        else award_orders.is_delivery_enabled()
+    )
+
+
+def _make_sync_out(
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    out_trade_no: str,
+    *,
+    paid: bool,
+    trade_status: str | None,
+    trade_no: str | None,
+    message: str,
+    status_value: str | None = None,
+) -> AlipaySyncOut:
+    return AlipaySyncOut(
+        order_type=order_type,
+        order_id=order.id,
+        out_trade_no=out_trade_no,
+        paid=paid,
+        order_status=status_value if status_value is not None else order.status,
+        trade_status=trade_status,
+        trade_no=trade_no,
+        message=message,
+    )
+
+
+def _is_order_cancelled(order: GameOrder | AwardOrder) -> bool:
+    return order.status in (
+        GameOrderStatus.CANCELLED.value,
+        AwardOrderStatus.CANCELLED.value,
+    )
+
+
+def _expire_overdue_sync_order(
+    db: Session,
+    order_type: OrderType,
+    user_id: int,
+) -> None:
+    if order_type == "game":
+        game_orders.expire_pending_orders(db, user_id=user_id)
+    else:
+        award_orders.expire_pending_orders(db, user_id=user_id)
+
+
+def _sync_terminal_response(
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    out_trade_no: str,
+) -> AlipaySyncOut | None:
+    if _is_order_already_paid(order_type, order):
+        delivery_enabled = _delivery_enabled_for(order_type)
+        message = (
+            "订单已支付。"
+            if delivery_enabled
+            else "订单已支付（当前已关闭最终交货步骤，未执行 Steam 实际交付）。"
+        )
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
+            paid=True,
+            trade_status="TRADE_SUCCESS",
+            trade_no=order.payment_reference,
+            message=message,
+        )
+    if _is_order_refunded(order_type, order):
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
+            paid=False,
+            trade_status="TRADE_CLOSED",
+            trade_no=order.payment_reference,
+            message=order.refund_reason or "订单已原路退款。",
+        )
+    if _is_order_refunding(order_type, order):
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
+            paid=False,
+            trade_status="TRADE_CLOSED",
+            trade_no=order.payment_reference,
+            message=order.refund_reason or "订单正在自动原路退款处理中。",
+        )
+    return None
+
+
+def _sync_cancelled_order(
+    client,
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    out_trade_no: str,
+) -> AlipaySyncOut:
+    """已取消订单仍向支付宝查单，检测迟到付款并触发兜底退款。"""
+
+    try:
+        cancelled_query = client.query_trade(out_trade_no=out_trade_no)
+    except AlipayError as exc:
+        logger.warning(
+            "Alipay query failed while checking cancelled %s order #%s: %s",
+            order_type,
+            order.id,
+            exc.detail,
+        )
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
+            paid=False,
+            trade_status="TRADE_CLOSED",
+            trade_no=None,
+            message="订单已取消。",
+        )
+    if cancelled_query.exists and cancelled_query.paid:
+        if cancelled_query.total_amount_cents != int(order.price_cents):
+            logger.error(
+                "Alipay amount mismatch on cancelled-order sync: out_trade_no=%s expected=%s actual=%s",
+                out_trade_no,
+                order.price_cents,
+                cancelled_query.total_amount_cents,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Alipay paid amount does not match order amount",
+            )
+        late_ref = cancelled_query.trade_no or out_trade_no
+        refunded = payment_lifecycle.refund_late_payment_for_expired_order(
+            db, order_type, order, payment_reference=late_ref
+        )
+        if refunded is not None:
+            return _make_sync_out(
+                order_type,
+                order,
+                out_trade_no,
+                paid=False,
+                trade_status="TRADE_CLOSED",
+                trade_no=cancelled_query.trade_no,
+                message="订单已取消，检测到支付宝晚到付款并已自动原路退回。",
+                status_value=refunded.order_status,
+            )
+        db.refresh(order)
+        message = (
+            "订单已取消，检测到支付宝晚到付款，系统已排队执行自动原路退款。"
+            if _is_order_refunding(order_type, order)
+            else "订单已取消，检测到支付宝晚到付款，但自动退款未能启动，请联系管理员核对。"
+        )
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
+            paid=False,
+            trade_status="TRADE_CLOSED",
+            trade_no=cancelled_query.trade_no,
+            message=message,
+        )
+    return _make_sync_out(
+        order_type,
+        order,
+        out_trade_no,
+        paid=False,
+        trade_status=cancelled_query.trade_status or "TRADE_CLOSED",
+        trade_no=cancelled_query.trade_no,
+        message="订单已取消。",
+    )
+
+
+def _sync_paid_query(
+    db: Session,
+    order_type: OrderType,
+    order: GameOrder | AwardOrder,
+    out_trade_no: str,
+    query_res,
+    background: BackgroundTasks,
+) -> AlipaySyncOut:
+    """支付宝确认已付款：金额核对、幂等入账，必要时处理迟到退款。"""
+
+    if query_res.total_amount_cents != int(order.price_cents):
+        logger.error(
+            "Alipay amount mismatch on sync: out_trade_no=%s expected=%s actual=%s",
+            out_trade_no,
+            order.price_cents,
+            query_res.total_amount_cents,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Alipay paid amount does not match order amount",
+        )
+    payment_ref = query_res.trade_no or out_trade_no
+    try:
+        updated = _confirm_order_paid(
+            db,
+            order_type,
+            order,
+            payment_ref,
+            background,
+            paid_at=query_res.send_pay_date,
+        )
+    except SteamServiceError as exc:
+        if exc.code in ("order_expired", "order_cancelled") or _is_order_cancelled(order):
+            refunded = payment_lifecycle.refund_late_payment_for_expired_order(
+                db, order_type, order, payment_reference=payment_ref
+            )
+            if refunded is not None:
+                return _make_sync_out(
+                    order_type,
+                    order,
+                    out_trade_no,
+                    paid=False,
+                    trade_status="TRADE_CLOSED",
+                    trade_no=query_res.trade_no,
+                    message="订单已超时关闭，支付宝款项已自动原路退回。",
+                    status_value=refunded.order_status,
+                )
+            db.refresh(order)
+            if _is_order_refunding(order_type, order):
+                return _make_sync_out(
+                    order_type,
+                    order,
+                    out_trade_no,
+                    paid=False,
+                    trade_status="TRADE_CLOSED",
+                    trade_no=query_res.trade_no,
+                    message="订单已超时关闭，系统已排队执行自动原路退款。",
+                )
+        raise
+    delivery_enabled = _delivery_enabled_for(order_type)
+    paid_message = (
+        "支付已确认，正在处理交付。"
+        if delivery_enabled
+        else "支付已确认，当前已关闭最终交货步骤（本地调试模式），未执行 Steam 实际交付。"
+    )
+    return _make_sync_out(
+        order_type,
+        updated,
+        out_trade_no,
+        paid=True,
+        trade_status=query_res.trade_status,
+        trade_no=query_res.trade_no,
+        message=paid_message,
+    )
+
+
 def sync_alipay_order(
     order_type: Literal["game", "award"],
     order_id: int,
@@ -566,126 +815,12 @@ def sync_alipay_order(
     order = _load_order_for_user(db, current_user.id, order_type, order_id)
     out_trade_no = alipay_service.build_out_trade_no(order_type, order.id, order.created_at)
 
-    if _is_order_already_paid(order_type, order):
-        delivery_enabled = (
-            game_orders.is_delivery_enabled()
-            if order_type == "game"
-            else award_orders.is_delivery_enabled()
-        )
-        already_paid_message = (
-            "订单已支付。"
-            if delivery_enabled
-            else "订单已支付（当前已关闭最终交货步骤，未执行 Steam 实际交付）。"
-        )
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
-            paid=True,
-            order_status=order.status,
-            trade_status="TRADE_SUCCESS",
-            trade_no=order.payment_reference,
-            message=already_paid_message,
-        )
+    terminal = _sync_terminal_response(order_type, order, out_trade_no)
+    if terminal is not None:
+        return terminal
 
-    if _is_order_refunded(order_type, order):
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
-            paid=False,
-            order_status=order.status,
-            trade_status="TRADE_CLOSED",
-            trade_no=order.payment_reference,
-            message=order.refund_reason or "订单已原路退款。",
-        )
-
-    if _is_order_refunding(order_type, order):
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
-            paid=False,
-            order_status=order.status,
-            trade_status="TRADE_CLOSED",
-            trade_no=order.payment_reference,
-            message=order.refund_reason or "订单正在自动原路退款处理中。",
-        )
-
-    if order.status in (GameOrderStatus.CANCELLED.value, AwardOrderStatus.CANCELLED.value):
-        # 已取消订单仍向支付宝查单复核，防止通知丢失造成迟到支付资金滞留。
-        try:
-            cancelled_query = client.query_trade(out_trade_no=out_trade_no)
-        except AlipayError as exc:
-            logger.warning(
-                "Alipay query failed while checking cancelled %s order #%s: %s",
-                order_type,
-                order.id,
-                exc.detail,
-            )
-            return AlipaySyncOut(
-                order_type=order_type,
-                order_id=order.id,
-                out_trade_no=out_trade_no,
-                paid=False,
-                order_status=order.status,
-                trade_status="TRADE_CLOSED",
-                trade_no=None,
-                message="订单已取消。",
-            )
-        if cancelled_query.exists and cancelled_query.paid:
-            if cancelled_query.total_amount_cents != int(order.price_cents):
-                logger.error(
-                    "Alipay amount mismatch on cancelled-order sync: out_trade_no=%s expected=%s actual=%s",
-                    out_trade_no,
-                    order.price_cents,
-                    cancelled_query.total_amount_cents,
-                )
-                raise HTTPException(
-                    status_code=status.HTTP_409_CONFLICT,
-                    detail="Alipay paid amount does not match order amount",
-                )
-            late_ref = cancelled_query.trade_no or out_trade_no
-            refunded = payment_lifecycle.refund_late_payment_for_expired_order(
-                db, order_type, order, payment_reference=late_ref
-            )
-            if refunded is not None:
-                return AlipaySyncOut(
-                    order_type=order_type,
-                    order_id=order.id,
-                    out_trade_no=out_trade_no,
-                    paid=False,
-                    order_status=refunded.order_status,
-                    trade_status="TRADE_CLOSED",
-                    trade_no=cancelled_query.trade_no,
-                    message="订单已取消，检测到支付宝晚到付款并已自动原路退回。",
-                )
-            db.refresh(order)
-            msg = (
-                "订单已取消，检测到支付宝晚到付款，系统已排队执行自动原路退款。"
-                if _is_order_refunding(order_type, order)
-                else "订单已取消，检测到支付宝晚到付款，但自动退款未能启动，请联系管理员核对。"
-            )
-            return AlipaySyncOut(
-                order_type=order_type,
-                order_id=order.id,
-                out_trade_no=out_trade_no,
-                paid=False,
-                order_status=order.status,
-                trade_status="TRADE_CLOSED",
-                trade_no=cancelled_query.trade_no,
-                message=msg,
-            )
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
-            paid=False,
-            order_status=order.status,
-            trade_status=cancelled_query.trade_status or "TRADE_CLOSED",
-            trade_no=cancelled_query.trade_no,
-            message="订单已取消。",
-        )
+    if _is_order_cancelled(order):
+        return _sync_cancelled_order(client, db, order_type, order, out_trade_no)
 
     is_locally_overdue = (
         order.expires_at is not None and ensure_utc(order.expires_at) <= utc_now()
@@ -698,27 +833,22 @@ def sync_alipay_order(
     query_res = client.query_trade(out_trade_no=out_trade_no)
     if not query_res.exists:
         if is_locally_overdue:
-            if order_type == "game":
-                game_orders.expire_pending_orders(db, user_id=current_user.id)
-            else:
-                award_orders.expire_pending_orders(db, user_id=current_user.id)
+            _expire_overdue_sync_order(db, order_type, current_user.id)
             db.refresh(order)
-            return AlipaySyncOut(
-                order_type=order_type,
-                order_id=order.id,
-                out_trade_no=out_trade_no,
+            return _make_sync_out(
+                order_type,
+                order,
+                out_trade_no,
                 paid=False,
-                order_status=order.status,
                 trade_status="TRADE_CLOSED",
                 trade_no=None,
                 message="订单已超时关闭，请重新下单。",
             )
-        unpaid_out = AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
+        unpaid_out = _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
             paid=False,
-            order_status=order.status,
             trade_status=None,
             trade_no=None,
             message="支付宝尚未收到该订单付款，请在收银台完成支付。",
@@ -727,103 +857,28 @@ def sync_alipay_order(
         return unpaid_out
 
     if query_res.paid:
-        if query_res.total_amount_cents != int(order.price_cents):
-            logger.error(
-                "Alipay amount mismatch on sync: out_trade_no=%s expected=%s actual=%s",
-                out_trade_no,
-                order.price_cents,
-                query_res.total_amount_cents,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail="Alipay paid amount does not match order amount",
-            )
-        payment_ref = query_res.trade_no or out_trade_no
-        try:
-            updated = _confirm_order_paid(
-                db,
-                order_type,
-                order,
-                payment_ref,
-                background,
-                paid_at=query_res.send_pay_date,
-            )
-        except SteamServiceError as exc:
-            if exc.code in ("order_expired", "order_cancelled") or order.status in (
-                GameOrderStatus.CANCELLED.value,
-                AwardOrderStatus.CANCELLED.value,
-            ):
-                refunded = payment_lifecycle.refund_late_payment_for_expired_order(
-                    db, order_type, order, payment_reference=payment_ref
-                )
-                if refunded is not None:
-                    return AlipaySyncOut(
-                        order_type=order_type,
-                        order_id=order.id,
-                        out_trade_no=out_trade_no,
-                        paid=False,
-                        order_status=refunded.order_status,
-                        trade_status="TRADE_CLOSED",
-                        trade_no=query_res.trade_no,
-                        message="订单已超时关闭，支付宝款项已自动原路退回。",
-                    )
-                db.refresh(order)
-                if _is_order_refunding(order_type, order):
-                    return AlipaySyncOut(
-                        order_type=order_type,
-                        order_id=order.id,
-                        out_trade_no=out_trade_no,
-                        paid=False,
-                        order_status=order.status,
-                        trade_status="TRADE_CLOSED",
-                        trade_no=query_res.trade_no,
-                        message="订单已超时关闭，系统已排队执行自动原路退款。",
-                    )
-            raise
-        delivery_enabled = (
-            game_orders.is_delivery_enabled()
-            if order_type == "game"
-            else award_orders.is_delivery_enabled()
-        )
-        paid_message = (
-            "支付已确认，正在处理交付。"
-            if delivery_enabled
-            else "支付已确认，当前已关闭最终交货步骤（本地调试模式），未执行 Steam 实际交付。"
-        )
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=updated.id,
-            out_trade_no=out_trade_no,
-            paid=True,
-            order_status=updated.status,
-            trade_status=query_res.trade_status,
-            trade_no=query_res.trade_no,
-            message=paid_message,
+        return _sync_paid_query(
+            db, order_type, order, out_trade_no, query_res, background
         )
 
     if is_locally_overdue:
-        if order_type == "game":
-            game_orders.expire_pending_orders(db, user_id=current_user.id)
-        else:
-            award_orders.expire_pending_orders(db, user_id=current_user.id)
+        _expire_overdue_sync_order(db, order_type, current_user.id)
         db.refresh(order)
-        return AlipaySyncOut(
-            order_type=order_type,
-            order_id=order.id,
-            out_trade_no=out_trade_no,
+        return _make_sync_out(
+            order_type,
+            order,
+            out_trade_no,
             paid=False,
-            order_status=order.status,
             trade_status=query_res.trade_status or "TRADE_CLOSED",
             trade_no=query_res.trade_no,
             message="订单已超时关闭，请重新下单。",
         )
 
-    pending_out = AlipaySyncOut(
-        order_type=order_type,
-        order_id=order.id,
-        out_trade_no=out_trade_no,
+    pending_out = _make_sync_out(
+        order_type,
+        order,
+        out_trade_no,
         paid=False,
-        order_status=order.status,
         trade_status=query_res.trade_status,
         trade_no=query_res.trade_no,
         message=f"当前支付宝交易状态：{query_res.trade_status or 'WAIT_BUYER_PAY'}，尚未支付完成。",
@@ -832,65 +887,56 @@ def sync_alipay_order(
     return pending_out
 
 
-@router.get("/alipay/return")
-def alipay_return(
-    request: Request,
-    background: BackgroundTasks,
-    db: Session = Depends(get_db),
+def _payment_redirect(
+    frontend_base: str,
+    payment: str,
+    *,
+    reason: str | None = None,
+    order_type: OrderType | None = None,
+    order_id: int | None = None,
 ) -> RedirectResponse:
-    """支付宝同步回跳：RSA2 验签 + 主动查单复核 + 幂等确认付款 + 重定向回前端账号中心。"""
+    return RedirectResponse(
+        url=_build_frontend_redirect(
+            frontend_base,
+            order_type=order_type,
+            order_id=order_id,
+            payment=payment,
+            reason=reason,
+        ),
+        status_code=status.HTTP_302_FOUND,
+    )
 
-    frontend_base = _resolve_frontend_base(request)
-    client_ip = email_verification.extract_client_ip(request) or "unknown"
-    if not _payment_rate_limiter.allow(
-        f"return:ip:{client_ip}", config.ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE
-    ):
-        metrics_registry.record_payment_event("rate_limited")
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base, payment="error", reason="rate_limited"
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-    if not alipay_service.is_alipay_configured():
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base, payment="error", reason="not_configured"
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
 
-    client = alipay_service.get_alipay_client()
-    params = dict(request.query_params)
-    out_trade_no = params.get("out_trade_no", "").strip()
-    parsed = alipay_service.parse_out_trade_no(out_trade_no)
-    order_type = parsed[0] if parsed else None
-    order_id = parsed[1] if parsed else None
+def _verify_return_request(
+    *,
+    client,
+    params: dict[str, str],
+    out_trade_no: str,
+    db: Session,
+    frontend_base: str,
+    order_type: OrderType | None,
+    order_id: int | None,
+) -> RedirectResponse | None:
+    """校验支付宝同步回跳的签名、应用与收款方；失败时返回错误重定向。"""
 
     if not client.verify_callback_params(params):
         logger.warning("Alipay return signature verification failed: out_trade_no=%s", out_trade_no)
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=order_type,
-                order_id=order_id,
-                payment="error",
-                reason="invalid_signature",
-            ),
-            status_code=status.HTTP_302_FOUND,
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="invalid_signature",
+            order_type=order_type,
+            order_id=order_id,
         )
 
     if params.get("app_id", "").strip() != client.settings.app_id:
         logger.warning("Alipay return app_id mismatch: %s", params.get("app_id"))
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=order_type,
-                order_id=order_id,
-                payment="error",
-                reason="app_id_mismatch",
-            ),
-            status_code=status.HTTP_302_FOUND,
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="app_id_mismatch",
+            order_type=order_type,
+            order_id=order_id,
         )
 
     if not client.settings.is_sandbox and not client.settings.seller_id:
@@ -899,15 +945,12 @@ def alipay_return(
             "Production Alipay return received while ALIPAY_SELLER_ID is not configured",
             out_trade_no=out_trade_no,
         )
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=order_type,
-                order_id=order_id,
-                payment="error",
-                reason="not_configured",
-            ),
-            status_code=status.HTTP_302_FOUND,
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="not_configured",
+            order_type=order_type,
+            order_id=order_id,
         )
 
     returned_seller_id = params.get("seller_id", "").strip()
@@ -930,123 +973,26 @@ def alipay_return(
             detail=f"expected={client.settings.seller_id}; actual={returned_seller_id}",
             commit=True,
         )
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=order_type,
-                order_id=order_id,
-                payment="error",
-                reason="seller_id_mismatch",
-            ),
-            status_code=status.HTTP_302_FOUND,
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="seller_id_mismatch",
+            order_type=order_type,
+            order_id=order_id,
         )
+    return None
 
-    loaded = _load_order_by_out_trade_no(db, out_trade_no)
-    if loaded is None:
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=order_type,
-                order_id=order_id,
-                payment="error",
-                reason="order_not_found",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
 
-    loaded_type, order = loaded
-    returned_cents = alipay_service.parse_amount_to_cents(params.get("total_amount"))
-    if returned_cents is not None and returned_cents != int(order.price_cents):
-        logger.warning(
-            "Alipay return amount mismatch: out_trade_no=%s expected=%s actual=%s",
-            out_trade_no,
-            order.price_cents,
-            returned_cents,
-        )
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="error",
-                reason="amount_mismatch",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    try:
-        query_res = client.query_trade(
-            out_trade_no=out_trade_no,
-            trade_no=params.get("trade_no") or None,
-        )
-    except AlipayError as exc:
-        logger.warning("Alipay trade query failed during return: %s", exc.detail)
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="pending",
-                reason="query_failed",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    if not query_res.paid:
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="pending",
-                reason="not_paid_yet",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    if query_res.total_amount_cents != int(order.price_cents):
-        logger.error(
-            "Alipay query amount mismatch on return: out_trade_no=%s expected=%s actual=%s",
-            out_trade_no,
-            order.price_cents,
-            query_res.total_amount_cents,
-        )
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="error",
-                reason="amount_mismatch",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    if _is_order_refunded(loaded_type, order):
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="error",
-                reason="order_refunded",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    if _is_order_refunding(loaded_type, order):
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="error",
-                reason="order_refunding",
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    payment_ref = query_res.trade_no or params.get("trade_no") or out_trade_no
+def _confirm_return_payment(
+    db: Session,
+    loaded_type: OrderType,
+    order: GameOrder | AwardOrder,
+    payment_ref: str,
+    background: BackgroundTasks,
+    frontend_base: str,
+    *,
+    paid_at: datetime | None,
+) -> RedirectResponse:
     try:
         _confirm_order_paid(
             db,
@@ -1054,7 +1000,7 @@ def alipay_return(
             order,
             payment_ref,
             background,
-            paid_at=query_res.send_pay_date,
+            paid_at=paid_at,
         )
     except SteamServiceError as exc:
         logger.warning(
@@ -1078,27 +1024,153 @@ def alipay_return(
                     order.id,
                 )
                 reason = "order_expired_refunded"
-        return RedirectResponse(
-            url=_build_frontend_redirect(
-                frontend_base,
-                order_type=loaded_type,
-                order_id=order.id,
-                payment="error",
-                reason=reason,
-            ),
-            status_code=status.HTTP_302_FOUND,
-        )
-
-    return RedirectResponse(
-        url=_build_frontend_redirect(
+        return _payment_redirect(
             frontend_base,
+            "error",
+            reason=reason,
             order_type=loaded_type,
             order_id=order.id,
-            payment="success",
-        ),
-        status_code=status.HTTP_302_FOUND,
+        )
+
+    return _payment_redirect(
+        frontend_base,
+        "success",
+        order_type=loaded_type,
+        order_id=order.id,
     )
 
+
+@router.get("/alipay/return")
+def alipay_return(
+    request: Request,
+    background: BackgroundTasks,
+    db: Session = Depends(get_db),
+) -> RedirectResponse:
+    """支付宝同步回跳：RSA2 验签 + 主动查单复核 + 幂等确认付款 + 重定向回前端账号中心。"""
+
+    frontend_base = _resolve_frontend_base(request)
+    client_ip = email_verification.extract_client_ip(request) or "unknown"
+    if not _payment_rate_limiter.allow(
+        f"return:ip:{client_ip}", config.ALIPAY_RETURN_RATE_LIMIT_PER_MINUTE
+    ):
+        metrics_registry.record_payment_event("rate_limited")
+        return _payment_redirect(frontend_base, "error", reason="rate_limited")
+    if not alipay_service.is_alipay_configured():
+        return _payment_redirect(frontend_base, "error", reason="not_configured")
+
+    client = alipay_service.get_alipay_client()
+    params = dict(request.query_params)
+    out_trade_no = params.get("out_trade_no", "").strip()
+    parsed = alipay_service.parse_out_trade_no(out_trade_no)
+    order_type = parsed[0] if parsed else None
+    order_id = parsed[1] if parsed else None
+
+    verification_error = _verify_return_request(
+        client=client,
+        params=params,
+        out_trade_no=out_trade_no,
+        db=db,
+        frontend_base=frontend_base,
+        order_type=order_type,
+        order_id=order_id,
+    )
+    if verification_error is not None:
+        return verification_error
+
+    loaded = _load_order_by_out_trade_no(db, out_trade_no)
+    if loaded is None:
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="order_not_found",
+            order_type=order_type,
+            order_id=order_id,
+        )
+
+    loaded_type, order = loaded
+    returned_cents = alipay_service.parse_amount_to_cents(params.get("total_amount"))
+    if returned_cents is not None and returned_cents != int(order.price_cents):
+        logger.warning(
+            "Alipay return amount mismatch: out_trade_no=%s expected=%s actual=%s",
+            out_trade_no,
+            order.price_cents,
+            returned_cents,
+        )
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="amount_mismatch",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    try:
+        query_res = client.query_trade(
+            out_trade_no=out_trade_no,
+            trade_no=params.get("trade_no") or None,
+        )
+    except AlipayError as exc:
+        logger.warning("Alipay trade query failed during return: %s", exc.detail)
+        return _payment_redirect(
+            frontend_base,
+            "pending",
+            reason="query_failed",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    if not query_res.paid:
+        return _payment_redirect(
+            frontend_base,
+            "pending",
+            reason="not_paid_yet",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    if query_res.total_amount_cents != int(order.price_cents):
+        logger.error(
+            "Alipay query amount mismatch on return: out_trade_no=%s expected=%s actual=%s",
+            out_trade_no,
+            order.price_cents,
+            query_res.total_amount_cents,
+        )
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="amount_mismatch",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    if _is_order_refunded(loaded_type, order):
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="order_refunded",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    if _is_order_refunding(loaded_type, order):
+        return _payment_redirect(
+            frontend_base,
+            "error",
+            reason="order_refunding",
+            order_type=loaded_type,
+            order_id=order.id,
+        )
+
+    payment_ref = query_res.trade_no or params.get("trade_no") or out_trade_no
+    return _confirm_return_payment(
+        db,
+        loaded_type,
+        order,
+        payment_ref,
+        background,
+        frontend_base,
+        paid_at=query_res.send_pay_date,
+    )
 
 def _parse_alipay_form(
     raw_body: bytes, content_type: str | None = None
