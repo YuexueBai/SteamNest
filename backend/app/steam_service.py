@@ -3547,6 +3547,7 @@ def purchase_gift_copy(
         if cart_dirty:
             safe_cleanup_cart()
 
+
 def quote_gift_item(
     *,
     app_id: int = 0,
