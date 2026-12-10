@@ -101,7 +101,7 @@ def refresh_featured_games_if_due(
 
 
 def get_store_search(term: str) -> list[dict[str, Any]]:
-    """按归一化关键词查询商店搜索结果（L1+L2+SWR+Singleflight，空结果 5 分钟短缓存）。"""
+    """按归一化关键词查询商店搜索结果；空结果短缓存 5 分钟。"""
 
     normalized = term.strip()
     if not normalized:
@@ -126,7 +126,7 @@ def get_store_search(term: str) -> list[dict[str, Any]]:
 
 
 def get_game_details(app_id: int, *, force: bool = False) -> dict[str, Any]:
-    """读取单个游戏详情（1h TTL + 6h SWR + Singleflight），供详情页、可购项与下单复用。"""
+    """读取单个游戏详情，供详情页、可购项与下单复用。"""
 
     return app_cache.get_or_load(
         game_detail_cache_key(app_id),
@@ -141,7 +141,7 @@ def get_game_details(app_id: int, *, force: bool = False) -> dict[str, Any]:
 
 
 def get_store_page_options(app_id: int, *, force: bool = False) -> dict[str, Any]:
-    """读取单个 Steam 商店页的全部可购项（1h TTL + 6h SWR + Singleflight）。"""
+    """读取单个 Steam 商店页的全部可购项。"""
 
     return app_cache.get_or_load(
         store_options_cache_key(app_id),
@@ -158,8 +158,6 @@ def get_store_page_options(app_id: int, *, force: bool = False) -> dict[str, Any
 def get_store_entity_options(
     entity_type: str, entity_id: int, *, force: bool = False
 ) -> dict[str, Any]:
-    """解析 /app/、/sub/、/bundle/ 可购项；app 类型直接复用 ``get_store_page_options``。"""
-
     if entity_type == "app":
         return get_store_page_options(entity_id, force=force)
     return app_cache.get_or_load(

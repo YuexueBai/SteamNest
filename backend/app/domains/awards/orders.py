@@ -680,8 +680,6 @@ def _build_showcase_bg() -> dict:
 
 
 def build_showcase(db: Session) -> dict:
-    """构建无需登录的公开目录；由 TieredCache 托管 SWR + 改价标签即时失效。"""
-
     result = app_cache.get_or_load(
         _SHOWCASE_CACHE_KEY,
         lambda: _build_showcase_uncached(db),
@@ -1036,8 +1034,6 @@ def dispatch_delivery(order: AwardOrder, *, reason: str = "order") -> str:
 
 
 def shutdown() -> None:
-    """应用退出时关闭本地履约线程池。"""
-
     global _delivery_executor
     with _delivery_executor_lock:
         executor = _delivery_executor

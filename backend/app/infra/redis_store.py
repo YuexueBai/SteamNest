@@ -195,8 +195,6 @@ def event_summary(limit: int = 20) -> dict[str, Any]:
 
 
 def close() -> None:
-    """应用退出时关闭连接池。"""
-
     global _client
     client = _client
     _client = None

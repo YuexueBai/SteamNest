@@ -425,8 +425,6 @@ def send_friend_request(
     cookie_jar: CookieJar,
     session_id: str,
 ) -> None:
-    """以指定服务账号身份向目标 Steam 账号发起好友请求。"""
-
     if not session_id:
         raise SteamServiceError(
             "Steam service cookie is missing sessionid; cannot send friend requests",

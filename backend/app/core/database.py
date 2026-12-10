@@ -415,8 +415,6 @@ def acquire_sqlite_single_process_lock() -> None:
 
 
 def release_sqlite_single_process_lock() -> None:
-    """应用退出时释放 SQLite 单进程文件锁。"""
-
     global _sqlite_process_lock_handle
     handle = _sqlite_process_lock_handle
     _sqlite_process_lock_handle = None

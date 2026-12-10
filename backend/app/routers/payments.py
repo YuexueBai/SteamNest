@@ -67,8 +67,6 @@ async def _read_raw_request_body(request: Request) -> bytes:
 
 @router.get("/config", response_model=PaymentConfigOut)
 def get_payment_config() -> PaymentConfigOut:
-    """公开支付配置：告知前端支付模式、PC 展示模式、沙箱环境标记及最终交货开关状态。"""
-
     return payment_checkout.get_payment_config_out()
 
 
@@ -110,7 +108,7 @@ def alipay_return(
     background: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> RedirectResponse:
-    """支付宝同步回跳：RSA2 验签 + 主动查单复核 + 幂等确认付款 + 重定向回前端账号中心。"""
+    """验签并幂等确认付款后重定向回前端账号中心。"""
 
     return payment_callbacks.process_alipay_return(request, background, db)
 
@@ -122,7 +120,7 @@ def alipay_notify(
     db: Session = Depends(get_db),
     content_type: str | None = Header(default=None, alias="Content-Type"),
 ) -> PlainTextResponse:
-    """支付宝服务器异步通知：线程池内完成 RSA2 验签 + 核对商户/金额 + 原子入账，履约与晚到退款全异步。"""
+    """支付宝服务器异步通知：验签并核对商户与金额后入账；履约与晚到退款异步执行。"""
 
     return payment_callbacks.process_alipay_notify(
         raw_body,

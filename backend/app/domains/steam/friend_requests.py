@@ -482,8 +482,6 @@ def expire_pending_requests(db: Session, user_id: int | None = None) -> int:
 
 
 def cancel_friend_request(db: Session, user_id: int) -> ServiceFriendRequest:
-    """用户手动取消当前 pending 的好友请求。"""
-
     row = db.get(ServiceFriendRequest, user_id)
     if row is None or row.status != PENDING:
         raise SteamServiceError("No pending friend request", status_code=409)
@@ -526,8 +524,6 @@ def reconcile_user_request(db: Session, user_id: int) -> ServiceFriendRequest | 
 def reconcile_accepted(
     db: Session, service_steam_id: str, friend_ids: set[str]
 ) -> int:
-    """好友缓存刷新后，把对方已接受的好友请求标记为 accepted。"""
-
     if not friend_ids:
         return 0
 

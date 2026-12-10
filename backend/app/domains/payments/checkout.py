@@ -368,8 +368,6 @@ def reset_payment_rate_limits() -> None:
 
 
 def get_payment_config_out() -> PaymentConfigOut:
-    """公开支付配置：告知前端支付模式、PC 展示模式、沙箱环境标记及最终交货开关状态。"""
-
     return PaymentConfigOut(
         payment_mode=config.STEAM_PAYMENT_MODE,  # type: ignore[arg-type]
         alipay_enabled=alipay_service.is_alipay_enabled(),
@@ -387,8 +385,6 @@ def create_alipay_checkout_out(
     current_user: User,
     db: Session,
 ) -> AlipayCheckoutOut:
-    """为指定待支付订单发起支付宝官方收银台下单（电脑网站支付 / 手机网站支付）。"""
-
     _enforce_rate_limit(
         f"checkout:u:{current_user.id}", config.ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE
     )

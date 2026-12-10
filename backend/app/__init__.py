@@ -1,1 +1,0 @@
-"""Minimal FastAPI authentication application."""

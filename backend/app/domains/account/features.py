@@ -81,8 +81,6 @@ def ensure_feature_defaults(db: Session) -> None:
 
 
 def get_feature_map(db: Session) -> dict[str, bool]:
-    """单次 SQL + 多级缓存读取全部功能开关映射。"""
-
     def _load() -> dict[str, bool]:
         rows = {row.key: bool(row.enabled) for row in db.scalars(select(FeatureFlag)).all()}
         return {

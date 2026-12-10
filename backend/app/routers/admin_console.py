@@ -120,7 +120,7 @@ def admin_mail_status(
     _current_admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> MailStatusOut:
-    """查看脱敏后的发信邮箱、服务账号邮箱映射与当日发信计数。"""
+    """发信邮箱与服务账号映射已脱敏；计数按当日统计。"""
 
     return MailStatusOut(**mail_accounts.mailbox_status_snapshot(db))
 
@@ -135,7 +135,7 @@ def admin_cache_status(
     _current_admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> dict[str, object]:
-    """查看 L3 持久化快照的新鲜度、脏标记、错误退避与当前调度配置。"""
+    """返回各缓存类别的新鲜度、脏标记、错误退避与当前调度配置。"""
 
     overview = refresh_coordinator.status_overview(category=category, db=db)
     return {
@@ -250,7 +250,7 @@ def list_payment_audit_logs(
     _current_admin: AdminUser = Depends(get_current_admin),
     db: Session = Depends(get_db),
 ) -> list[PaymentAuditLog]:
-    """管理端查询支付与退款审计日志（验签/金额异常、退款操作、账单对账差错）。"""
+    """审计日志收录验签/金额异常、退款操作与账单对账差错，最新在前。"""
 
     stmt = select(PaymentAuditLog).order_by(PaymentAuditLog.id.desc())
     if event_type:

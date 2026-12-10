@@ -114,8 +114,6 @@ class FeatureListOut(BaseModel):
 
 
 class FeatureStatesOut(BaseModel):
-    """公开只读接口：key 到是否启用的映射。"""
-
     features: dict[str, bool]
 
 
@@ -184,8 +182,6 @@ class SteamBindPreviewOut(BaseModel):
 
 
 class GiftEligibilityOut(BaseModel):
-    """服务账号向当前绑定账号赠送游戏的资格判断结果。"""
-
     eligible: bool
     reason: Literal[
         GiftEligibilityReason.ELIGIBLE,
@@ -211,8 +207,6 @@ class GiftEligibilityOut(BaseModel):
 
 
 class GiftProviderOut(BaseModel):
-    """可选的游戏赠送服务账号，以及该账号对当前用户的赠送资格。"""
-
     steam_id: str
     nickname: str | None = None
     avatar_url: str | None = None
@@ -243,8 +237,6 @@ class ServiceFriendRequestOut(BaseModel):
 
 
 class GamePricingOut(BaseModel):
-    """游戏赠送当前生效的站内折扣系数配置。"""
-
     rate_bps: int
     rate: float
     label: str
@@ -465,8 +457,6 @@ class PaymentCallbackIn(BaseModel):
 
 
 class PaymentConfigOut(BaseModel):
-    """公开支付配置：告知前端当前支付模式、PC 展示模式、沙箱标记与最终交货开关状态。"""
-
     payment_mode: Literal["alipay", "callback"]
     alipay_enabled: bool
     alipay_sandbox: bool

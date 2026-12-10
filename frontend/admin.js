@@ -1,8 +1,6 @@
 "use strict";
 
 /**
- * SteamNest 管理后台（需求 9）：管理员登录与付费服务功能开关。
- *
  * 管理员凭证与站点用户完全独立：Token 使用单独的 localStorage key，
  * 只用于 /admin/* 管理接口，不会覆盖站点用户的登录状态。
  * 页面由 FastAPI 同源托管；以 file:// 打开时回退到本地后端。

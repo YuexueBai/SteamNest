@@ -116,8 +116,6 @@ def _normalize_price(
 
 
 def fetch_store_search(term: str) -> list[dict]:
-    """按关键词搜索 Steam 商店，返回带价格的候选游戏。"""
-
     payload = steam_http._get_json(_STORE_SEARCH_URL, _store_params({"term": term}))
     if not isinstance(payload, dict):
         raise SteamServiceError("Steam returned an invalid search response", status_code=502)

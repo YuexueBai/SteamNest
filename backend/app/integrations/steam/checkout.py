@@ -69,14 +69,6 @@ def _store_cookie_jar(session_id: str, login_secure: str) -> CookieJar:
     return jar
 
 # --- 自动购买（现代 Steam 购物车 IAccountCartService + 直发礼物结账） ---
-# Steam 已下线旧版 /api/getcart/ 与库存礼物副本流程；现行直发礼物流使用：
-#   1. POST IAccountCartService/DeleteCart/v1/        清空服务账号购物车（1 次调用）
-#   2. POST IAccountCartService/AddItemsToCart/v1/    加购并绑定收礼人（响应直接带实时价格）
-#   3. POST checkout.steampowered.com/checkout/inittransaction  初始化钱包直发礼物交易
-#   4. GET  checkout.steampowered.com/checkout/getfinalprice/   复核最终实扣金额与可支付状态
-#   5. POST checkout.steampowered.com/checkout/finalizetransaction  完成钱包扣款并直接送出礼物
-#   6. GET  store.steampowered.com/account/history/  以账户账单为权威核验交易状态（交易状态接口仅兜底）
-# 调用方必须把提交后无法确认的失败视为「未完成」，保留订单与预扣，绝不自动重复扣款。
 
 _ACCOUNT_CART_BASE = f"{STEAM_WEB_API_BASE}/IAccountCartService"
 _STEAM_ID64_BASE = 76561197960265728
@@ -452,8 +444,6 @@ def _account_cart_post(
 def delete_account_cart(
     access_token: str, *, timeout: float | None = None
 ) -> None:
-    """清空服务账号的现代 Steam 账户购物车（单次 WebAPI 调用）。"""
-
     _account_cart_post("DeleteCart", access_token, timeout=timeout)
 
 
@@ -467,8 +457,6 @@ def add_gift_to_account_cart(
     country: str = "CN",
     timeout: float | None = None,
 ) -> dict:
-    """向现代账户购物车加入一份指定收礼人的礼物项，并返回最新购物车快照。"""
-
     if package_id is None and bundle_id is None:
         raise SteamServiceError(
             "Automatic purchase requires a package_id or bundle_id",

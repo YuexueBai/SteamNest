@@ -553,8 +553,6 @@ def trigger_manual_cache_refresh(
 
 
 def run_steam_maintenance_once() -> None:
-    """执行一轮全站后台维护与统一拉取调度。"""
-
     db = SessionLocal()
     try:
         game_shop_enabled = features.is_feature_enabled(db, FeatureKey.GAME_SHOP)
@@ -595,14 +593,10 @@ def run_steam_maintenance_once() -> None:
 
 
 async def steam_maintenance_loop() -> None:
-    """应用生命周期内的常规后台维护循环。"""
-
     while True:
         await asyncio.to_thread(run_steam_maintenance_once)
         await asyncio.sleep(STEAM_MAINTENANCE_INTERVAL_SECONDS)
 
 
 async def game_order_retry_loop() -> None:
-    """已支付游戏订单的定期补偿履约循环。"""
-
     await game_orders.maintenance_loop()

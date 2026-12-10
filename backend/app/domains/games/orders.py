@@ -1833,7 +1833,6 @@ def list_orders(db: Session, user_id: int) -> list[GameOrder]:
 
 
 def deliver_order(db: Session, order: GameOrder) -> GameOrder:
-    """通过服务账号钱包直发礼物履约订单。"""
 
     if order.status == GIFTED:
         return order

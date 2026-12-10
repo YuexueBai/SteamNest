@@ -21,8 +21,6 @@ from app.framework.contracts import AppError
 
 
 class FeatureKey(StrEnum):
-    """付费服务上线开关标识。"""
-
     GAME_SHOP = "game_shop"
     COMMUNITY_REWARDS = "community_rewards"
 
@@ -31,8 +29,6 @@ class FeatureKey(StrEnum):
 
 
 class GameOrderStatus(StrEnum):
-    """游戏订单生命周期状态。"""
-
     PENDING_PAYMENT = "pending_payment"
     PAID = "paid"
     GIFTED = "gifted"
@@ -56,8 +52,6 @@ class GamePurchaseStatus(StrEnum):
 
 
 class WalletBalanceStatus(StrEnum):
-    """服务账号 Steam 钱包余额可用状态。"""
-
     READY = "ready"
     UNKNOWN = "unknown"
 
@@ -66,8 +60,6 @@ class WalletBalanceStatus(StrEnum):
 
 
 class FriendRequestStatus(StrEnum):
-    """服务账号发起的 Steam 好友请求状态。"""
-
     PENDING = "pending"
     ACCEPTED = "accepted"
     CANCELLED = "cancelled"
@@ -75,8 +67,6 @@ class FriendRequestStatus(StrEnum):
 
 
 class GiftEligibilityReason(StrEnum):
-    """游戏赠送好友时长资格判断结论。"""
-
     ELIGIBLE = "eligible"
     NOT_FRIEND = "not_friend"
     TOO_RECENT = "friendship_too_recent"
@@ -100,8 +90,6 @@ class FriendSinceSource(StrEnum):
 
 
 class AwardOrderStatus(StrEnum):
-    """社区奖励订单生命周期状态。"""
-
     PENDING_PAYMENT = "pending_payment"
     PAID = "paid"
     DELIVERING = "delivering"
@@ -114,8 +102,6 @@ class AwardOrderStatus(StrEnum):
 
 
 class RefundTaskStatus(StrEnum):
-    """持久化异步退款重试任务状态。"""
-
     PENDING = "pending"
     SUCCEEDED = "succeeded"
     EXHAUSTED = "exhausted"
@@ -123,16 +109,12 @@ class RefundTaskStatus(StrEnum):
 
 
 class AwardOrderItemStatus(StrEnum):
-    """社区奖励订单中单项奖励的交付状态。"""
-
     PENDING = "pending"
     SENT = "sent"
     FAILED = "failed"
 
 
 class AwardProviderReason(StrEnum):
-    """社区奖励服务账号是否可选的原因码。"""
-
     OK = "ok"
     INSUFFICIENT_POINTS = "insufficient_points"
     TARGET_IS_PROVIDER = "target_is_provider"
@@ -144,8 +126,6 @@ class AwardProviderReason(StrEnum):
 
 
 class MailMode(StrEnum):
-    """邮件发送运行模式。"""
-
     DISABLED = "disabled"
     CONSOLE = "console"
     SMTP = "smtp"
@@ -160,8 +140,6 @@ class EmailVerificationPurpose(StrEnum):
 
 
 class EmailVerificationStatus(StrEnum):
-    """单条邮箱验证码记录的生命周期状态。"""
-
     SENDING = "sending"
     ACTIVE = "active"
     CONSUMED = "consumed"
@@ -180,8 +158,6 @@ BIND_STEAM_FIRST_DETAIL = "Bind a Steam account first"
 
 
 def is_valid_steam_id64(value: object) -> bool:
-    """判断值是否为 17 位纯数字 SteamID64 字符串。"""
-
     if not isinstance(value, str):
         return False
     stripped = value.strip()

@@ -1,5 +1,3 @@
-"""公开只读功能开关接口（``GET /features``），供用户端决定是否渲染付费服务界面。"""
-
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 

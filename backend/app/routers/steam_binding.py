@@ -39,8 +39,6 @@ _STEAM_ID3_RE = re.compile(r"\[?U:1:(\d+)\]?", re.IGNORECASE)
 
 
 def normalize_steam_id(raw: str) -> str:
-    """把 SteamID64、个人资料链接、SteamID2/3 统一转换为 SteamID64。"""
-
     value = raw.strip()
     if (match := _PROFILE_URL_RE.search(value)) is not None:
         value = match.group(1)
@@ -67,8 +65,6 @@ def _safe_http_url(value: object) -> str | None:
 
 
 def _first_http_url(*values: object) -> str | None:
-    """按优先级返回第一个合法的 http(s) URL。"""
-
     for value in values:
         if (url := _safe_http_url(value)) is not None:
             return url
@@ -95,11 +91,7 @@ def preview_steam_binding(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SteamBindPreviewOut:
-    """绑定前的只读预览：读取 Steam 公开昵称与头像，供用户确认。
-
-    只调用 ISteamUser/GetPlayerSummaries/v2；不写库、不触发好友请求，
-    实际绑定仍由 POST /steam/binding 完成。
-    """
+    """绑定前只读预览：不写库、不触发好友请求，实际绑定由 POST /steam/binding 完成。"""
 
     normalized = normalize_steam_id(steam_id)
 

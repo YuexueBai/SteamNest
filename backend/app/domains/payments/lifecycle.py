@@ -174,8 +174,6 @@ def _get_close_executor() -> ThreadPoolExecutor:
 
 
 def shutdown() -> None:
-    """应用退出时优雅关闭后台异步关单线程池。"""
-
     global _close_executor
     with _close_lock:
         executor = _close_executor

@@ -405,8 +405,6 @@ def _parse_account_config(text: str) -> list[ServiceAccount]:
 
 
 def clear_config_cache() -> None:
-    """清空服务账号配置文件热加载缓存。"""
-
     global _config_cache_sig, _config_cache_accounts
     with _config_cache_lock:
         _config_cache_sig = None
@@ -770,8 +768,6 @@ def _localize_profile_entry(
     fill_cached_name: bool = False,
     fallback_to_cached_url: bool = True,
 ) -> tuple[str | None, str | None]:
-    """统一解析昵称、写入名字缓存并将远端头像异步本地化。"""
-
     if fill_cached_name and not profile.get("personaname"):
         cached_name = avatar_store.cached_name(kind, steam_id)
         if cached_name:
@@ -872,8 +868,6 @@ def remember_steam_profile(
 def resolve_service_profiles(
     accounts: list[ServiceAccount],
 ) -> dict[str, dict[str, str | None]]:
-    """批量解析服务账号的昵称与本地化头像 URL。"""
-
     api_keys = {
         account.steam_id: account.api_key
         for account in accounts
@@ -1255,8 +1249,6 @@ def ensure_community_session(
     *,
     force: bool = False,
 ) -> str:
-    """确保 CookieJar 里有 steamcommunity.com 的 sessionid，返回它。"""
-
     session_id, _ = ensure_community_session_with_source(
         jar, profile_steam_id, force=force
     )

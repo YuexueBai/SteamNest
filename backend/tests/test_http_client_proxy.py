@@ -1,5 +1,3 @@
-"""HttpGateway 按域名分流 HTTP 代理单元测试。"""
-
 from __future__ import annotations
 
 import base64

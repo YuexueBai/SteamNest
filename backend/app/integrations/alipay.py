@@ -622,8 +622,6 @@ def extract_json_object_raw(raw_body: str, field_name: str) -> str | None:
 
 
 class AlipayClient:
-    """支付宝网关客户端（电脑网站支付与交易查单）。"""
-
     def __init__(self, settings: AlipaySettings) -> None:
         validate_gateway_url(settings.gateway_url, is_sandbox=settings.is_sandbox)
         self.settings = settings
@@ -690,8 +688,6 @@ class AlipayClient:
     def verify_gateway_response(
         self, raw_body: str, response_key: str, sign: str | None
     ) -> bool:
-        """验证支付宝网关同步 JSON 响应体签名。"""
-
         if not sign:
             return False
         raw_section = extract_json_object_raw(raw_body, response_key)
@@ -918,8 +914,6 @@ class AlipayClient:
         out_trade_no: str | None = None,
         trade_no: str | None = None,
     ) -> AlipayTradeQueryResult:
-        """服务端主动调用 alipay.trade.query 查询支付宝侧真实交易状态。"""
-
         if not out_trade_no and not trade_no:
             raise AlipayError("out_trade_no or trade_no is required", status_code=400)
 
@@ -1107,8 +1101,6 @@ class AlipayClient:
         trade_no: str | None = None,
         out_request_no: str,
     ) -> AlipayRefundQueryResult:
-        """调用 ``alipay.trade.fastpay.refund.query`` 核验指定退款单的真实到账状态。"""
-
         if not out_trade_no and not trade_no:
             raise AlipayError("out_trade_no or trade_no is required", status_code=400)
         if not out_request_no or not out_request_no.strip():

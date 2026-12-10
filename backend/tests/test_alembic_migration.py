@@ -1,5 +1,3 @@
-"""Alembic 基线迁移与已有库接管回归。"""
-
 from __future__ import annotations
 
 from pathlib import Path

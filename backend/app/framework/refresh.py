@@ -106,8 +106,6 @@ def is_daily_due(
     max_age_seconds: float = 86400.0,
     backoff_until: datetime | None = None,
 ) -> tuple[bool, str]:
-    """判断每日定时任务当前是否需要执行。"""
-
     now_utc = ensure_utc(now)
     if backoff_until is not None and now_utc < ensure_utc(backoff_until):
         return False, "backoff"

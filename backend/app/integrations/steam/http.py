@@ -270,8 +270,6 @@ def request_text_get_with_jar(
 
 
 def normalize_cookie_text(raw: str) -> str:
-    """把原始 Cookie 串 / JSON / Netscape 文件统一成请求头。"""
-
     return _normalize_cookie_text(raw)
 
 

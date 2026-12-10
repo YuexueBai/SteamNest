@@ -34,8 +34,6 @@ _TOKEN_CACHE_TTL_SECONDS = 30.0
 
 
 class TokenAuthService(Generic[PrincipalT, TokenT]):
-    """封装单活 Bearer Token 的登录、鉴权、登出与短期缓存失效。"""
-
     def __init__(
         self,
         *,

@@ -38,7 +38,7 @@ def get_award_catalog(
     response: Response,
     db: Session = Depends(get_db),
 ) -> dict:
-    """公开目录：无需登录，返回定价、奖励目录与服务账号可购买状态。"""
+    """公开目录，无需登录。"""
 
     response.headers["Cache-Control"] = "public, max-age=30"
     return award_orders.build_showcase(db)
@@ -53,8 +53,6 @@ def get_award_offer(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """预览当前绑定 Steam 账号仍可获得的社区奖励、服务账号点数与价格。"""
-
     return award_orders.build_offer(db, current_user.id)
 
 
@@ -91,8 +89,6 @@ def create_award_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AwardOrder:
-    """创建奖励订单并进入待支付状态。"""
-
     return award_orders.create_order(
         db,
         current_user.id,
@@ -137,6 +133,4 @@ def cancel_award_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> AwardOrder:
-    """取消尚未支付的订单并释放点数占用。"""
-
     return award_orders.cancel_order(db, current_user.id, order_id)

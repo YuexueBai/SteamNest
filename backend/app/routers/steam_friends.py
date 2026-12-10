@@ -1,10 +1,4 @@
-"""服务账号好友请求与游戏赠送资格路由。
-
-覆盖接口：
-- ``GET / POST / DELETE /steam/friend-requests``：服务账号好友请求状态、发起与撤回
-- ``GET /steam/gift-eligibility``：指定服务账号对当前用户的赠送资格与余额
-- ``GET /steam/gift-providers``：全部可用赠送服务账号及各自资格与余额
-"""
+"""服务账号好友请求与游戏赠送资格路由。"""
 
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
@@ -63,8 +57,6 @@ def cancel_friend_request(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> Response:
-    """手动取消尚未处理的服务账号好友请求。"""
-
     friend_requests.cancel_friend_request(db, current_user.id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
 
@@ -115,7 +107,7 @@ def list_gift_providers(
     current_user: User | None = Depends(get_optional_user),
     db: Session = Depends(get_db),
 ) -> list[GiftProviderOut]:
-    """列出可选的赠送服务账号及余额；仅在已登录且已绑定 Steam 时查询好友赠送资格。"""
+    """未登录或未绑定 Steam 时不校验好友资格，只返回账号资料与余额。"""
 
     accounts = service_accounts.list_accounts()
     has_bound_steam = (
@@ -133,7 +125,6 @@ def list_gift_providers(
             "avatar_url": profile.get("avatar_url"),
         }
         if not has_bound_steam:
-            # 未登录或未绑定 Steam 时只返回服务账号资料与可用余额，不主动查询好友状态。
             providers.append(
                 GiftProviderOut(
                     **base,

@@ -118,7 +118,7 @@ def _build_game_summary(
 
 @router.get("/games/pricing", response_model=GamePricingOut)
 def get_game_pricing() -> GamePricingOut:
-    """公开游戏折扣配置：前端展示当前站内打折系数，无需登录。"""
+    """公开配置，无需登录。"""
 
     snapshot = game_pricing.get_game_pricing()
     return GamePricingOut(
@@ -135,7 +135,7 @@ def list_featured_games(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
-    """Steam 商店热销/新品/特惠（无需登录），每日后台拉取一次，用户访问直接读多级持久化缓存。"""
+    """Steam 商店热销/新品/特惠，无需登录；数据每日后台刷新一次。"""
 
     items = steam_store_cache.get_featured_games(db=db)
     balance = _wallet_availability_for_provider(db, provider_steam_id)
@@ -160,7 +160,7 @@ def list_games(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamGameListOut:
-    """按关键词搜索 Steam 商店游戏（无需登录，L1+L2+SWR+Singleflight）；关键词为空时返回空列表。"""
+    """按关键词搜索，无需登录；关键词为空时返回空列表。"""
 
     term = query.strip()
     if not term:
@@ -267,7 +267,7 @@ def resolve_store_input(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamStorePageOptionsOut:
-    """解析用户粘贴的 Steam 商店链接（/app/、/sub/、/bundle/，无需登录）并返回该页全部可购项。"""
+    """解析粘贴的 Steam 商店链接（/app/、/sub/、/bundle/，无需登录）。"""
 
     parsed = steam_store.parse_store_input(payload.input)
     if parsed is None:
@@ -334,8 +334,6 @@ def get_game_options(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamStorePageOptionsOut:
-    """读取单个 Steam 商店页的全部可购项（版本 / 捆绑包 / DLC，无需登录）并附加余额状态。"""
-
     if app_id <= 0:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid app_id"
@@ -353,7 +351,7 @@ def get_game_detail(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> SteamGameDetailOut:
-    """读取单个游戏的详情与价格（无需登录，走 L1+L2+SWR 缓存）。"""
+    """读取单个游戏的详情与价格，无需登录。"""
 
     if app_id <= 0:
         raise HTTPException(
@@ -396,7 +394,7 @@ def create_game_order(
     _feature: None = _require_game_shop,
     db: Session = Depends(get_db),
 ) -> GameOrder:
-    """选择游戏并创建待支付订单，同时按所选服务账号的钱包余额预扣。"""
+    """创建待支付订单，并按所选服务账号的钱包余额预扣。"""
 
     return game_orders.create_order(
         db,
@@ -460,6 +458,4 @@ def cancel_game_order(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> GameOrder:
-    """取消尚未支付的订单并释放预扣余额。"""
-
     return game_orders.cancel_order(db, current_user.id, order_id)

@@ -31,8 +31,6 @@ def format_discount_label(rate_bps: int) -> str:
 
 
 def get_game_pricing() -> GamePricingSnapshot:
-    """返回当前生效的游戏折扣配置快照。"""
-
     rate_bps = config.STEAM_GAME_DISCOUNT_RATE_BPS
     return GamePricingSnapshot(
         rate_bps=rate_bps,
