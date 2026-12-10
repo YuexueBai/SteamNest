@@ -31,22 +31,23 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import (
-    award_orders,
-    award_service,
-    config,
-    features,
-    game_orders,
-    gift_eligibility,
-    main,
-    maintenance,
-    service_accounts,
-    service_friends,
-    steam_service,
-    steam_store_cache,
-)
-from app.database import Base
-from app.domain_types import (
+from app.domains.awards import orders as award_orders
+from app.integrations.steam import awards as award_service
+from app.core import config
+from app.domains.account import features
+from app.domains.games import orders as game_orders
+from app.domains.games import eligibility as gift_eligibility
+from app import main
+from app.infra import maintenance
+from app.integrations.steam import accounts as service_accounts
+from app.integrations.steam import friends_cache as service_friends
+from app.integrations.steam import store as steam_store
+from app.integrations.steam import social as steam_social
+from app.integrations.steam import billing as steam_billing
+from app.integrations.steam import checkout as steam_checkout
+from app.integrations.steam import store_cache as steam_store_cache
+from app.core.database import Base
+from app.core.domain_types import (
     FeatureKey,
     FriendRequestStatus,
     WalletBalanceStatus,
@@ -58,7 +59,7 @@ from app.framework.refresh import (
     should_refresh_periodic_or_dirty,
     snapshot_store,
 )
-from app.models import (
+from app.core.models import (
     CacheSnapshot,
     ServiceFriend,
     ServiceFriendRequest,
@@ -68,8 +69,8 @@ from app.models import (
     User,
 )
 from app.routers import admin_console, steam_binding
-from app.service_accounts import ServiceAccount, ServiceCookie
-from app.steam_service import SteamServiceError
+from app.integrations.steam.accounts import ServiceAccount, ServiceCookie
+from app.integrations.steam.http import SteamServiceError
 
 
 def _make_jwt(exp: int, sub: str = "76561198000000001") -> str:
@@ -270,7 +271,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
             {"app_id": 570, "name": "Dota 2", "image_url": None, "price": None, "category": "top_sellers"}
         ]
         with patch.object(
-            steam_service, "fetch_featured_games", return_value=featured_payload
+            steam_store, "fetch_featured_games", return_value=featured_payload
         ) as mock_fetch:
             with self.SessionLocal() as db:
                 # 首次冷启动拉取 1 次并落 L3 SQLite
@@ -295,9 +296,9 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
 
     def test_store_search_options_and_detail_cached_without_redis(self) -> None:
         with (
-            patch.object(steam_service, "fetch_store_search", return_value=[{"app_id": 730, "name": "CS2"}]) as m_search,
-            patch.object(steam_service, "fetch_game_details", return_value={"app_id": 730, "name": "CS2", "price": None}) as m_detail,
-            patch.object(steam_service, "fetch_store_page_options", return_value={"app_id": 730, "name": "CS2", "groups": {}}) as m_opts,
+            patch.object(steam_store, "fetch_store_search", return_value=[{"app_id": 730, "name": "CS2"}]) as m_search,
+            patch.object(steam_store, "fetch_game_details", return_value={"app_id": 730, "name": "CS2", "price": None}) as m_detail,
+            patch.object(steam_store, "fetch_store_page_options", return_value={"app_id": 730, "name": "CS2", "groups": {}}) as m_opts,
         ):
             # 大小写/空格归一化复用同一缓存键
             steam_store_cache.get_store_search("  CS2 ")
@@ -321,7 +322,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
         ]
 
         with patch.object(
-            steam_service, "fetch_wallet_balance", side_effect=raw_values
+            steam_billing, "fetch_wallet_balance", side_effect=raw_values
         ) as mock_wallet:
             # 1. 首次读取缓存建立 L1+L3
             bal1 = service_accounts.cached_wallet_balance(account)
@@ -422,7 +423,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
 
         # 公开资料缓存 30 分钟
         with patch.object(
-            steam_service,
+            steam_social,
             "fetch_player_summaries",
             return_value={target: {"personaname": "Pub", "communityvisibilitystate": 3}},
         ) as m_sum:
@@ -538,7 +539,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
 
         with self.SessionLocal() as db:
             with patch.object(
-                steam_service,
+                steam_store,
                 "fetch_featured_games",
                 return_value=[{"app_id": 570, "name": "Dota 2"}],
             ) as mock_feat:
@@ -586,7 +587,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
             self.assertIsNone(meta3.dirty_at)
 
     def test_redis_l2_hydration_respects_ttl_fn(self) -> None:
-        from app import cache as redis_cache
+        from app.infra import redis_store as redis_cache
 
         with (
             patch.object(redis_cache, "configured", return_value=True),
@@ -679,7 +680,7 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
                     },
                 ),
                 patch.object(
-                    steam_service,
+                    steam_checkout,
                     "quote_gift_item",
                     return_value={
                         "total_cents": 6800,
@@ -719,8 +720,8 @@ class TrafficSavingIntegrationTests(unittest.TestCase):
             # 两个开关都保持关闭
             with (
                 patch.object(maintenance, "SessionLocal", self.SessionLocal),
-                patch.object(steam_service, "fetch_featured_games") as m_feat,
-                patch.object(steam_service, "fetch_wallet_balance") as m_bal,
+                patch.object(steam_store, "fetch_featured_games") as m_feat,
+                patch.object(steam_billing, "fetch_wallet_balance") as m_bal,
                 patch.object(award_service, "_fetch_points_upstream") as m_pts,
                 patch.object(award_service, "_fetch_awards_upstream") as m_cat,
                 patch.object(service_friends, "sync_service_friends") as m_frd,

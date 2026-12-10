@@ -7,17 +7,21 @@ from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app import cache, config, mail_accounts, maintenance, payment_lifecycle
-from app.database import get_db
-from app.dependencies import admin_auth_service, get_current_admin
-from app.features import (
+from app.infra import redis_store as cache
+from app.core import config
+from app.infra.mail import accounts as mail_accounts
+from app.infra import maintenance
+from app.domains.payments import lifecycle as payment_lifecycle
+from app.core.database import get_db
+from app.core.dependencies import admin_auth_service, get_current_admin
+from app.domains.account.features import (
     get_feature_definition,
     list_feature_states,
     set_feature_enabled,
 )
 from app.framework.refresh import refresh_coordinator
-from app.models import AdminUser, AwardOrder, GameOrder, PaymentAuditLog
-from app.schemas import (
+from app.core.models import AdminUser, AwardOrder, GameOrder, PaymentAuditLog
+from app.core.schemas import (
     AdminOut,
     AdminRefundOut,
     AdminRefundRequest,

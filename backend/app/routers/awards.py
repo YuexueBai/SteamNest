@@ -9,14 +9,14 @@
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from sqlalchemy.orm import Session
 
-import app.award_orders as award_orders
-from app.database import get_db
-from app.dependencies import get_current_user
-from app.domain_types import FeatureKey
-from app.features import require_feature
+import app.domains.awards.orders as award_orders
+from app.core.database import get_db
+from app.core.dependencies import get_current_user
+from app.core.domain_types import FeatureKey
+from app.domains.account.features import require_feature
 from app.framework.contracts import verify_payment_callback_secret
-from app.models import AwardOrder, User
-from app.schemas import (
+from app.core.models import AwardOrder, User
+from app.core.schemas import (
     AwardOfferOut,
     AwardOrderCreate,
     AwardOrderOut,

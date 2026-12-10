@@ -30,22 +30,20 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import (
-    config,
-    database,
-    email_verification,
-    mail_accounts,
-    mail_service,
-    service_accounts,
-)
-from app.dependencies import admin_auth_service, user_auth_service
-from app.domain_types import EmailVerificationStatus, MailMode
+from app.core import config
+from app.core import database
+from app.domains.account import email_verification
+from app.infra.mail import accounts as mail_accounts
+from app.infra.mail import sender as mail_service
+from app.integrations.steam import accounts as service_accounts
+from app.core.dependencies import admin_auth_service, user_auth_service
+from app.core.domain_types import EmailVerificationStatus, MailMode
 from app.framework.cache import app_cache
 from app.framework.contracts import AppError
-from app.models import AdminUser, EmailVerificationCode, MailDailyQuota, User
+from app.core.models import AdminUser, EmailVerificationCode, MailDailyQuota, User
 from app.routers import admin_console, auth as auth_router
-from app.schemas import Credentials, EmailCodeRequest, RegisterRequest
-from app.security import hash_password, utc_now
+from app.core.schemas import Credentials, EmailCodeRequest, RegisterRequest
+from app.core.security import hash_password, utc_now
 
 
 def _make_request(
@@ -521,7 +519,7 @@ class MailboxAndQuotaTests(EmailVerificationTestBase):
 
         with (
             self.SessionLocal() as db,
-            patch("app.mail_service.smtplib.SMTP_SSL", _FakeSMTPSSL),
+            patch("app.infra.mail.sender.smtplib.SMTP_SSL", _FakeSMTPSSL),
         ):
             with self.assertRaises(AppError) as err:
                 auth_router.send_register_email_code(

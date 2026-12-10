@@ -23,7 +23,7 @@ from typing import Any
 from urllib.parse import unquote, urlencode, urljoin, urlparse
 from urllib.request import Request
 
-from app import config
+from app.core import config
 from app.framework.metrics import metrics_registry
 
 logger = logging.getLogger(__name__)

@@ -26,16 +26,14 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import (
-    alipay_service,
-    award_orders,
-    config,
-    database,
-    game_cli,
-    game_orders,
-    payment_lifecycle,
-)
-from app.alipay_service import (
+from app.integrations import alipay as alipay_service
+from app.domains.awards import orders as award_orders
+from app.core import config
+from app.core import database
+from app.cli import game_cli
+from app.domains.games import orders as game_orders
+from app.domains.payments import lifecycle as payment_lifecycle
+from app.integrations.alipay import (
     AlipayClient,
     AlipayError,
     AlipayRefundQueryResult,
@@ -49,8 +47,8 @@ from app.alipay_service import (
     parse_alipay_beijing_time,
     validate_gateway_url,
 )
-from app.database import Base
-from app.domain_types import (
+from app.core.database import Base
+from app.core.domain_types import (
     AwardOrderItemStatus,
     AwardOrderStatus,
     GameOrderStatus,
@@ -59,9 +57,9 @@ from app.domain_types import (
 )
 from app.framework.contracts import AppError
 from app.framework.http_client import HttpResponse
-from app.models import AwardOrder, AwardOrderItem, GameOrder, RefundTask, SteamAccount, User
+from app.core.models import AwardOrder, AwardOrderItem, GameOrder, RefundTask, SteamAccount, User
 from app.routers import payments as payments_router_mod
-from app.steam_service import SteamServiceError
+from app.integrations.steam.http import SteamServiceError
 
 
 def _generate_bare_keypair() -> tuple[str, str]:

@@ -15,11 +15,11 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import award_orders
-from app.database import Base
-from app.models import AwardPricing, SteamAccount, User
-from app.service_accounts import ServiceAccount
-from app.steam_service import SteamServiceError
+from app.domains.awards import orders as award_orders
+from app.core.database import Base
+from app.core.models import AwardPricing, SteamAccount, User
+from app.integrations.steam.accounts import ServiceAccount
+from app.integrations.steam.http import SteamServiceError
 
 
 class AwardPricingNormalChargeTests(unittest.TestCase):

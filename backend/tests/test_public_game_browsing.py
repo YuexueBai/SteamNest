@@ -16,12 +16,15 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import gift_eligibility, main, service_accounts, steam_store_cache
-from app.dependencies import get_optional_user, user_auth_service
-from app.domain_types import GiftEligibilityReason, WalletBalanceStatus
-from app.models import Base, User
+from app.domains.games import eligibility as gift_eligibility
+from app import main
+from app.integrations.steam import accounts as service_accounts
+from app.integrations.steam import store_cache as steam_store_cache
+from app.core.dependencies import get_optional_user, user_auth_service
+from app.core.domain_types import GiftEligibilityReason, WalletBalanceStatus
+from app.core.models import Base, User
 from app.routers import steam_friends, steam_games
-from app.schemas import SteamStoreResolveIn
+from app.core.schemas import SteamStoreResolveIn
 
 
 def _fake_account(steam_id: str = "76561199000000001") -> service_accounts.ServiceAccount:

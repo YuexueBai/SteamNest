@@ -10,11 +10,11 @@ import secrets
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
-import app.award_orders as award_orders
-from app.config import STEAM_ADMIN_TOKEN
-from app.database import get_db
-from app.models import AwardPricing
-from app.schemas import AwardPricingOut, AwardPricingUpdate
+import app.domains.awards.orders as award_orders
+from app.core.config import STEAM_ADMIN_TOKEN
+from app.core.database import get_db
+from app.core.models import AwardPricing
+from app.core.schemas import AwardPricingOut, AwardPricingUpdate
 
 router = APIRouter(prefix="/admin/awards", tags=["awards-admin"])
 

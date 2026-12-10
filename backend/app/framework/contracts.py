@@ -16,8 +16,8 @@ from fastapi import FastAPI, Header, HTTPException, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BeforeValidator
 
-from app.config import STEAM_PAYMENT_CALLBACK_SECRET
-from app.security import ensure_utc
+from app.core.config import STEAM_PAYMENT_CALLBACK_SECRET
+from app.core.security import ensure_utc
 
 
 def _coerce_utc(value: object) -> object:

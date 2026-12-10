@@ -2,8 +2,9 @@
 
 from fastapi import APIRouter
 
-from app import cache, events
-from app.config import (
+from app.infra import redis_store as cache
+from app.infra import events
+from app.core.config import (
     KAFKA_CONSUMER_GROUP,
     KAFKA_DLQ_TOPIC,
     KAFKA_EVENTS_TOPIC,

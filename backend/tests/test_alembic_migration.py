@@ -17,7 +17,7 @@ if str(BACKEND_DIR) not in sys.path:
 
 from alembic import command
 
-from app import database
+from app.core import database
 
 
 class AlembicMigrationTests(unittest.TestCase):

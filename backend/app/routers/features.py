@@ -3,9 +3,9 @@
 from fastapi import APIRouter, Depends
 from sqlalchemy.orm import Session
 
-from app.database import get_db
-from app.features import get_feature_map
-from app.schemas import FeatureStatesOut
+from app.core.database import get_db
+from app.domains.account.features import get_feature_map
+from app.core.schemas import FeatureStatesOut
 
 router = APIRouter(tags=["features"])
 

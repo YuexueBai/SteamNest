@@ -17,9 +17,9 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app.config import DATABASE_URL  # noqa: E402
-from app.database import Base  # noqa: E402
-import app.models  # noqa: E402,F401 - 注册全部 ORM 表
+from app.core.config import DATABASE_URL  # noqa: E402
+from app.core.database import Base  # noqa: E402
+import app.core.models  # noqa: E402,F401 - 注册全部 ORM 表
 
 config = context.config
 target_metadata = Base.metadata

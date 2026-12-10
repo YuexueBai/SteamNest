@@ -3,13 +3,15 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app import config, email_verification, events
-from app.database import get_db
-from app.dependencies import get_current_user, user_auth_service
-from app.domain_types import EmailVerificationPurpose
+from app.core import config
+from app.domains.account import email_verification
+from app.infra import events
+from app.core.database import get_db
+from app.core.dependencies import get_current_user, user_auth_service
+from app.core.domain_types import EmailVerificationPurpose
 from app.framework.contracts import AppError
-from app.models import SteamAccount, User
-from app.schemas import (
+from app.core.models import SteamAccount, User
+from app.core.schemas import (
     AuthConfigOut,
     Credentials,
     EmailCodeOut,
@@ -19,7 +21,7 @@ from app.schemas import (
     TokenOut,
     UserOut,
 )
-from app.security import hash_password, utc_now
+from app.core.security import hash_password, utc_now
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 

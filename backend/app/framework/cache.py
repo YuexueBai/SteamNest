@@ -16,7 +16,7 @@ import threading
 import time
 from typing import Any, Callable, Generic, TypeVar
 
-from app import cache as redis_cache
+from app.infra import redis_store as redis_cache
 
 logger = logging.getLogger(__name__)
 

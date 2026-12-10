@@ -17,9 +17,9 @@ from sqlalchemy import select
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
-from app.config import ACCESS_TOKEN_EXPIRE_DAYS
+from app.core.config import ACCESS_TOKEN_EXPIRE_DAYS
 from app.framework.cache import app_cache
-from app.security import (
+from app.core.security import (
     create_access_token,
     ensure_utc,
     hash_token,

@@ -23,8 +23,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import award_service, service_accounts, steam_service
-from app.steam_service import SteamServiceError
+from app.integrations.steam import awards as award_service
+from app.integrations.steam import accounts as service_accounts
+from app.integrations.steam import http as steam_http
+from app.integrations.steam.http import SteamServiceError
 
 
 def _make_jwt(steam_id: str, exp: int, aud: list[str] | None = None) -> str:
@@ -93,7 +95,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
         fresh_jwt = _make_jwt("76561199385361456", int(time.time()) + 3600)
         account = _make_account(store_jwt=fresh_jwt)
 
-        with patch.object(steam_service, "request_text_get_with_jar") as mock_get:
+        with patch.object(steam_http, "request_text_get_with_jar") as mock_get:
             token = award_service._get_webapi_token(account, force=False)
 
         self.assertEqual(token, fresh_jwt)
@@ -117,7 +119,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
             return '<div data-loyaltystore="{&quot;summary&quot;:{}}"></div>', url
 
         with patch.object(
-            steam_service, "request_text_get_with_jar", side_effect=fake_get_with_jar
+            steam_http, "request_text_get_with_jar", side_effect=fake_get_with_jar
         ) as mock_get:
             token = award_service._get_webapi_token(account, force=False)
 
@@ -149,7 +151,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
 
         with (
             patch.object(
-                steam_service, "request_text_get_with_jar", side_effect=fake_get_with_jar
+                steam_http, "request_text_get_with_jar", side_effect=fake_get_with_jar
             ),
             patch.object(service_accounts.time, "sleep"),
         ):
@@ -169,7 +171,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
             )
 
         with patch.object(
-            steam_service, "request_text_get_with_jar", side_effect=fake_get_with_jar
+            steam_http, "request_text_get_with_jar", side_effect=fake_get_with_jar
         ):
             token = award_service._get_webapi_token(account, force=True)
 
@@ -183,7 +185,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
             return '<div data-loyaltystore="{&quot;summary&quot;:{}}"></div>', url
 
         with patch.object(
-            steam_service, "request_text_get_with_jar", side_effect=fake_get_with_jar
+            steam_http, "request_text_get_with_jar", side_effect=fake_get_with_jar
         ):
             with self.assertRaises(SteamServiceError) as ctx:
                 award_service._get_webapi_token(account, force=True)
@@ -210,7 +212,7 @@ class AwardTokenRetrievalTests(unittest.TestCase):
                 award_service, "_get_webapi_token", return_value=fresh_jwt
             ),
             patch.object(
-                steam_service, "request_json_get", side_effect=fake_get_json
+                steam_http, "request_json_get", side_effect=fake_get_json
             ),
             patch.object(award_service.time, "sleep") as mock_sleep,
         ):

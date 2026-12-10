@@ -18,15 +18,13 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import (
-    award_orders,
-    award_service,
-    domain_types,
-    main,
-    maintenance,
-    service_accounts,
-)
-from app.domain_types import (
+from app.domains.awards import orders as award_orders
+from app.integrations.steam import awards as award_service
+from app.core import domain_types
+from app import main
+from app.infra import maintenance
+from app.integrations.steam import accounts as service_accounts
+from app.core.domain_types import (
     AwardOrderItemStatus,
     AwardOrderStatus,
     GameOrderStatus,
@@ -37,7 +35,7 @@ from app.domain_types import (
     parse_optional_int,
     unknown_wallet_balance,
 )
-from app.schemas import AwardOrderOut, GameOrderOut
+from app.core.schemas import AwardOrderOut, GameOrderOut
 
 
 class SemanticContractTests(unittest.TestCase):

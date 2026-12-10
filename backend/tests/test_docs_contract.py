@@ -1,7 +1,7 @@
 """文档契约回归：把 docs/AGENTS 中的约定变成可执行检查。
 
 覆盖：
-1. `.env.example` 中声明的变量必须在 `backend/app/config.py` 中存在；
+1. `.env.example` 中声明的变量必须在 `backend/app/core/config.py` 中存在；
 2. README 里内联代码中的 API 路径必须注册在 FastAPI OpenAPI 中；
 3. 活跃文档不得再出现已下线/已重命名的术语；
 4. Markdown 本地相对链接必须可解析；
@@ -66,7 +66,7 @@ def _env_example_keys() -> set[str]:
 
 
 def _config_names() -> set[str]:
-    tree = ast.parse((BACKEND_DIR / "app" / "config.py").read_text(encoding="utf-8"))
+    tree = ast.parse((BACKEND_DIR / "app" / "core" / "config.py").read_text(encoding="utf-8"))
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, ast.Assign):

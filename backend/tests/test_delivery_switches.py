@@ -16,13 +16,15 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import award_orders, config, game_orders
-from app.database import Base
-from app.domain_types import AwardOrderItemStatus, AwardOrderStatus, GameOrderStatus
-from app.models import AwardOrder, AwardOrderItem, GameOrder, SteamAccount, User
+from app.domains.awards import orders as award_orders
+from app.core import config
+from app.domains.games import orders as game_orders
+from app.core.database import Base
+from app.core.domain_types import AwardOrderItemStatus, AwardOrderStatus, GameOrderStatus
+from app.core.models import AwardOrder, AwardOrderItem, GameOrder, SteamAccount, User
 from app.routers.payments import get_payment_config
-from app.schemas import PaymentConfigOut
-from app.steam_service import SteamServiceError
+from app.core.schemas import PaymentConfigOut
+from app.integrations.steam.http import SteamServiceError
 
 
 class DeliverySwitchTests(unittest.TestCase):
@@ -100,7 +102,7 @@ class DeliverySwitchTests(unittest.TestCase):
             with (
                 patch.object(config, "STEAM_GAME_DELIVERY_ENABLED", False),
                 patch.object(
-                    game_orders.steam_service,
+                    game_orders.steam_checkout,
                     "purchase_gift_copy",
                     side_effect=AssertionError("purchase_gift_copy must not be called"),
                 ),

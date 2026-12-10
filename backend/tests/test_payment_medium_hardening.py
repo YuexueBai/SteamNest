@@ -25,14 +25,12 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import (
-    alipay_service,
-    award_orders,
-    config,
-    game_orders,
-    payment_lifecycle,
-)
-from app.alipay_service import (
+from app.integrations import alipay as alipay_service
+from app.domains.awards import orders as award_orders
+from app.core import config
+from app.domains.games import orders as game_orders
+from app.domains.payments import lifecycle as payment_lifecycle
+from app.integrations.alipay import (
     AlipayBillDownloadResult,
     AlipayClient,
     AlipayCloseResult,
@@ -44,8 +42,8 @@ from app.alipay_service import (
     build_sign_content,
     parse_alipay_bill_csv_bytes,
 )
-from app.database import Base
-from app.domain_types import (
+from app.core.database import Base
+from app.core.domain_types import (
     AwardOrderItemStatus,
     AwardOrderStatus,
     GameOrderStatus,
@@ -54,7 +52,7 @@ from app.domain_types import (
 )
 from app.framework.contracts import AppError
 from app.framework.metrics import metrics_registry
-from app.models import (
+from app.core.models import (
     AwardOrder,
     AwardOrderItem,
     GameOrder,
@@ -63,8 +61,9 @@ from app.models import (
     SteamAccount,
     User,
 )
+from app.domains.payments import checkout as payment_checkout_mod
 from app.routers import payments as payments_router_mod
-from app.schemas import AlipayCheckoutRequest
+from app.core.schemas import AlipayCheckoutRequest
 
 
 def _generate_bare_keypair() -> tuple[str, str]:
@@ -161,7 +160,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
                 is_sandbox=True,
             )
         )
-        payments_router_mod.reset_payment_rate_limits()
+        payment_checkout_mod.reset_payment_rate_limits()
         metrics_registry.reset()
 
     def tearDown(self) -> None:
@@ -392,12 +391,12 @@ class PaymentMediumHardeningTests(unittest.TestCase):
             patch.object(config, "ALIPAY_FRONTEND_URL", "https://steamnest.example.com"),
             patch.object(config, "ALIPAY_RETURN_URL", "https://steamnest.example.com/payments/alipay/return"),
         ):
-            self.assertFalse(payments_router_mod._is_allowed_origin("http://127.0.0.1:5173"))
-            self.assertFalse(payments_router_mod._is_allowed_origin("http://localhost:8080"))
-            self.assertFalse(payments_router_mod._is_allowed_origin("https://localhost:8443"))
-            self.assertFalse(payments_router_mod._is_allowed_origin("http://steamnest.example.com"))
-            self.assertFalse(payments_router_mod._is_allowed_origin("https://evil@steamnest.example.com"))
-            self.assertTrue(payments_router_mod._is_allowed_origin("https://steamnest.example.com"))
+            self.assertFalse(payment_checkout_mod._is_allowed_origin("http://127.0.0.1:5173"))
+            self.assertFalse(payment_checkout_mod._is_allowed_origin("http://localhost:8080"))
+            self.assertFalse(payment_checkout_mod._is_allowed_origin("https://localhost:8443"))
+            self.assertFalse(payment_checkout_mod._is_allowed_origin("http://steamnest.example.com"))
+            self.assertFalse(payment_checkout_mod._is_allowed_origin("https://evil@steamnest.example.com"))
+            self.assertTrue(payment_checkout_mod._is_allowed_origin("https://steamnest.example.com"))
 
         # 未开启 TRUST_PROXY_HEADERS 时忽略 X-Forwarded-Host / X-Forwarded-Proto
         req = _make_request(
@@ -416,7 +415,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
             patch.object(config, "TRUST_PROXY_HEADERS", False),
         ):
             self.assertEqual(
-                payments_router_mod._resolve_frontend_base(req),
+                payment_checkout_mod._resolve_frontend_base(req),
                 "https://steamnest.example.com",
             )
 
@@ -580,7 +579,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
             self.assertEqual(out.form_fields["method"], "alipay.trade.page.pay")
 
             # M12: checkout 限流
-            payments_router_mod.reset_payment_rate_limits()
+            payment_checkout_mod.reset_payment_rate_limits()
             with (
                 patch.object(config, "ALIPAY_CHECKOUT_RATE_LIMIT_PER_MINUTE", 1),
                 patch.object(config, "STEAM_PAYMENT_MODE", "alipay"),
@@ -602,7 +601,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
                 self.assertEqual(ctx.exception.status_code, 429)
 
             # M12: sync 最小间隔缓存合并（短时间内不重复穿透支付宝）
-            payments_router_mod.reset_payment_rate_limits()
+            payment_checkout_mod.reset_payment_rate_limits()
             query_calls = 0
 
             class CountingQueryClient:
@@ -645,7 +644,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
             self.assertEqual(r1.order_status, r2.order_status)
 
             # M6: 过期 pending 订单 sync 时自动本地过期取消并返回 cancelled
-            payments_router_mod.reset_payment_rate_limits()
+            payment_checkout_mod.reset_payment_rate_limits()
             overdue = self._seed_game_order(
                 db,
                 user,
@@ -1022,7 +1021,7 @@ class PaymentMediumHardeningTests(unittest.TestCase):
                         sub_code="ACQ.TRADE_NOT_EXIST",
                     )
 
-            payments_router_mod.reset_payment_rate_limits()
+            payment_checkout_mod.reset_payment_rate_limits()
             with (
                 patch.object(config, "STEAM_PAYMENT_MODE", "alipay"),
                 patch.object(config, "ALIPAY_SYNC_MIN_INTERVAL_SECONDS", 60.0),

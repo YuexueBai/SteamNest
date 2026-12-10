@@ -23,8 +23,13 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import award_service, friend_requests, service_accounts, steam_service
-from app.steam_service import SteamServiceError
+from app.integrations.steam import awards as award_service
+from app.domains.steam import friend_requests
+from app.integrations.steam import accounts as service_accounts
+from app.core.config import STEAM_COMMUNITY_BASE
+from app.integrations.steam import http as steam_http
+from app.integrations.steam import social as steam_social
+from app.integrations.steam.http import SteamServiceError
 
 
 def _make_cookie(
@@ -125,7 +130,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             )
             return "<html>ok</html>", url
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             jar1 = service_accounts.cookie_jar(account)
             sid1, from_cache1 = service_accounts.ensure_community_session_with_source(
                 jar1, account.steam_id
@@ -165,7 +170,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             jar.set_cookie(_make_cookie("sessionid", f"sid_{counter}", "steamcommunity.com"))
             return "<html>ok</html>", url
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             sid1, cached1 = service_accounts.ensure_community_session_with_source(
                 service_accounts.cookie_jar(account_v1), account_v1.steam_id
             )
@@ -187,7 +192,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             jar.set_cookie(_make_cookie("sessionid", "anon_sid", "steamcommunity.com"))
             return "<html>login</html>", "https://steamcommunity.com/login/home/"
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             with self.assertRaises(SteamServiceError) as ctx:
                 service_accounts.ensure_community_session(
                     service_accounts.cookie_jar(account), account.steam_id
@@ -219,7 +224,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             except Exception as exc:
                 errors.append(exc)
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             threads = [threading.Thread(target=worker) for _ in range(5)]
             for t in threads:
                 t.start()
@@ -256,7 +261,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
                     code="cookie_expired",
                 )
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             # 预热缓存（sid_1）
             service_accounts.ensure_community_session(
                 service_accounts.cookie_jar(account), account.steam_id
@@ -290,7 +295,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
                 code="already_friends",
             )
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             service_accounts.ensure_community_session(
                 service_accounts.cookie_jar(account), account.steam_id
             )
@@ -319,7 +324,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
                 return "<html>ok</html>", (params or {}).get("redir", url)
             return "<html>guest</html>", url
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             jar1 = service_accounts.cookie_jar(account)
             # 即使配置里事先带了旧的 sessionid，社区 JWT 已过期时也不能直接放行。
             jar1.set_cookie(_make_cookie("sessionid", "stale_config_sid", "steamcommunity.com"))
@@ -332,7 +337,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             self.assertEqual(seen_calls[0][0], "https://login.steampowered.com/jwt/refresh")
             self.assertEqual(
                 seen_calls[0][1],
-                {"redir": f"{steam_service.STEAM_COMMUNITY_BASE}/profiles/{steam_id}/"},
+                {"redir": f"{STEAM_COMMUNITY_BASE}/profiles/{steam_id}/"},
             )
 
             # 第二次应直接命中缓存并注入新鲜 JWT，零额外请求。
@@ -357,7 +362,7 @@ class CommunitySessionCacheTests(unittest.TestCase):
             jar.set_cookie(_make_cookie("sessionid", "guest_sid", "steamcommunity.com"))
             return "<html>guest</html>", (params or {}).get("redir", url)
 
-        with patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get):
+        with patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get):
             with self.assertRaises(SteamServiceError) as ctx:
                 service_accounts.ensure_community_session(
                     service_accounts.cookie_jar(account), steam_id
@@ -368,9 +373,9 @@ class CommunitySessionCacheTests(unittest.TestCase):
 
     def test_fresh_process_imports_without_circular_import(self) -> None:
         for snippet in (
-            "import app.steam_service as ss, app.service_accounts as sa",
-            "import app.models as m; from app.framework import refresh_coordinator",
-            "import app.domain_types as d; import app.framework.refresh as r",
+            "import app.integrations.steam.http, app.integrations.steam.store, app.integrations.steam.social, app.integrations.steam.billing, app.integrations.steam.checkout, app.integrations.steam.accounts as sa",
+            "import app.core.models as m; from app.framework import refresh_coordinator",
+            "import app.core.domain_types as d; import app.framework.refresh as r",
         ):
             proc = subprocess.run(
                 [sys.executable, "-c", snippet],
@@ -405,7 +410,7 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
         with (
             patch.object(service_accounts, "resolve_account", return_value=account),
             patch.object(
-                steam_service,
+                steam_http,
                 "_get_json",
                 return_value={
                     "friendslist": {
@@ -416,7 +421,7 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
                     }
                 },
             ) as mock_get_json,
-            patch.object(steam_service, "fetch_service_friends", side_effect=fake_html),
+            patch.object(steam_social, "fetch_service_friends", side_effect=fake_html),
         ):
             ids = friend_requests._fetch_friend_ids(account.steam_id)
 
@@ -432,9 +437,9 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
 
         with (
             patch.object(service_accounts, "resolve_account", return_value=account),
-            patch.object(steam_service, "_get_json", return_value={}),
+            patch.object(steam_http, "_get_json", return_value={}),
             patch.object(
-                steam_service,
+                steam_social,
                 "fetch_service_friends",
                 return_value=[{"steam_id": "76561198000000099"}],
             ) as mock_html,
@@ -457,9 +462,9 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
 
         with (
             patch.object(service_accounts, "resolve_account", return_value=account),
-            patch.object(steam_service, "_get_json", side_effect=fake_get_json),
+            patch.object(steam_http, "_get_json", side_effect=fake_get_json),
             patch.object(
-                steam_service,
+                steam_social,
                 "fetch_service_friends",
                 return_value=[{"steam_id": "76561198000000088"}],
             ) as mock_html,
@@ -478,10 +483,10 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
 
         with (
             patch.object(service_accounts, "resolve_account", return_value=account),
-            patch.object(steam_service, "steam_api_configured", return_value=False),
-            patch.object(steam_service, "fetch_friends") as mock_api,
+            patch.object(steam_http, "steam_api_configured", return_value=False),
+            patch.object(steam_social, "fetch_friends") as mock_api,
             patch.object(
-                steam_service,
+                steam_social,
                 "fetch_service_friends",
                 return_value=[{"steam_id": "76561198000000077"}],
             ) as mock_html,
@@ -498,12 +503,12 @@ class FetchFriendIdsOptimizationTests(unittest.TestCase):
         with (
             patch.object(service_accounts, "resolve_account", return_value=account),
             patch.object(
-                steam_service,
+                steam_social,
                 "fetch_friends",
                 side_effect=SteamServiceError("timeout", status_code=504),
             ),
             patch.object(
-                steam_service,
+                steam_social,
                 "fetch_service_friends",
                 side_effect=SteamServiceError("cookie expired", status_code=502),
             ),
@@ -523,13 +528,13 @@ class CommunityFriendAjaxPayloadTests(unittest.TestCase):
             return b'{"success": 1}', request.full_url
 
         jar = CookieJar()
-        with patch.object(steam_service, "_request", side_effect=fake_request):
-            steam_service.send_friend_request(
+        with patch.object(steam_http, "_request", side_effect=fake_request):
+            steam_social.send_friend_request(
                 "76561199867500123",
                 cookie_jar=jar,
                 session_id="abc123session",
             )
-            steam_service.cancel_sent_friend_request(
+            steam_social.cancel_sent_friend_request(
                 "76561199867500123",
                 cookie_jar=jar,
                 session_id="abc123session",
@@ -569,9 +574,9 @@ class CommunityFriendAjaxPayloadTests(unittest.TestCase):
                     "utf-8"
                 ),
             )
-            with patch.object(steam_service, "_request", side_effect=err):
+            with patch.object(steam_http, "_request", side_effect=err):
                 with self.assertRaises(SteamServiceError) as ctx:
-                    steam_service.send_friend_request(
+                    steam_social.send_friend_request(
                         "76561199867500123",
                         cookie_jar=jar,
                         session_id="abc123session",
@@ -587,9 +592,9 @@ class CommunityFriendAjaxPayloadTests(unittest.TestCase):
             response_body=b"false",
         )
         jar = CookieJar()
-        with patch.object(steam_service, "_request", side_effect=err):
+        with patch.object(steam_http, "_request", side_effect=err):
             with self.assertRaises(SteamServiceError) as ctx:
-                steam_service.send_friend_request(
+                steam_social.send_friend_request(
                     "76561199867500123",
                     cookie_jar=jar,
                     session_id="stale_sid",

@@ -2,7 +2,7 @@
 
 SteamNest 后端：FastAPI + SQLAlchemy + SQLite/PostgreSQL，提供 Steam 账号绑定、好友请求、游戏赠送、社区奖励与支付宝收付款。仓库内的 `frontend/` 只保留管理后台静态页；用户端是独立仓库 `SteamNestFrontEnd`。
 
-环境变量与默认值以 [`backend/app/config.py`](backend/app/config.py) 与 [`.env.example`](.env.example) 为准（`AVATAR_*`、worker 数等少量部署级变量由 Compose 或对应模块直接读取）；HTTP 契约以运行时 `/docs`（OpenAPI）为准。给 AI/协作者的约定见 [`AGENTS.md`](AGENTS.md)。
+环境变量与默认值以 [`backend/app/core/config.py`](backend/app/core/config.py) 与 [`.env.example`](.env.example) 为准（`AVATAR_*`、worker 数等少量部署级变量由 Compose 或对应模块直接读取）；HTTP 契约以运行时 `/docs`（OpenAPI）为准。给 AI/协作者的约定见 [`AGENTS.md`](AGENTS.md)。
 
 ## 快速开始
 
@@ -46,7 +46,7 @@ curl http://localhost:8080/health
 1. **Steam**：填 `STEAM_API_KEY`；把 `backend/config_sample/ServiceAccount.json` 复制为 `backend/config/ServiceAccount.json`（已 gitignore），填入服务账号 Cookie。Cookie 等同登录态，只能放服务器文件，禁止提交或写日志。
 2. **支付**：本地默认支付宝沙箱。正式环境必须设置 `ALIPAY_IS_SANDBOX=false`、正式网关、`ALIPAY_SELLER_ID`、公网 HTTPS 的 `ALIPAY_NOTIFY_URL` / `ALIPAY_RETURN_URL` / `ALIPAY_FRONTEND_URL`；位于 Nginx/SLB 后设 `TRUST_PROXY_HEADERS=true`。
 3. **交货开关**：本地调试保持 `STEAM_GAME_DELIVERY_ENABLED=false`、`STEAM_AWARD_DELIVERY_ENABLED=false`（付款入账但跳过真实扣款/发货）；正式上线改为 `true`。沙箱支付 + 真实交付会在启动时被拒绝，除非显式设 `STEAM_ALLOW_SANDBOX_REAL_DELIVERY=true`。
-4. **管理员**：`cd backend && python -m app.admin_cli create-admin <username>`（密码交互输入；仅本地可创建，无 HTTP 注册入口）。
+4. **管理员**：`cd backend && python -m app.cli.admin_cli create-admin <username>`（密码交互输入；仅本地可创建，无 HTTP 注册入口）。
 
 ## 数据库迁移（Alembic）
 
@@ -69,7 +69,7 @@ python -m alembic -x db_url=sqlite:///tmp.db upgrade head   # 临时库验证
 
 新增数据库变更的流程：
 
-1. 修改 `backend/app/models.py`；
+1. 修改 `backend/app/core/models.py`；
 2. 运行 `alembic revision --autogenerate -m "..."`；
 3. **人工检查生成的 revision**：SQLite 使用 batch 模式，确认部分索引、默认值、数据迁移语句正确；
 4. 在临时库执行 `upgrade head` 与全量测试；
@@ -102,7 +102,7 @@ python -m alembic -x db_url=sqlite:///tmp.db upgrade head   # 临时库验证
 - `finalizetransaction` **非幂等**；任何结果不明（超时、断连、非 1 响应）都必须先核对 Steam 账户账单，再决定 `purchased` 或 `unconfirmed`，绝不自动重试扣款。
 - `STEAM_GAME_AUTO_PURCHASE_MAX_ATTEMPTS` 默认 **1**；达到上限后只能人工核对并重置。
 - 已有 `transid` / `purchase_reference` 的订单不会再次自动扣款。
-- 订单失败保持 `paid` 与预扣，可通过 `python -m app.game_cli` 处理：
+- 订单失败保持 `paid` 与预扣，可通过 `python -m app.cli.game_cli` 处理：
   - `list-paid`、`retry <id>`
   - `clear-unconfirmed <id> --confirm-not-charged --reason ...`
   - `reset-purchase <id>`（仅 `failed` / `dry_run`）
@@ -157,7 +157,7 @@ Steam 侧已知限制（无法从代码推断，改动赠送链路前必读）�
 
 ```bash
 docker compose logs -f backend worker nginx
-docker compose exec backend python -m app.admin_cli list-admins
+docker compose exec backend python -m app.cli.admin_cli list-admins
 docker compose exec kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list
 docker compose exec redis redis-cli HGETALL steamnest:events:counts
 ```

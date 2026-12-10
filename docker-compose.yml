@@ -130,7 +130,7 @@ services:
       dockerfile: backend/Dockerfile
     image: steamnest-backend:local
     container_name: steamnest-worker
-    command: ["python", "-m", "app.worker"]
+    command: ["python", "-m", "app.cli.worker"]
     env_file:
       - path: .env
         required: false

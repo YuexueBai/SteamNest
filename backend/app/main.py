@@ -9,26 +9,21 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
-from app import (  # noqa: F401 - models 注册 SQLAlchemy 元数据
-    alipay_service,
-    avatar_store,
-    award_orders,
-    cache as redis_store,
-    events,
-    features,
-    maintenance,
-    models,
-    payment_lifecycle,
-)
-from app.database import (
+from app.core import models  # noqa: F401 - 注册 SQLAlchemy 元数据
+from app.core.database import (
     SessionLocal,
     acquire_sqlite_single_process_lock,
     release_sqlite_single_process_lock,
     upgrade_database_schema,
 )
+from app.domains.account import features
+from app.domains.awards import orders as award_orders
+from app.domains.payments import lifecycle as payment_lifecycle
 from app.framework.contracts import register_exception_handlers
 from app.framework.http_client import http_gateway
 from app.framework.metrics import MetricsMiddleware
+from app.infra import avatar_store, events, maintenance, redis_store
+from app.integrations import alipay as alipay_service
 from app.routers.admin_console import router as admin_console_router
 from app.routers.auth import router as auth_router
 from app.routers.award_admin import router as award_admin_router

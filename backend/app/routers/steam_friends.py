@@ -9,23 +9,23 @@
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
-import app.friend_requests as friend_requests
-import app.gift_eligibility as gift_eligibility
-import app.service_accounts as service_accounts
-from app.config import STEAM_GIFT_MIN_FRIEND_DAYS
-from app.database import get_db
-from app.dependencies import get_current_user, get_optional_user
-from app.domain_types import (
+import app.domains.steam.friend_requests as friend_requests
+import app.domains.games.eligibility as gift_eligibility
+import app.integrations.steam.accounts as service_accounts
+from app.core.config import STEAM_GIFT_MIN_FRIEND_DAYS
+from app.core.database import get_db
+from app.core.dependencies import get_current_user, get_optional_user
+from app.core.domain_types import (
     GiftEligibilityReason,
     unknown_wallet_balance,
 )
-from app.models import ServiceFriendRequest, SteamAccount, User
-from app.schemas import (
+from app.core.models import ServiceFriendRequest, SteamAccount, User
+from app.core.schemas import (
     GiftEligibilityOut,
     GiftProviderOut,
     ServiceFriendRequestOut,
 )
-from app.steam_service import SteamServiceError
+from app.integrations.steam.http import SteamServiceError
 
 router = APIRouter(prefix="/steam", tags=["steam"])
 

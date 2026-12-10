@@ -20,14 +20,17 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import alipay_service, config, main, payment_lifecycle
-from app.database import Base
-from app.domain_types import GameOrderStatus, GamePurchaseStatus
+from app.integrations import alipay as alipay_service
+from app.core import config
+from app import main
+from app.domains.payments import lifecycle as payment_lifecycle
+from app.core.database import Base
+from app.core.domain_types import GameOrderStatus, GamePurchaseStatus
 from app.framework.contracts import AppError
 from app.framework.http_client import HttpResponse
-from app.models import GameOrder, User
-from app.routers.payments import _build_frontend_redirect, _resolve_checkout_flow
-from app.alipay_service import (
+from app.core.models import GameOrder, User
+from app.domains.payments.checkout import _build_frontend_redirect, _resolve_checkout_flow
+from app.integrations.alipay import (
     AlipayClient,
     AlipayRefundQueryResult,
     AlipayRefundResult,

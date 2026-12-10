@@ -31,39 +31,43 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import game_orders, schemas, steam_service
-from app.database import Base
-from app.domain_types import GameOrderStatus, GamePurchaseStatus, WalletBalanceStatus
-from app.models import GameOrder, ServiceFriend, SteamAccount, User
-from app.routers import payments, steam_games
-from app.steam_service import SteamServiceError
+from app.domains.games import orders as game_orders
+from app.core import schemas
+from app.integrations.steam import store as steam_store
+from app.integrations.steam import checkout as steam_checkout
+from app.core.database import Base
+from app.core.domain_types import GameOrderStatus, GamePurchaseStatus, WalletBalanceStatus
+from app.core.models import GameOrder, ServiceFriend, SteamAccount, User
+from app.domains.payments import checkout as payment_checkout
+from app.routers import steam_games
+from app.integrations.steam.http import SteamServiceError
 
 
 class StoreInputAndOptionsTests(unittest.TestCase):
     def test_parse_store_input_urls_prefixes_and_keywords(self) -> None:
         self.assertEqual(
-            steam_service.parse_store_input(
+            steam_store.parse_store_input(
                 "https://store.steampowered.com/app/2054970/Dragons_Dogma_2/"
             ),
             ("app", 2054970),
         )
         self.assertEqual(
-            steam_service.parse_store_input("https://store.steampowered.com/sub/1686532/"),
+            steam_store.parse_store_input("https://store.steampowered.com/sub/1686532/"),
             ("package", 1686532),
         )
         self.assertEqual(
-            steam_service.parse_store_input(
+            steam_store.parse_store_input(
                 "https://store.steampowered.com/bundle/234/Portal_Bundle/?snr=1_5_9"
             ),
             ("bundle", 234),
         )
-        self.assertEqual(steam_service.parse_store_input("app:2054970"), ("app", 2054970))
-        self.assertEqual(steam_service.parse_store_input("sub/1686532"), ("package", 1686532))
-        self.assertEqual(steam_service.parse_store_input("bundle 234"), ("bundle", 234))
+        self.assertEqual(steam_store.parse_store_input("app:2054970"), ("app", 2054970))
+        self.assertEqual(steam_store.parse_store_input("sub/1686532"), ("package", 1686532))
+        self.assertEqual(steam_store.parse_store_input("bundle 234"), ("bundle", 234))
 
-        self.assertIsNone(steam_service.parse_store_input("Dragon's Dogma 2"))
-        self.assertIsNone(steam_service.parse_store_input("2077"))
-        self.assertIsNone(steam_service.parse_store_input(""))
+        self.assertIsNone(steam_store.parse_store_input("Dragon's Dogma 2"))
+        self.assertIsNone(steam_store.parse_store_input("2077"))
+        self.assertIsNone(steam_store.parse_store_input(""))
 
     def test_fetch_store_page_options_groups_and_dedupes_dlc_parent_packages(self) -> None:
         def fake_browse(ids, **kwargs):
@@ -196,10 +200,10 @@ class StoreInputAndOptionsTests(unittest.TestCase):
         }
 
         with (
-            patch.object(steam_service, "fetch_store_browse_items", side_effect=fake_browse),
-            patch.object(steam_service, "fetch_game_details", return_value=fake_details),
+            patch.object(steam_store, "fetch_store_browse_items", side_effect=fake_browse),
+            patch.object(steam_store, "fetch_game_details", return_value=fake_details),
         ):
-            page = steam_service.fetch_store_page_options(2054970)
+            page = steam_store.fetch_store_page_options(2054970)
 
         self.assertTrue(page["is_multi_option"])
         self.assertEqual(page["default_option_key"], "package:747958")
@@ -308,11 +312,11 @@ class BundleAndQuoteCartTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
             # 1) dry_run 模式
-            dry = steam_service.purchase_gift_copy(
+            dry = steam_checkout.purchase_gift_copy(
                 400,
                 bundle_id=234,
                 recipient_steam_id=self.RECIPIENT,
@@ -328,7 +332,7 @@ class BundleAndQuoteCartTests(unittest.TestCase):
             self.assertEqual(dry["quoted_packages"][0]["package_id"], 1001)
 
             # 2) 正式模式（含 CTS 降价宽容：预期 3000，实付 2625）
-            live = steam_service.purchase_gift_copy(
+            live = steam_checkout.purchase_gift_copy(
                 400,
                 bundle_id=234,
                 recipient_steam_id=self.RECIPIENT,
@@ -366,9 +370,9 @@ class BundleAndQuoteCartTests(unittest.TestCase):
 
         # 1) detail=24（DLC 缺主游戏本体）
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
             patch.object(
-                steam_service,
+                steam_checkout,
                 "_purchase_request_json",
                 return_value={
                     "success": 2,
@@ -379,7 +383,7 @@ class BundleAndQuoteCartTests(unittest.TestCase):
             ),
         ):
             with self.assertRaises(SteamServiceError) as ctx24:
-                steam_service.quote_gift_item(
+                steam_checkout.quote_gift_item(
                     app_id=2054970,
                     package_id=930779,
                     recipient_steam_id=self.RECIPIENT,
@@ -392,7 +396,7 @@ class BundleAndQuoteCartTests(unittest.TestCase):
         self.assertEqual(deleted, 2)  # 前置清空 + finally 清空
 
         # _purchase_detail 剥离 HTML 标签
-        cleaned = steam_service._purchase_detail(
+        cleaned = steam_checkout._purchase_detail(
             {"specificerrortext": 'Requires <a href="https://x">DD2</a> now'},
             "fallback",
         )
@@ -401,9 +405,9 @@ class BundleAndQuoteCartTests(unittest.TestCase):
         # 2) detail=70（已拥有），specificerrortext 为空
         deleted = 0
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
             patch.object(
-                steam_service,
+                steam_checkout,
                 "_purchase_request_json",
                 return_value={
                     "success": 2,
@@ -413,7 +417,7 @@ class BundleAndQuoteCartTests(unittest.TestCase):
             ),
         ):
             with self.assertRaises(SteamServiceError) as ctx70:
-                steam_service.quote_gift_item(
+                steam_checkout.quote_gift_item(
                     app_id=2054970,
                     package_id=930779,
                     recipient_steam_id=self.RECIPIENT,
@@ -491,7 +495,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
         ):
             # 1) CTS Bundle 先试算拿 quote_id，再带 quote_id 下单
             with patch.object(
-                steam_service,
+                steam_checkout,
                 "quote_gift_item",
                 return_value={
                     "item_type": "bundle",
@@ -535,7 +539,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
             self.assertIsNone(bundle_order.package_id)
             self.assertEqual(bundle_order.option_name, "Portal Bundle")
             self.assertEqual(bundle_order.steam_price_cents, 2625)
-            self.assertIn("Portal Bundle", payments._order_subject("game", bundle_order))
+            self.assertIn("Portal Bundle", payment_checkout._order_subject("game", bundle_order))
 
             # 2) 无效/过期 quote_id 抛 409 quote_expired
             with self.assertRaises(SteamServiceError) as expired_ctx:
@@ -553,7 +557,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
             # 3) DLC package_id 下单（不走 type != "game" 拦截）
             with (
                 patch.object(
-                    steam_service,
+                    steam_store,
                     "fetch_store_browse_items",
                     return_value=[
                         {
@@ -570,7 +574,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
                     ],
                 ),
                 patch.object(
-                    steam_service,
+                    steam_checkout,
                     "quote_gift_item",
                     return_value={
                         "item_type": "package",
@@ -603,7 +607,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
 
             # 4) 兼容旧版仅传 app_id
             with patch.object(
-                steam_service,
+                steam_store,
                 "fetch_game_details",
                 return_value={
                     "app_id": 400,
@@ -672,7 +676,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
             patch.object(game_orders.gift_eligibility, "ensure_service_gift_eligibility"),
             patch.object(game_orders.service_accounts, "store_webapi_token", return_value="tok"),
             patch.object(game_orders.service_accounts, "cookie_jar", return_value=CookieJar()),
-            patch.object(steam_service, "purchase_gift_copy", side_effect=fake_purchase),
+            patch.object(steam_checkout, "purchase_gift_copy", side_effect=fake_purchase),
         ):
             delivered = game_orders.deliver_order(self.db, order)
 
@@ -796,8 +800,8 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
             patch.object(game_orders.service_accounts, "cached_wallet_balance", return_value=self._ready_balance(50000)),
             patch.object(game_orders.service_accounts, "store_webapi_token", return_value="tok"),
             patch.object(game_orders.service_accounts, "cookie_jar", return_value=CookieJar()),
-            patch.object(steam_service, "quote_gift_item", side_effect=slow_quote),
-            patch.object(steam_service, "purchase_gift_copy", side_effect=slow_purchase),
+            patch.object(steam_checkout, "quote_gift_item", side_effect=slow_quote),
+            patch.object(steam_checkout, "purchase_gift_copy", side_effect=slow_purchase),
         ):
             t1 = threading.Thread(target=run_quote_thread)
             t2 = threading.Thread(target=run_deliver_thread)
@@ -839,7 +843,7 @@ class MultiOptionOrderAndDeliveryTests(unittest.TestCase):
         self.assertIsNone(out.package_id)
         self.assertIsNone(out.bundle_id)
         self.assertIsNone(out.option_name)
-        self.assertIn("Portal", payments._order_subject("game", legacy))
+        self.assertIn("Portal", payment_checkout._order_subject("game", legacy))
 
 
 if __name__ == "__main__":

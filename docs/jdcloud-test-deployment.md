@@ -50,13 +50,13 @@ docker compose -f /srv/steamnest/docker-compose.test.yml up -d --force-recreate 
 docker exec steamnest-nginx nginx -s reload
 ```
 
-`.env` 至少确认：`STEAM_API_KEY`、`STEAM_AWARD_ACCOUNT_CONFIG=/run/secrets/ServiceAccount.json`、支付宝正式/沙箱配置、`STEAM_ADMIN_TOKEN`、`MAIL_MODE`、两个最终交货开关。变量清单与默认值见仓库 `.env.example` 与 `backend/app/config.py`。
+`.env` 至少确认：`STEAM_API_KEY`、`STEAM_AWARD_ACCOUNT_CONFIG=/run/secrets/ServiceAccount.json`、支付宝正式/沙箱配置、`STEAM_ADMIN_TOKEN`、`MAIL_MODE`、两个最终交货开关。变量清单与默认值见仓库 `.env.example` 与 `backend/app/core/config.py`。
 
 ## 5. 创建管理员与验收
 
 ```bash
 docker compose -f /srv/steamnest/docker-compose.test.yml exec backend \
-  python -m app.admin_cli create-admin admin
+  python -m app.cli.admin_cli create-admin admin
 ```
 
 | 验收项 | 预期 |

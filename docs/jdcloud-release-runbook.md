@@ -46,7 +46,7 @@ E:\projects2\SteamNest\.venv\Scripts\python.exe -m unittest discover -s E:\proje
 
 **Step 3 数据库变更检查**
 
-本次若改 `backend/app/models.py` 或迁移逻辑，在上线命令前先执行第四节备份。
+本次若改 `backend/app/core/models.py` 或迁移逻辑，在上线命令前先执行第四节备份。
 
 **Step 4 本机打包**
 
@@ -83,7 +83,7 @@ scp E:\projects2\SteamNest\backend\config\ServiceAccount.json root@117.72.29.107
 ssh root@117.72.29.107 "chown 10001:10001 /srv/steamnest/secrets/ServiceAccount.json && chmod 600 /srv/steamnest/secrets/ServiceAccount.json && docker compose -f /srv/steamnest/docker-compose.test.yml -f /srv/steamnest/docker-compose.proxy.yml up -d --force-recreate backend && docker exec steamnest-nginx nginx -s reload && sleep 3 && curl -fsS http://127.0.0.1:8080/health && echo"
 
 :: 3. 代理订阅（把 你的订阅链接 替换为真实 Clash 订阅）
-ssh root@117.72.29.107 "mkdir -p /srv/steamnest/secrets/proxy && curl -fsSL -A 'clash.meta' '你的订阅链接' -o /srv/steamnest/secrets/proxy/nodes.yaml && chmod 600 /srv/steamnest/secrets/proxy/nodes.yaml && docker compose -f /srv/steamnest/docker-compose.test.yml -f /srv/steamnest/docker-compose.proxy.yml up -d proxy && sleep 5 && docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.steam_service as ss; print(len(ss.fetch_featured_games()))'"
+ssh root@117.72.29.107 "mkdir -p /srv/steamnest/secrets/proxy && curl -fsSL -A 'clash.meta' '你的订阅链接' -o /srv/steamnest/secrets/proxy/nodes.yaml && chmod 600 /srv/steamnest/secrets/proxy/nodes.yaml && docker compose -f /srv/steamnest/docker-compose.test.yml -f /srv/steamnest/docker-compose.proxy.yml up -d proxy && sleep 5 && docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.integrations.steam.store as ss; print(len(ss.fetch_featured_games()))'"
 
 :: 4. 分流规则
 scp E:\projects2\SteamNest\deploy\mihomo-community-only.yaml root@117.72.29.107:/srv/steamnest/mihomo-community-only.yaml
@@ -101,7 +101,7 @@ ssh root@117.72.29.107 "rm -rf /srv/steamnest/release && mkdir -p /srv/steamnest
 
 ```cmd
 ssh root@117.72.29.107 "docker ps -a; echo ===backend===; docker logs --tail=200 steamnest-backend 2>&1 | grep -v '/health' | tail -n 30; echo ===nginx===; docker logs --tail=100 steamnest-nginx 2>&1 | grep -v '/health' | tail -n 20; echo ===proxy===; docker logs --tail=20 steamnest-proxy 2>&1"
-ssh root@117.72.29.107 "docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.steam_service as ss, app.service_accounts as sa; print(len(ss.fetch_featured_games()), sa.cached_wallet_balance(sa.resolve_account(None), refresh=True))'"
+ssh root@117.72.29.107 "docker compose -f /srv/steamnest/docker-compose.test.yml exec -T backend python -c 'import app.integrations.steam.store as ss, app.integrations.steam.accounts as sa; print(len(ss.fetch_featured_games()), sa.cached_wallet_balance(sa.resolve_account(None), refresh=True))'"
 ```
 
 ## 六、红线

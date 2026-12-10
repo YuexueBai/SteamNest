@@ -1,7 +1,7 @@
 # 注册邮箱验证与统一邮箱基础设施（ADR）
 
-> 状态：一期已实现。代码：`email_verification.py`、`mail_accounts.py`、`mail_service.py`、`routers/auth.py`。
-> 环境变量与默认值以 `.env.example` / `backend/app/config.py` 为准；表结构以 `models.py` 为准。
+> 状态：一期已实现。代码：`domains/account/email_verification.py`、`infra/mail/accounts.py`、`infra/mail/sender.py`、`routers/auth.py`。
+> 环境变量与默认值以 `.env.example` / `backend/app/core/config.py` 为准；表结构以 `core/models.py` 为准。
 
 ## 0. 锁定决策
 

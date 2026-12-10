@@ -26,11 +26,11 @@ from sqlalchemy import select
 from sqlalchemy.exc import OperationalError, SQLAlchemyError
 from sqlalchemy.orm import Session
 
-from app import cache as redis_cache
-from app.database import SessionLocal
+from app.infra import redis_store as redis_cache
+from app.core.database import SessionLocal
 from app.framework.cache import Singleflight, app_cache
-from app.models import CacheSnapshot
-from app.security import ensure_utc, utc_now
+from app.core.models import CacheSnapshot
+from app.core.security import ensure_utc, utc_now
 
 logger = logging.getLogger(__name__)
 

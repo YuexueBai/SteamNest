@@ -30,7 +30,7 @@ _LAZY_REFRESH_EXPORTS = frozenset(
 
 
 def __getattr__(name: str) -> Any:
-    """延迟导出依赖 ORM 模型的 refresh 符号，避免 app.domain_types <-> app.models 循环导入。"""
+    """延迟导出依赖 ORM 模型的 refresh 符号，避免 app.core.domain_types <-> app.core.models 循环导入。"""
 
     if name in _LAZY_REFRESH_EXPORTS:
         from app.framework import refresh

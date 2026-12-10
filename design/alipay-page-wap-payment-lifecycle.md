@@ -2,7 +2,7 @@
 
 > 状态：已实现并通过高危/中危加固；真机扫码尺寸与 T+1 账单样本仍待人工验证（见文末）。
 > 本仓库为后端；前端收银台位于 `SteamNestFrontEnd`。
-> 环境变量默认值以 `backend/app/config.py` 与 `.env.example` 为准，本文只解释非显而易见的约束。
+> 环境变量默认值以 `backend/app/core/config.py` 与 `.env.example` 为准，本文只解释非显而易见的约束。
 
 ## 0. 架构决策
 
@@ -34,7 +34,7 @@
 - **跨环境风险**：单号不含部署前缀。若 staging 与生产共用同一个支付宝 App，且订单 id 与创建秒相同，会生成相同 `out_trade_no` 互相干扰。两套环境必须使用不同 App，或在上线前给单号加部署前缀并落库。
 - 所有支付/取消/退款状态迁移使用条件 `UPDATE ... WHERE status=...` 并校验 `rowcount`，禁止「先 SELECT 再整体赋值」。
 
-## 3. 退款与资金安全护栏（`app/payment_lifecycle.py`）
+## 3. 退款与资金安全护栏（`app/domains/payments/lifecycle.py`）
 
 1. 已交付订单拒绝退款（`409 order_already_delivered`）。
 2. 游戏订单 `purchase_status` 为 `purchasing/purchased/unconfirmed` 时默认拒绝退款（`409 purchase_not_refundable`）；人工核对 Steam 未扣款后才允许 `force=true`。
@@ -44,7 +44,7 @@
 6. 离线退款要求存在 `paid_at` 或 `payment_reference`，记录操作员/凭证；`offline:pending` 占位绝不自动补建在线退款。
 7. 退款终态不覆盖 `order.error`，原因写入 `refund_reason`。
 
-## 4. 关键配置（完整默认值见 `config.py`）
+## 4. 关键配置（完整默认值见 `core/config.py`）
 
 | 变量 | 说明 |
 | --- | --- |

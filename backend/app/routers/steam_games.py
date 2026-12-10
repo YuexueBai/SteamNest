@@ -3,18 +3,18 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-import app.game_orders as game_orders
-import app.game_pricing as game_pricing
-import app.service_accounts as service_accounts
-import app.steam_service as steam_service
-import app.steam_store_cache as steam_store_cache
-from app.database import get_db
-from app.dependencies import get_current_user
-from app.domain_types import FeatureKey, WalletBalanceStatus, unknown_wallet_balance
-from app.features import require_feature
+import app.domains.games.orders as game_orders
+import app.domains.games.pricing as game_pricing
+import app.integrations.steam.accounts as service_accounts
+import app.integrations.steam.store as steam_store
+import app.integrations.steam.store_cache as steam_store_cache
+from app.core.database import get_db
+from app.core.dependencies import get_current_user
+from app.core.domain_types import FeatureKey, WalletBalanceStatus, unknown_wallet_balance
+from app.domains.account.features import require_feature
 from app.framework.contracts import verify_payment_callback_secret
-from app.models import GameOrder, User
-from app.schemas import (
+from app.core.models import GameOrder, User
+from app.core.schemas import (
     GameOrderCreate,
     GameOrderOut,
     GamePricingOut,
@@ -32,7 +32,7 @@ from app.schemas import (
     SteamStorePageOptionsOut,
     SteamStoreResolveIn,
 )
-from app.steam_service import SteamServiceError
+from app.integrations.steam.http import SteamServiceError
 
 router = APIRouter(prefix="/steam", tags=["steam"])
 
@@ -269,7 +269,7 @@ def resolve_store_input(
 ) -> SteamStorePageOptionsOut:
     """解析用户粘贴的 Steam 商店链接（/app/、/sub/、/bundle/，无需登录）并返回该页全部可购项。"""
 
-    parsed = steam_service.parse_store_input(payload.input)
+    parsed = steam_store.parse_store_input(payload.input)
     if parsed is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

@@ -1,6 +1,6 @@
 # 社区奖励「服务账号可赠送集合」语义（ADR）
 
-> 状态：已落地。现行实现：`backend/app/award_orders.py`（`gifted_reactionids_by_provider` / `build_offer`）、`backend/app/schemas.py`（`AwardProviderOut`）。
+> 状态：已落地。现行实现：`backend/app/domains/awards/orders.py`（`gifted_reactionids_by_provider` / `build_offer`）、`backend/app/core/schemas.py`（`AwardProviderOut`）。
 > 本文只锁定语义，不保留施工步骤；代码与测试是事实来源。
 
 ## 背景

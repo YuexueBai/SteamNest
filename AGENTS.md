@@ -2,7 +2,9 @@
 
 ## Layout
 
-- `backend/app/`: FastAPI. `routers/` = HTTP, `framework/` = shared infrastructure; `backend/tests/` = unittest.
+- `backend/app/`: FastAPI entry (`main.py`). `core/` = config/db/ORM/schemas/security,
+  `infra/` = Redis/mail/avatar/maintenance, `integrations/` = Alipay/Steam, `domains/` = business rules,
+  `routers/` = HTTP, `framework/` = shared infrastructure, `cli/` = worker/ops commands; `backend/tests/` = unittest.
 - `frontend/`: admin console static pages only; the user SPA lives in the separate `SteamNestFrontEnd` repo.
 - `deploy/`: JD Cloud scripts and configs; root `docker-compose.yml` is the full local stack.
 
@@ -18,7 +20,7 @@
 ## Invariants (non-obvious; do not regress)
 
 - SQLite deployments are single-process; startup rejects `WEB_CONCURRENCY` / `UVICORN_WORKERS` > 1.
-- `backend/app/config.py` is the SSOT for backend settings and defaults; a few deployment-level vars
+- `backend/app/core/config.py` is the SSOT for backend settings and defaults; a few deployment-level vars
   (`AVATAR_*`, `WEB_CONCURRENCY`) are read by `avatar_store` / `database` or injected by Compose.
 - Steam sessions need a domain-scoped `CookieJar`; flat `Cookie` headers break `jwt/refresh` and loop on 302.
 - Default proxy policy is `steamcommunity.com` only; the JD Cloud Beijing deployment additionally routes
@@ -42,7 +44,7 @@
 - Static gates: `python -m ruff check backend/app` and
   `python -m vulture backend/app --min-confidence 80` (high-confidence dead code only;
   config in `pyproject.toml`, CI in `.github/workflows/ci.yml`).
-- Schema change: edit `backend/app/models.py`, then `cd backend && python -m alembic revision --autogenerate -m "..."`;
+- Schema change: edit `backend/app/core/models.py`, then `cd backend && python -m alembic revision --autogenerate -m "..."`;
   review the generated file (SQLite batch mode, partial indexes, defaults) and test `upgrade head` on a temp DB.
   Startup applies `upgrade_database_schema()` automatically.
 - API change: `/docs` (OpenAPI) is the contract SSOT; keep `SteamNestFrontEnd` in sync.

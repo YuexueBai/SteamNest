@@ -30,34 +30,39 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import game_cli, game_orders, schemas, steam_service
-from app.database import Base
-from app.domain_types import GameOrderStatus, GamePurchaseStatus
-from app.models import GameOrder, PaymentAuditLog, ServiceFriend, SteamAccount, User
-from app.steam_service import (
+from app.cli import game_cli
+from app.domains.games import orders as game_orders
+from app.core import schemas
+from app.integrations.steam import http as steam_http
+from app.integrations.steam import billing as steam_billing
+from app.integrations.steam import checkout as steam_checkout
+from app.core.database import Base
+from app.core.domain_types import GameOrderStatus, GamePurchaseStatus
+from app.core.models import GameOrder, PaymentAuditLog, ServiceFriend, SteamAccount, User
+from app.integrations.steam.checkout import (
     SteamPurchaseNotCharged,
     SteamPurchaseUnconfirmed,
-    SteamServiceError,
 )
+from app.integrations.steam.http import SteamServiceError
 
 
 class MoneyParsingTests(unittest.TestCase):
     def test_parses_integer_cents_and_decimal_strings(self) -> None:
-        self.assertEqual(steam_service._money_to_cents(3500), 3500)
-        self.assertEqual(steam_service._money_to_cents("3500"), 3500)
-        self.assertEqual(steam_service._money_to_cents("0"), 0)
-        self.assertEqual(steam_service._money_to_cents("19.99"), 1999)
-        self.assertEqual(steam_service._money_to_cents("1,234.50"), 123450)
+        self.assertEqual(steam_checkout._money_to_cents(3500), 3500)
+        self.assertEqual(steam_checkout._money_to_cents("3500"), 3500)
+        self.assertEqual(steam_checkout._money_to_cents("0"), 0)
+        self.assertEqual(steam_checkout._money_to_cents("19.99"), 1999)
+        self.assertEqual(steam_checkout._money_to_cents("1,234.50"), 123450)
 
     def test_quoted_total_cents_prefers_total_and_falls_back_to_sum(self) -> None:
         self.assertEqual(
-            steam_service._quoted_total_cents(
+            steam_checkout._quoted_total_cents(
                 {"total": 3500, "steamAccountTotal": "3500", "base": "3500", "tax": "0"}
             ),
             3500,
         )
         self.assertEqual(
-            steam_service._quoted_total_cents(
+            steam_checkout._quoted_total_cents(
                 {"base": "3500", "tax": "100", "shipping": "0", "importfee": "0", "discount": "200"}
             ),
             3400,
@@ -136,10 +141,10 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected checkout call in dry_run: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 400,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -202,10 +207,10 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 400,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -240,10 +245,10 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 400,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -278,11 +283,11 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
             with self.assertRaises(SteamServiceError) as ctx:
-                steam_service.purchase_gift_copy(
+                steam_checkout.purchase_gift_copy(
                     400,
                     515,
                     recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -327,15 +332,15 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
             patch.object(
-                steam_service,
+                steam_billing,
                 "lookup_transaction_in_account_history",
                 return_value={"state": "unavailable", "transid": "392538996820904413", "error": "network"},
             ),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 2939790,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -397,15 +402,15 @@ class ModernCartCheckoutTests(unittest.TestCase):
 
         audit_events: list[dict[str, object]] = []
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
             patch.object(
-                steam_service,
+                steam_http,
                 "request_text_get_with_jar",
                 return_value=(sample_history_html, "https://store.steampowered.com/account/history/?l=english"),
             ),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 2939790,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -461,13 +466,13 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
-            patch.object(steam_service, "request_text_get_with_jar", side_effect=fake_get_history),
-            patch.object(steam_service.time, "sleep"),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_http, "request_text_get_with_jar", side_effect=fake_get_history),
+            patch.object(steam_checkout.time, "sleep"),
         ):
             with self.assertRaises(SteamPurchaseNotCharged) as ctx:
-                steam_service.purchase_gift_copy(
+                steam_checkout.purchase_gift_copy(
                     2939790,
                     515,
                     recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -503,17 +508,17 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
             patch.object(
-                steam_service,
+                steam_http,
                 "request_text_get_with_jar",
                 return_value=(empty_valid_history, "https://store.steampowered.com/account/history/?l=english"),
             ),
-            patch.object(steam_service.time, "sleep"),
+            patch.object(steam_checkout.time, "sleep"),
         ):
             with self.assertRaises(SteamPurchaseUnconfirmed) as ctx:
-                steam_service.purchase_gift_copy(
+                steam_checkout.purchase_gift_copy(
                     2939790,
                     515,
                     recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -579,25 +584,25 @@ class ModernCartCheckoutTests(unittest.TestCase):
         </tr>
         </table>
         """
-        entries, table_found = steam_service.parse_account_purchase_history(html)
+        entries, table_found = steam_billing.parse_account_purchase_history(html)
         self.assertTrue(table_found)
         self.assertEqual(len(entries), 4)
 
         with patch.object(
-            steam_service,
+            steam_http,
             "request_text_get_with_jar",
             return_value=(html, "https://store.steampowered.com/account/history/?l=english"),
         ):
-            refunded = steam_service.lookup_transaction_in_account_history(
+            refunded = steam_billing.lookup_transaction_in_account_history(
                 "392538996820925199", cookie_jar=CookieJar()
             )
-            charged = steam_service.lookup_transaction_in_account_history(
+            charged = steam_billing.lookup_transaction_in_account_history(
                 "392538996820925397", cookie_jar=CookieJar()
             )
-            failed = steam_service.lookup_transaction_in_account_history(
+            failed = steam_billing.lookup_transaction_in_account_history(
                 "392538996820999999", cookie_jar=CookieJar()
             )
-            missing = steam_service.lookup_transaction_in_account_history(
+            missing = steam_billing.lookup_transaction_in_account_history(
                 "392538996820000000", cookie_jar=CookieJar()
             )
 
@@ -626,11 +631,11 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
             with self.assertRaises(SteamPurchaseUnconfirmed) as ctx:
-                steam_service.purchase_gift_copy(
+                steam_checkout.purchase_gift_copy(
                     2939790,
                     515,
                     recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -671,11 +676,11 @@ class ModernCartCheckoutTests(unittest.TestCase):
                     raise AssertionError(f"Unexpected url: {url}")
 
                 with (
-                    patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-                    patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+                    patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+                    patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
                 ):
                     with self.assertRaises(SteamPurchaseUnconfirmed) as ctx:
-                        steam_service.purchase_gift_copy(
+                        steam_checkout.purchase_gift_copy(
                             2939790,
                             515,
                             recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -710,11 +715,11 @@ class ModernCartCheckoutTests(unittest.TestCase):
             raise AssertionError(f"Unexpected url: {url}")
 
         with (
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
-            patch.object(steam_service.time, "sleep"),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout.time, "sleep"),
         ):
-            result = steam_service.purchase_gift_copy(
+            result = steam_checkout.purchase_gift_copy(
                 2939790,
                 515,
                 recipient_steam_id=self.SERVICE_RECIPIENT,
@@ -737,20 +742,20 @@ class ModernCartCheckoutTests(unittest.TestCase):
             seen_idempotent.append((req.get_method(), idempotent))
             return b'{"success": 1, "response": {}}', req.full_url
 
-        with patch.object(steam_service, "_request", side_effect=fake_request):
-            steam_service._purchase_request_json(
+        with patch.object(steam_http, "_request", side_effect=fake_request):
+            steam_checkout._purchase_request_json(
                 "https://checkout.steampowered.com/checkout/finalizetransaction",
                 method="POST",
                 form={"sessionid": "s", "transid": "1"},
                 jar=CookieJar(),
             )
-            steam_service._purchase_request_json(
+            steam_checkout._purchase_request_json(
                 "https://checkout.steampowered.com/checkout/gettransactionstatus/",
                 method="GET",
                 params={"transid": "1"},
                 jar=CookieJar(),
             )
-            steam_service._account_cart_post("AddItemsToCart", "tok", {"items": []})
+            steam_checkout._account_cart_post("AddItemsToCart", "tok", {"items": []})
 
         self.assertEqual(
             seen_idempotent,
@@ -758,7 +763,7 @@ class ModernCartCheckoutTests(unittest.TestCase):
         )
 
     def test_classify_checkout_error_maps_result_53_to_rate_limited(self) -> None:
-        exc = steam_service._classify_checkout_error(
+        exc = steam_checkout._classify_checkout_error(
             {"success": 2, "purchaseresultdetail": 53},
             "Steam could not initialize the wallet transaction",
         )
@@ -903,8 +908,8 @@ class WalletPurchaseSafetyTests(unittest.TestCase):
             patch.object(game_orders.service_accounts, "store_webapi_token", return_value="tok"),
             patch.object(game_orders.service_accounts, "checkout_session", return_value=(CookieJar(), "csid")),
             patch.object(game_orders.service_accounts, "cookie_jar", return_value=CookieJar()),
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
         ):
             with self.assertRaises(SteamServiceError) as ctx:
                 game_orders.deliver_order(self.db, order)
@@ -962,7 +967,7 @@ class WalletPurchaseSafetyTests(unittest.TestCase):
             patch.object(game_orders.gift_eligibility, "ensure_service_gift_eligibility"),
             patch.object(game_orders.service_accounts, "store_webapi_token", return_value="tok"),
             patch.object(game_orders.service_accounts, "cookie_jar", return_value=CookieJar()),
-            patch.object(steam_service, "purchase_gift_copy", side_effect=crash_after_transid),
+            patch.object(steam_checkout, "purchase_gift_copy", side_effect=crash_after_transid),
         ):
             with self.assertRaises(SteamServiceError) as ctx:
                 game_orders.deliver_order(self.db, order)
@@ -989,7 +994,7 @@ class WalletPurchaseSafetyTests(unittest.TestCase):
             patch.object(game_orders, "_require_service_store_session", return_value=("sid", "ls")),
             patch.object(game_orders.gift_eligibility, "ensure_service_gift_eligibility"),
             patch.object(
-                steam_service,
+                steam_checkout,
                 "purchase_gift_copy",
                 side_effect=AssertionError("must not initiate another purchase when transid exists"),
             ),
@@ -1084,14 +1089,14 @@ class WalletPurchaseSafetyTests(unittest.TestCase):
             patch.object(game_orders.service_accounts, "store_webapi_token", return_value="tok"),
             patch.object(game_orders.service_accounts, "checkout_session", return_value=(CookieJar(), "csid")),
             patch.object(game_orders.service_accounts, "cookie_jar", return_value=CookieJar()),
-            patch.object(steam_service, "_account_cart_post", side_effect=fake_cart_post),
-            patch.object(steam_service, "_purchase_request_json", side_effect=fake_purchase_json),
+            patch.object(steam_checkout, "_account_cart_post", side_effect=fake_cart_post),
+            patch.object(steam_checkout, "_purchase_request_json", side_effect=fake_purchase_json),
             patch.object(
-                steam_service,
+                steam_http,
                 "request_text_get_with_jar",
                 return_value=(empty_history, "https://store.steampowered.com/account/history/?l=english"),
             ),
-            patch.object(steam_service.time, "sleep"),
+            patch.object(steam_checkout.time, "sleep"),
         ):
             with self.assertRaises(SteamPurchaseNotCharged):
                 game_orders.deliver_order(self.db, order)

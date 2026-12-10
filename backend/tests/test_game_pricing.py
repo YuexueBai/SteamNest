@@ -10,8 +10,10 @@ BACKEND_DIR = Path(__file__).resolve().parents[1]
 if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
-from app import game_orders, game_pricing, main
-from app.models import GameOrder
+from app.domains.games import orders as game_orders
+from app.domains.games import pricing as game_pricing
+from app import main
+from app.core.models import GameOrder
 from app.routers import steam_games
 
 

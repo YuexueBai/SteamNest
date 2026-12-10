@@ -7,26 +7,26 @@ from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-import app.award_orders as award_orders
-import app.friend_requests as friend_requests
-import app.game_orders as game_orders
-import app.service_accounts as service_accounts
-import app.steam_service as steam_service
-from app import events
-from app.config import STEAM_COMMUNITY_BASE
-from app.database import get_db
-from app.dependencies import get_current_user
+import app.domains.awards.orders as award_orders
+import app.domains.steam.friend_requests as friend_requests
+import app.domains.games.orders as game_orders
+import app.integrations.steam.accounts as service_accounts
+import app.integrations.steam.http as steam_http
+from app.infra import events
+from app.core.config import STEAM_COMMUNITY_BASE
+from app.core.database import get_db
+from app.core.dependencies import get_current_user
 from app.framework.contracts import AppError
-from app.models import SteamAccount, SteamFriend, User
-from app.schemas import (
+from app.core.models import SteamAccount, SteamFriend, User
+from app.core.schemas import (
     SteamAccountOut,
     SteamBindPreviewOut,
     SteamBindRequest,
     SteamBindingOut,
     SteamIdInput,
 )
-from app.security import utc_now
-from app.steam_service import SteamServiceError
+from app.core.security import utc_now
+from app.integrations.steam.http import SteamServiceError
 
 router = APIRouter(prefix="/steam", tags=["steam"])
 
@@ -118,7 +118,7 @@ def preview_steam_binding(
             code="steam_id_bound_elsewhere",
         )
 
-    if not steam_service.steam_api_configured():
+    if not steam_http.steam_api_configured():
         raise AppError(
             "Steam Web API is not configured; cannot verify the Steam account",
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
