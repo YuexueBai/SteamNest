@@ -1,6 +1,70 @@
 from decimal import Decimal, InvalidOperation
 import os
 from pathlib import Path
+from urllib.parse import urlsplit
+
+
+def _has_empty_port(netloc: str) -> bool:
+    """判断 `host:` 形式（用户漏填端口）是否出现，避免 urlsplit 把它当成无端口。"""
+
+    host_port = netloc.rsplit("@", 1)[-1]
+    if host_port.startswith("["):
+        closing = host_port.find("]")
+        return host_port[closing + 1 :] == ":"
+    return host_port.endswith(":")
+
+
+def _parse_cors_origins(raw: str) -> tuple[str, ...]:
+    """把逗号分隔的配置解析为规范化 origin 白名单。
+
+    浏览器发送的 Origin 不含路径且大小写不敏感，配置必须按同一口径归一化，
+    否则线上看起来配了却永远匹配不上；非法值在导入期直接抛错，避免带病启动。
+    """
+
+    origins: list[str] = []
+    seen: set[str] = set()
+    for item in raw.split(","):
+        candidate = item.strip()
+        if not candidate:
+            continue
+        try:
+            parts = urlsplit(candidate)
+            port = parts.port
+        except ValueError as exc:
+            raise ValueError(f"invalid CORS origin: {candidate!r}") from exc
+        scheme = parts.scheme.lower()
+        host = parts.hostname
+        if (
+            scheme not in ("http", "https")
+            or not host
+            or "*" in host
+            or any(char.isspace() for char in host)
+            or any(ord(char) < 0x20 or ord(char) == 0x7F for char in host)
+            or parts.path not in ("", "/")
+            or parts.query
+            or parts.fragment
+            or parts.username is not None
+            or parts.password is not None
+            or port == 0
+            or (port is None and _has_empty_port(parts.netloc))
+        ):
+            raise ValueError(f"invalid CORS origin: {candidate!r}")
+        if not host.isascii():
+            try:
+                host = host.encode("idna").decode("ascii")
+            except UnicodeError as exc:
+                raise ValueError(f"invalid CORS origin: {candidate!r}") from exc
+        display_host = f"[{host}]" if ":" in host else host
+        if port is None or (scheme == "http" and port == 80) or (
+            scheme == "https" and port == 443
+        ):
+            origin = f"{scheme}://{display_host}"
+        else:
+            origin = f"{scheme}://{display_host}:{port}"
+        if origin not in seen:
+            seen.add(origin)
+            origins.append(origin)
+    return tuple(origins)
 
 
 def _load_dotenv() -> None:
@@ -33,6 +97,9 @@ def _load_dotenv() -> None:
 
 
 _load_dotenv()
+
+# 生产默认留空：只允许同源，不启用任何跨域；需要跨域时逐项填写精确 origin。
+CORS_ALLOWED_ORIGINS = _parse_cors_origins(os.getenv("CORS_ALLOWED_ORIGINS", ""))
 
 # 初期项目默认使用当前目录下的 SQLite 文件；部署时可通过环境变量覆盖。
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./app.db")

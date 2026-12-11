@@ -23,6 +23,8 @@
 
 基础 2 个容器：`steamnest-nginx`（8080→80）、`steamnest-backend`（内网 8000，UID 10001）。启用代理后增加第 3 个 `steamnest-proxy`（mihomo，仅内网 `http://proxy:7890`）。代理分流：`steamcommunity.com` / `store.steampowered.com` / `login.steampowered.com`；`checkout.steampowered.com`、`api.steampowered.com`、支付宝、QQ 邮箱直连。启用代理时后端 `.env` 必须设置 `STEAM_HTTP_PROXY=http://proxy:7890` 与 `STEAM_PROXY_HOSTS=steamcommunity.com,store.steampowered.com,login.steampowered.com`。
 
+生产 `.env` 检查项：`CORS_ALLOWED_ORIGINS=` 必须为空（用户端与管理后台同源部署）；确需跨域时只填精确 origin，禁止 `*`。
+
 ## 二、发版 SOP
 
 **Step 1 确认范围**

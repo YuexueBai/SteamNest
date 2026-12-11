@@ -35,6 +35,7 @@
 - Persist idempotent keys before external money calls (`transid`, `out_request_no`); refund/fulfillment
   must stay mutually exclusive through `refunding` / lease tokens.
 - Secrets: `.env`, `backend/config/ServiceAccount.json`, `.env.jdcloud.local` — never commit or log them.
+- 生产 CORS 默认同源：`CORS_ALLOWED_ORIGINS` 留空；扩展来源只能走环境变量，禁止 `*`。
 - Alembic baseline is `0001_baseline`; existing DBs without `alembic_version` are stamped, never replay the
   baseline. New schema changes require a reviewed migration revision, not edits to `ensure_schema_updates()`.
 

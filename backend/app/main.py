@@ -2,7 +2,9 @@
 
 import asyncio
 from contextlib import asynccontextmanager, suppress
+import logging
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,6 +12,7 @@ from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.core import models  # noqa: F401 - 注册 SQLAlchemy 元数据
+from app.core.config import CORS_ALLOWED_ORIGINS
 from app.core.database import (
     SessionLocal,
     acquire_sqlite_single_process_lock,
@@ -85,6 +88,44 @@ async def lifespan(_app: FastAPI):
         release_sqlite_single_process_lock()
 
 
+logger = logging.getLogger(__name__)
+
+CORS_ALLOW_METHODS = ("GET", "HEAD", "POST", "PUT", "PATCH", "DELETE")
+CORS_ALLOW_HEADERS = ("Authorization", "Content-Type")
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def _is_loopback_host(host: str) -> bool:
+    return host in _LOOPBACK_HOSTS or host.endswith(".localhost")
+
+
+def configure_cors(target: FastAPI) -> None:
+    """按白名单装配 CORS；白名单为空时同源部署，不挂中间件。"""
+
+    if not CORS_ALLOWED_ORIGINS:
+        return
+    # 预发当前是 http://IP，硬拦截会挡住联调；只告警保留可见性，迁移 HTTPS 后再收紧。
+    insecure_http = [
+        origin
+        for origin in CORS_ALLOWED_ORIGINS
+        if origin.startswith("http://")
+        and not _is_loopback_host(urlsplit(origin).hostname or "")
+    ]
+    if insecure_http:
+        logger.warning(
+            "CORS 白名单包含非 loopback 的明文 http 来源: %s",
+            ", ".join(insecure_http),
+        )
+    target.add_middleware(
+        CORSMiddleware,
+        allow_origins=list(CORS_ALLOWED_ORIGINS),
+        allow_methods=list(CORS_ALLOW_METHODS),
+        allow_headers=list(CORS_ALLOW_HEADERS),
+        allow_credentials=False,
+        max_age=600,
+    )
+
+
 app = FastAPI(
     title="SteamNest Backend API",
     version="0.1.0",
@@ -94,12 +135,7 @@ register_exception_handlers(app)
 app.add_middleware(MetricsMiddleware)
 
 # 管理后台与独立用户端均使用 Authorization Bearer Token，不依赖 Cookie。
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+configure_cors(app)
 
 # 站点账号与 Steam 业务路由
 app.include_router(auth_router)

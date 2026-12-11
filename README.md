@@ -18,6 +18,8 @@ uvicorn app.main:app --reload
 
 启动时会自动读取仓库根目录 `.env`。不配置 `REDIS_URL` / `KAFKA_BOOTSTRAP_SERVERS` 时，缓存降级为进程内 L1 + SQLite L3；未配置 Kafka 时事件直接丢弃，业务流程自身的数据仍会写库，不能依赖事件做审计或回放。
 
+本地用户端优先使用 Vite 代理（配置在 `SteamNestFrontEnd` 仓库），直连后端只是临时兜底；只有确实需要直连时才在 `.env` 配置 `CORS_ALLOWED_ORIGINS`。
+
 - 管理后台：<http://127.0.0.1:8000/admin.html>（`/` 会 302 跳转）
 - 健康检查：<http://127.0.0.1:8000/health>
 - API 文档：<http://127.0.0.1:8000/docs>
@@ -183,4 +185,5 @@ docker compose exec redis redis-cli HGETALL steamnest:events:counts
 | [`design/alipay-page-wap-payment-lifecycle.md`](design/alipay-page-wap-payment-lifecycle.md) | 支付宝收付款架构、状态机与上线检查 |
 | [`design/community-awards-giftable-set-implementation.md`](design/community-awards-giftable-set-implementation.md) | 社区奖励可赠送集合的语义 |
 | [`design/email-verification-and-mailbox.md`](design/email-verification-and-mailbox.md) | 注册邮箱验证与发信基础设施 |
+| [`design/production-cors-tightening.md`](design/production-cors-tightening.md) | 生产 CORS 同源收紧、白名单配置与上线验证 |
 | [`docs/code-cleanup-rules.md`](docs/code-cleanup-rules.md) | 清理/重构的安全红线与证据规范 |
